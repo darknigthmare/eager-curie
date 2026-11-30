@@ -87,9 +87,9 @@ console.log("Alien Base v2 : 494 références minimales, 68 bindings Hive, 52 id
 
 // Reconciliation v2: source classifications and new 20 Yautja documentary references.
 assert.equal(content.metadata.version, "1.1.0");
-assert.equal(snapshot.sourceContent.commit, "dd3d417b103a56a2c9f3b6510040106df6693926");
-assert.equal(v2.sourceContent.commit, "dd3d417b103a56a2c9f3b6510040106df6693926");
-assert.equal(v2.sourceContent.blobSha, "21a4b3a88b8183ef54b3370b4c994265030ffc09");
+assert.equal(snapshot.sourceContent.commit, "72ef05f570b78b8eaad80c94b9440b3a03e97131");
+assert.equal(v2.sourceContent.commit, "72ef05f570b78b8eaad80c94b9440b3a03e97131");
+assert.equal(v2.sourceContent.blobSha, "346e2363d28db4b8e1347648393e91acf86af58e");
 for (const [id, loreStatus] of [["royal_facehugger","EXPANDED_COMPATIBLE"],["offspring","INSPIRED_ORIGINAL"]]) {
   assert.equal(content.castes[id].loreStatus, loreStatus, id);
   assert.equal(snapshot.projectIntake.castes.find(x=>x.id===id)?.sourceLoreStatus,loreStatus);

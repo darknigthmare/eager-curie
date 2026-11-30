@@ -1,4 +1,4 @@
-﻿/*
+/*
  * HIVE ASCENSION - Procedural model factory
  * Three.js r128, browser global build, no bundler required.
  *
@@ -13,8 +13,19 @@
   const HUMAN_TYPE_ALIASES = Object.freeze({
     civilian: 'civilian',
     civil: 'civilian',
-    colonist: 'civilian',
-    worker: 'civilian',
+    spacesuit: 'spacesuit',
+    scaphandre: 'spacesuit',
+    astronaut: 'spacesuit',
+    eva: 'spacesuit',
+    kane: 'spacesuit',
+    derelict_suit: 'spacesuit',
+    colonist: 'colonist',
+    miner: 'colonist',
+    mineur: 'colonist',
+    jorden: 'colonist',
+    hadley_worker: 'colonist',
+    worker: 'colonist',
+    ouvrier: 'colonist',
     scientist: 'scientist',
     scientifique: 'scientist',
     researcher: 'scientist',
@@ -34,6 +45,21 @@
     gunner: 'smartgunner',
     heavygunner: 'smartgunner',
     heavyweapon: 'smartgunner',
+    gyro: 'smartgunner',
+    heavy: 'smartgunner',
+    weyland_plasma_gunner: 'uscm_heavy_plasma_gunner',
+    weyland_yutani_commando: 'weyland_commando_mk2',
+    uscm_smartgun_flamer: 'uscm_heavy_flamer',
+    uscm_m42b_marksman: 'uscm_sniper',
+    surveyor: 'scientist',
+    automaton_worker: 'synthetic',
+    automaton_miner: 'colonist',
+    automaton_shock_warden: 'weyland_shock_enforcer',
+    working_joe: 'seegson_security_joe',
+    working_joe_hazmat: 'seegson_hazmat_joe',
+    working_joe_electric: 'seegson_industrial_joe',
+    seegson_security: 'seegson_security_joe',
+    seegson_security_synth: 'seegson_security_joe',
     cleaner: 'incinerator',
     incinerator: 'incinerator',
     flametrooper: 'incinerator',
@@ -253,8 +279,52 @@
     overseer: 'weyland_synth_overseer',
     weyland_mutagen_flamer_specialist: 'weyland_mutagen_flamer_specialist',
     mutagenflamer: 'weyland_mutagen_flamer_specialist',
-    pathogenflamer: 'weyland_mutagen_flamer_specialist'
+    pathogenflamer: 'weyland_mutagen_flamer_specialist',
+    // Alien Base Opposition & Bosses Aliases
+    maintenancetechnician: 'civilian',
+    maintenance_technician: 'civilian',
+    xenobiologist: 'scientist',
+    securityagent: 'guard',
+    security_agent: 'guard',
+    orbitalrifleman: 'marine',
+    orbital_rifleman: 'marine',
+    thermaloperator: 'incinerator',
+    thermal_operator: 'incinerator',
+    gyrogunner: 'smartgunner',
+    gyro_gunner: 'smartgunner',
+    capturecommando: 'commando',
+    capture_commando: 'commando',
+    argossynthetic: 'synthetic',
+    argos_synthetic: 'synthetic',
+    combatsynthetic: 'synthetic',
+    combat_synthetic: 'synthetic',
+    detonator: 'synthetic_detonator',
+    enforcer: 'synthetic_enforcer',
+    trooper: 'synthetic_trooper',
+    bombardier: 'automaton_bombardier',
+    bulwark: 'automaton_bulwark',
+    huntsman: 'automaton_huntsman',
+    igniter: 'automaton_igniter',
+    peacekeeper: 'automaton_peacekeeper',
+    asterrho: 'commando',
+    aster_rho: 'commando',
+    briareos7: 'powerloader',
+    briareos_7: 'powerloader',
+    mantis4: 'powerloader',
+    mantis_4: 'powerloader',
+    securitydrone: 'skimmer_scan_drone',
+    security_drone: 'skimmer_scan_drone',
+    sentryturret: 'sentry_turret',
+    sentry_turret: 'sentry_turret',
+    palimpseste: 'palimpseste'
   });
+
+  // Wave 24 : Index compact sans underscores pour préserver tous les alias détaillés
+  const HUMAN_TYPE_ALIASES_COMPACT = Object.freeze(
+    Object.fromEntries(
+      Object.entries(HUMAN_TYPE_ALIASES).map(([k, v]) => [k.replace(/[^a-z0-9]+/g, ''), v])
+    )
+  );
 
   // ---------------------------------------------------------------------------
   // 1. FACTORY BOOTSTRAP & SHARED CONSTANTS
@@ -292,8 +362,9 @@
       const withoutAccents = typeof raw.normalize === 'function'
         ? raw.normalize('NFD').replace(/[\u0300-\u036f]/g, '')
         : raw;
+      if (HUMAN_TYPE_ALIASES[withoutAccents]) return HUMAN_TYPE_ALIASES[withoutAccents];
       const compact = withoutAccents.replace(/[^a-z0-9]+/g, '');
-      return HUMAN_TYPE_ALIASES[compact] || compact || 'civilian';
+      return HUMAN_TYPE_ALIASES[compact] || HUMAN_TYPE_ALIASES_COMPACT[compact] || withoutAccents || 'civilian';
     }
 
     // -------------------------------------------------------------------------
@@ -1053,17 +1124,41 @@
         { x: side * length * 0.36, y: lift * 0.15, z: -length * 0.7 },
         { x: side * length * 0.47, y: lift, z: -length }
       ];
-      tailRoot.add(this._sweptBody(material, points,
-        [thickness * 1.45, thickness * 1.16, thickness * 0.83, thickness * 0.5, thickness * 0.24],
-        'tail_skin', 128, 24));
-      const curve = new T.CatmullRomCurve3(points.map((p) => new T.Vector3(p.x, p.y, p.z)));
-      // Vertebral scutes are relief in the tapered tail surface, not ring beads.
-      const tip = points[points.length - 1];
+      const radii = [thickness * 1.45, thickness * 1.16, thickness * 0.83, thickness * 0.5, thickness * 0.24];
+      // Wave 21 : Chaîne vertébrale parent-enfant réellement articulée (tail_vertebra_0 -> ... -> tail_blade)
+      const vertebrae = [];
+      let currentParent = tailRoot;
+      for (let v = 0; v < points.length; v++) {
+        const vertGroup = new T.Group();
+        vertGroup.name = `tail_vertebra_${v}`;
+        if (v === 0) {
+          vertGroup.position.set(0, 0, 0);
+        } else {
+          vertGroup.position.set(
+            points[v].x - points[v - 1].x,
+            points[v].y - points[v - 1].y,
+            points[v].z - points[v - 1].z
+          );
+        }
+        if (v < points.length - 1) {
+          const localEnd = new T.Vector3(
+            points[v + 1].x - points[v].x,
+            points[v + 1].y - points[v].y,
+            points[v + 1].z - points[v].z
+          );
+          vertGroup.add(this._segment(material, new T.Vector3(0, 0, 0), localEnd, radii[v], radii[v + 1], `tail_seg_${v}`, 14));
+          vertGroup.add(this._joint(boneMaterial, { x: 0, y: 0, z: 0 }, radii[v] * 1.06, `tail_scute_${v}`));
+        }
+        currentParent.add(vertGroup);
+        vertebrae.push(vertGroup);
+        currentParent = vertGroup;
+      }
       const blade = this._ellipsoid(boneMaterial,
         { x: thickness * 1.5, y: thickness * 0.2, z: thickness * 4.4 },
-        { x: tip.x, y: tip.y, z: tip.z - thickness * 2.9 }, 'tail_blade', 24);
+        { x: 0, y: 0, z: -thickness * 2.9 }, 'tail_blade', 24);
       blade.rotation.y = -side * 0.35;
-      tailRoot.add(blade);
+      currentParent.add(blade);
+      tailRoot.userData.vertebrae = vertebrae;
       parent.add(tailRoot); return tailRoot;
     }
 
@@ -1152,6 +1247,26 @@
       inner.userData.retractedZ = -0.2 * scale;
       inner.userData.extensionLength = 0.7 * scale;
       jawRoot.add(inner); jawRoot.userData.innerJaw = inner;
+
+      // Salive filante visqueuse Three.js reliant les machoires
+      const salivaGroup = new T.Group(); salivaGroup.name = 'inner_jaw_saliva_strands';
+      const salivaMat = new T.MeshStandardMaterial({
+        color: 0xf8fafc,
+        transparent: true,
+        opacity: 0.65,
+        roughness: 0.08,
+        metalness: 0.15,
+        depthWrite: false
+      });
+      for (let sIdx = 0; sIdx < 4; sIdx++) {
+        const strand = new T.Mesh(new T.CylinderGeometry(0.007 * scale, 0.004 * scale, 0.25 * scale, 4), salivaMat);
+        strand.name = `saliva_strand_${sIdx}`;
+        strand.visible = false;
+        salivaGroup.add(strand);
+      }
+      jawRoot.add(salivaGroup);
+      jawRoot.userData.salivaStrands = salivaGroup;
+
       parent.add(jawRoot); return jawRoot;
     }
 
@@ -1293,6 +1408,88 @@
         return weapon;
       }
 
+      if (type === 'spacesuit') {
+        weapon.add(this._segment(
+          dark,
+          new T.Vector3(0, -0.22, 0),
+          new T.Vector3(0, 0.35, 0),
+          0.09,
+          0.12,
+          'eva_scanner_body',
+          10
+        ));
+        weapon.add(this._ellipsoid(
+          accent,
+          { x: 0.12, y: 0.06, z: 0.12 },
+          { x: 0, y: 0.4, z: 0 },
+          'eva_scanner_emitter',
+          10
+        ));
+        weapon.add(this._box(
+          metal,
+          { x: 0.28, y: 0.18, z: 0.08 },
+          { x: 0, y: 0.1, z: 0.12 },
+          'eva_telemetry_display',
+          true
+        ));
+        weapon.userData.equipmentType = 'evaScanner';
+        return weapon;
+      }
+
+      if (type === 'colonist') {
+        weapon.add(this._segment(
+          dark,
+          new T.Vector3(0, -0.3, 0),
+          new T.Vector3(0, 0.35, 0),
+          0.08,
+          0.09,
+          'mining_torch_handle',
+          8
+        ));
+        weapon.add(this._box(
+          metal,
+          { x: 0.22, y: 0.26, z: 0.18 },
+          { x: 0, y: 0.42, z: 0 },
+          'mining_torch_head',
+          true
+        ));
+        weapon.add(this._ellipsoid(
+          accent,
+          { x: 0.08, y: 0.08, z: 0.08 },
+          { x: 0, y: 0.52, z: 0 },
+          'mining_torch_arc',
+          8
+        ));
+        weapon.userData.equipmentType = 'miningTorch';
+        return weapon;
+      }
+
+      // Wave 24 : Équipements dédiés 1:1 (Exécutif WY/IRISE, Médecin, Technicien/Working Joe, Xénobiologiste)
+      if (['weyland_director_officer', 'weyland_research_director', 'irise_executive'].includes(type)) {
+        weapon.add(this._box(dark, { x: 0.14, y: 0.42, z: 0.56 }, { x: 0, y: -0.22, z: 0.08 }, 'exec_briefcase', true));
+        weapon.add(this._box(accent, { x: 0.16, y: 0.04, z: 0.12 }, { x: 0, y: -0.02, z: 0.08 }, 'exec_briefcase_latch', false));
+        weapon.userData.equipmentType = 'corporateBriefcase';
+        return weapon;
+      }
+      if (['civilian_medic', 'uscm_synthetic_bishop', 'weyland_combat_medic_synth'].includes(type)) {
+        weapon.add(this._box(metal, { x: 0.16, y: 0.24, z: 0.34 }, { x: 0, y: 0.05, z: 0.12 }, 'med_scanner_body', true));
+        weapon.add(this._box(accent, { x: 0.12, y: 0.03, z: 0.2 }, { x: 0, y: 0.18, z: 0.14 }, 'med_scanner_screen', false));
+        weapon.userData.equipmentType = 'medicalScanner';
+        return weapon;
+      }
+      if (['maintenance_technician', 'working_joe', 'seegson_hazmat_joe', 'seegson_industrial_joe'].includes(type)) {
+        weapon.add(this._segment(metal, new T.Vector3(0, -0.32, 0), new T.Vector3(0, 0.48, 0), 0.055, 0.065, 'pipe_wrench_shaft', 8));
+        weapon.add(this._box(dark, { x: 0.22, y: 0.14, z: 0.12 }, { x: 0.06, y: 0.52, z: 0 }, 'pipe_wrench_jaw', true));
+        weapon.userData.equipmentType = 'pipeWrench';
+        return weapon;
+      }
+      if (['xenobiologist', 'bio_researcher'].includes(type)) {
+        weapon.add(this._segment(metal, new T.Vector3(0, -0.2, 0), new T.Vector3(0, 0.28, 0), 0.12, 0.12, 'specimen_canister', 10));
+        weapon.add(this._ellipsoid(accent, { x: 0.09, y: 0.16, z: 0.09 }, { x: 0, y: 0.04, z: 0 }, 'specimen_canister_core', 8));
+        weapon.userData.equipmentType = 'specimenCanister';
+        return weapon;
+      }
+
       const weaponProfiles = {
         guard: {
           receiverWidth: 0.26,
@@ -1347,6 +1544,60 @@
           receiverLength: 1.15,
           barrelEnd: 1.75,
           barrelRadius: 0.05
+        },
+        uscm_mortar_trooper: {
+          receiverWidth: 0.36,
+          receiverLength: 1.42,
+          barrelEnd: 1.72,
+          barrelRadius: 0.11
+        },
+        uscm_heavy_grenadier: {
+          receiverWidth: 0.38,
+          receiverLength: 1.38,
+          barrelEnd: 1.65,
+          barrelRadius: 0.095
+        },
+        uscm_pulse_lance_gunner: {
+          receiverWidth: 0.34,
+          receiverLength: 1.82,
+          barrelEnd: 2.18,
+          barrelRadius: 0.085
+        },
+        uscm_railgun_marksman: {
+          receiverWidth: 0.32,
+          receiverLength: 1.92,
+          barrelEnd: 2.32,
+          barrelRadius: 0.075
+        },
+        uscm_cryo_sweeper: {
+          receiverWidth: 0.36,
+          receiverLength: 1.48,
+          barrelEnd: 1.84,
+          barrelRadius: 0.12
+        },
+        weyland_shock_enforcer: {
+          receiverWidth: 0.31,
+          receiverLength: 1.44,
+          barrelEnd: 1.76,
+          barrelRadius: 0.08
+        },
+        weyland_apex_handler: {
+          receiverWidth: 0.24,
+          receiverLength: 1.62,
+          barrelEnd: 2.04,
+          barrelRadius: 0.055
+        },
+        uscm_veteran_smartgunner: {
+          receiverWidth: 0.44,
+          receiverLength: 1.82,
+          barrelEnd: 2.1,
+          barrelRadius: 0.105
+        },
+        uscm_heavy_plasma_gunner: {
+          receiverWidth: 0.38,
+          receiverLength: 1.64,
+          barrelEnd: 1.96,
+          barrelRadius: 0.095
         }
       };
       const profile = weaponProfiles[type] || weaponProfiles.guard;
@@ -1641,11 +1892,11 @@
         weapon.add(this._ellipsoid(laserMat, { x: 0.04, y: 0.04, z: 0.02 }, { x: 0, y: 0.3, z: 0.83 }, 'recon_scope_lens_glow', 8));
         weapon.add(this._box(dark, { x: 0.08, y: 0.1, z: 0.25 }, { x: 0, y: -0.12, z: 1.0 }, 'recon_laser_box'));
         weapon.add(this._segment(laserMat, new T.Vector3(0, -0.12, 1.13), new T.Vector3(0, -0.12, 1.8), 0.015, 0.005, 'recon_laser_beam', 6));
-        },
+      }
 
       weapon.userData.equipmentType = type;
       return weapon;
-        },
+    }
 
     // -------------------------------------------------------------------------
     // 7. HUMAN ROLE PROFILES & READABLE SILHOUETTES
@@ -1663,6 +1914,28 @@
           hipX: 0.29,
           helmetScale: 0.92
         },
+        spacesuit: {
+          uniformColor: 0xd4d4d8,
+          armorColor: 0x64748b,
+          torso: { x: 0.72, y: 0.96, z: 0.44 },
+          pelvis: { x: 0.54, y: 0.35, z: 0.36 },
+          chest: { x: 1.15, y: 0.92, z: 0.32 },
+          pack: { x: 0.92, y: 1.12, z: 0.48 },
+          shoulderX: 0.72,
+          hipX: 0.36,
+          helmetScale: 1.25
+        },
+        colonist: {
+          uniformColor: 0x9a3412,
+          armorColor: 0xd97706,
+          torso: { x: 0.6, y: 0.86, z: 0.35 },
+          pelvis: { x: 0.48, y: 0.3, z: 0.31 },
+          chest: { x: 0.88, y: 0.65, z: 0.14 },
+          pack: { x: 0.52, y: 0.62, z: 0.22 },
+          shoulderX: 0.6,
+          hipX: 0.31,
+          helmetScale: 0.96
+        },
         scientist: {
           uniformColor: 0x2563eb,
           armorColor: 0xcbd5e1,
@@ -1673,6 +1946,128 @@
           shoulderX: 0.58,
           hipX: 0.3,
           helmetScale: 0.96
+        },
+        // Wave 24 : Profils visuels 1:1 Civils spécialisés, Exécutifs WY/IRISE & Synthétiques
+        civilian_medic: {
+          uniformColor: 0x0d9488,
+          armorColor: 0xf8fafc,
+          torso: { x: 0.55, y: 0.82, z: 0.34 },
+          pelvis: { x: 0.44, y: 0.29, z: 0.3 },
+          chest: { x: 0.78, y: 0.5, z: 0.11 },
+          pack: { x: 0.52, y: 0.58, z: 0.2 },
+          shoulderX: 0.57,
+          hipX: 0.29,
+          helmetScale: 0.94
+        },
+        maintenance_technician: {
+          uniformColor: 0xd97706,
+          armorColor: 0x334155,
+          torso: { x: 0.6, y: 0.85, z: 0.36 },
+          pelvis: { x: 0.47, y: 0.3, z: 0.31 },
+          chest: { x: 0.86, y: 0.62, z: 0.14 },
+          pack: { x: 0.56, y: 0.64, z: 0.22 },
+          shoulderX: 0.6,
+          hipX: 0.31,
+          helmetScale: 0.98
+        },
+        xenobiologist: {
+          uniformColor: 0xe2e8f0,
+          armorColor: 0x0284c7,
+          torso: { x: 0.56, y: 0.85, z: 0.35 },
+          pelvis: { x: 0.45, y: 0.3, z: 0.31 },
+          chest: { x: 0.82, y: 0.58, z: 0.12 },
+          pack: { x: 0.54, y: 0.66, z: 0.2 },
+          shoulderX: 0.58,
+          hipX: 0.3,
+          helmetScale: 0.96
+        },
+        weyland_director_officer: {
+          uniformColor: 0x18181b,
+          armorColor: 0xb91c1c,
+          torso: { x: 0.57, y: 0.85, z: 0.34 },
+          pelvis: { x: 0.45, y: 0.3, z: 0.3 },
+          chest: { x: 0.78, y: 0.54, z: 0.1 },
+          pack: { x: 0.3, y: 0.3, z: 0.08 },
+          shoulderX: 0.59,
+          hipX: 0.3,
+          helmetScale: 0.92
+        },
+        weyland_research_director: {
+          uniformColor: 0x1e293b,
+          armorColor: 0xd97706,
+          torso: { x: 0.56, y: 0.84, z: 0.34 },
+          pelvis: { x: 0.45, y: 0.3, z: 0.3 },
+          chest: { x: 0.78, y: 0.54, z: 0.1 },
+          pack: { x: 0.32, y: 0.32, z: 0.08 },
+          shoulderX: 0.58,
+          hipX: 0.3,
+          helmetScale: 0.92
+        },
+        working_joe: {
+          uniformColor: 0x334155,
+          armorColor: 0x1e293b,
+          torso: { x: 0.6, y: 0.88, z: 0.36 },
+          pelvis: { x: 0.47, y: 0.31, z: 0.31 },
+          chest: { x: 0.84, y: 0.62, z: 0.12 },
+          pack: { x: 0.4, y: 0.46, z: 0.14 },
+          shoulderX: 0.61,
+          hipX: 0.31,
+          helmetScale: 0.96
+        },
+        seegson_hazmat_joe: {
+          uniformColor: 0xea580c,
+          armorColor: 0x7c2d12,
+          torso: { x: 0.64, y: 0.9, z: 0.38 },
+          pelvis: { x: 0.5, y: 0.32, z: 0.33 },
+          chest: { x: 0.92, y: 0.68, z: 0.16 },
+          pack: { x: 0.6, y: 0.72, z: 0.24 },
+          shoulderX: 0.64,
+          hipX: 0.32,
+          helmetScale: 1.02
+        },
+        uscm_synthetic_bishop: {
+          uniformColor: 0x3b82f6,
+          armorColor: 0xf1f5f9,
+          torso: { x: 0.57, y: 0.86, z: 0.34 },
+          pelvis: { x: 0.45, y: 0.3, z: 0.3 },
+          chest: { x: 0.8, y: 0.56, z: 0.11 },
+          pack: { x: 0.44, y: 0.5, z: 0.16 },
+          shoulderX: 0.58,
+          hipX: 0.3,
+          helmetScale: 0.94
+        },
+        weyland_combat_medic_synth: {
+          uniformColor: 0xf1f5f9,
+          armorColor: 0x0284c7,
+          torso: { x: 0.58, y: 0.86, z: 0.35 },
+          pelvis: { x: 0.46, y: 0.3, z: 0.31 },
+          chest: { x: 0.84, y: 0.6, z: 0.13 },
+          pack: { x: 0.56, y: 0.64, z: 0.2 },
+          shoulderX: 0.59,
+          hipX: 0.3,
+          helmetScale: 0.95
+        },
+        seegson_survivor_jack: {
+          uniformColor: 0x475569,
+          armorColor: 0xeab308,
+          torso: { x: 0.57, y: 0.84, z: 0.35 },
+          pelvis: { x: 0.45, y: 0.3, z: 0.3 },
+          chest: { x: 0.8, y: 0.54, z: 0.12 },
+          pack: { x: 0.52, y: 0.6, z: 0.2 },
+          shoulderX: 0.58,
+          hipX: 0.3,
+          helmetScale: 0.94
+        },
+        upp_vanguard: {
+          uniformColor: 0x365314,
+          armorColor: 0x1c1917,
+          torso: { x: 0.63, y: 0.88, z: 0.37 },
+          pelvis: { x: 0.48, y: 0.31, z: 0.32 },
+          chest: { x: 1.02, y: 0.8, z: 0.18 },
+          pack: { x: 0.72, y: 0.8, z: 0.28 },
+          shoulderX: 0.63,
+          hipX: 0.32,
+          helmetScale: 1.04
         },
         guard: {
           uniformColor: 0x475569,
@@ -2825,7 +3220,7 @@
         // Technicien Synthétique USCM type Bishop 341-B (Aliens 1986) : combinaison bleue Sulaco et scanner médical
         const sulacoBlue = this._material('fabric', { color: 0x1e3a8a, roughness: 0.65 });
         const scannerGlow = this._material('emissiveDisplay', { color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 2.0 });
-        root.add(this._box(sulacoBlue, { x: profile.torsoWidth * 1.04, y: 0.9, z: 0.48 }, { x: 0, y: torsoY + 0.05, z: 0 }, 'bishop_tech_jumpsuit', true));
+        root.add(this._box(sulacoBlue, { x: ((profile.torso?.x || 0.56) * 2) * 1.04, y: 0.9, z: 0.48 }, { x: 0, y: torsoY + 0.05, z: 0 }, 'bishop_tech_jumpsuit', true));
         root.add(this._box(dark, { x: 0.18, y: 0.12, z: 0.26 }, { x: -profile.shoulderX - 0.12, y: torsoY - 0.65, z: 0.36 }, 'bishop_biomedical_scanner'));
         root.add(this._box(scannerGlow, { x: 0.14, y: 0.04, z: 0.18 }, { x: -profile.shoulderX - 0.12, y: torsoY - 0.58, z: 0.36 }, 'bishop_scanner_screen'));
       } else if (type === 'weyland_ape_suit_specialist') {
@@ -2833,7 +3228,7 @@
         const apeRed = this._material('industrial', { color: 0xdc2626, roughness: 0.4, metalness: 0.45 });
         const apeWhite = this._material('lightMetal', { color: 0xf8fafc, roughness: 0.35, metalness: 0.5 });
         const goldGlass = this._material('emissiveAmber', { color: 0xfbbf24, emissive: 0xd97706, emissiveIntensity: 1.4 });
-        root.add(this._box(apeWhite, { x: profile.torsoWidth * 1.22, y: 1.05, z: 0.62 }, { x: 0, y: torsoY + 0.08, z: 0 }, 'ape_suit_heavy_plastron', true));
+        root.add(this._box(apeWhite, { x: ((profile.torso?.x || 0.56) * 2) * 1.22, y: 1.05, z: 0.62 }, { x: 0, y: torsoY + 0.08, z: 0 }, 'ape_suit_heavy_plastron', true));
         root.add(this._ellipsoid(apeRed, { x: 0.42, y: 0.44, z: 0.42 }, { x: 0, y: torsoY + 1.3, z: 0.04 }, 'ape_suit_sealed_hood', 14));
         root.add(this._box(goldGlass, { x: 0.28, y: 0.16, z: 0.1 }, { x: 0, y: torsoY + 1.28, z: 0.42 }, 'ape_suit_thermal_visor'));
         root.add(this._box(dark, { x: 0.14, y: 0.24, z: 0.88 }, { x: profile.shoulderX + 0.18, y: torsoY - 0.65, z: 0.48 }, 'ape_suit_capture_rifle', true));
@@ -2841,7 +3236,7 @@
         // Garde Synthétique Corporatif Weyland-Yutani (Alien: Romulus / Isolation)
         const corpGrey = this._material('industrial', { color: 0x334155, roughness: 0.45, metalness: 0.7 });
         const amberEye = this._material('emissiveAmber', { color: 0xf59e0b, emissive: 0xd97706, emissiveIntensity: 2.2 });
-        root.add(this._box(corpGrey, { x: profile.torsoWidth * 1.1, y: 0.95, z: 0.52 }, { x: 0, y: torsoY + 0.06, z: 0 }, 'corp_synth_ballistic_vest', true));
+        root.add(this._box(corpGrey, { x: ((profile.torso?.x || 0.56) * 2) * 1.1, y: 0.95, z: 0.52 }, { x: 0, y: torsoY + 0.06, z: 0 }, 'corp_synth_ballistic_vest', true));
         root.add(this._box(amberEye, { x: 0.26, y: 0.07, z: 0.06 }, { x: 0, y: torsoY + 1.28, z: 0.36 }, 'corp_synth_optic_bar'));
         root.add(this._box(dark, { x: 0.11, y: 0.22, z: 0.78 }, { x: profile.shoulderX + 0.15, y: torsoY - 0.68, z: 0.46 }, 'corp_synth_f44aa_rifle', true));
       } else if (type === 'uscm_veteran_smartgunner') {
@@ -2851,7 +3246,7 @@
         const irLens = this._material('emissiveRed', { color: 0xef4444, emissive: 0xdc2626, emissiveIntensity: 2.2 });
         root.add(this._box(redBand, { x: 0.36, y: 0.09, z: 0.36 }, { x: 0, y: torsoY + 1.4, z: 0.04 }, 'vasquez_red_headband'));
         root.add(this._box(irLens, { x: 0.08, y: 0.06, z: 0.08 }, { x: 0.14, y: torsoY + 1.28, z: 0.36 }, 'vasquez_ir_monocle'));
-        root.add(this._box(oliveArmor, { x: profile.torsoWidth * 1.15, y: 0.85, z: 0.52 }, { x: 0, y: torsoY + 0.05, z: 0 }, 'vasquez_harness_rig', true));
+        root.add(this._box(oliveArmor, { x: ((profile.torso?.x || 0.56) * 2) * 1.15, y: 0.85, z: 0.52 }, { x: 0, y: torsoY + 0.05, z: 0 }, 'vasquez_harness_rig', true));
         root.add(this._cylinder(dark, 0.08, 0.08, 1.15, { x: profile.shoulderX + 0.2, y: torsoY - 0.55, z: 0.55 }, { x: Math.PI / 2, y: 0, z: 0 }, 'vasquez_m56_heavy_barrel', true));
       } else if (type === 'uscm_mortar_trooper') {
         // Artilleur Mortier Léger M402 USCM (Aliens: Dark Descent / Colonial Marines)
@@ -2864,14 +3259,14 @@
         // Directeur Scientifique Militaire type Dr. Wren / Gediman (Alien Resurrection) : blouse blanche et badge Oméga
         const labWhite = this._material('fabric', { color: 0xf8fafc, roughness: 0.45 });
         const omegaBadge = this._material('emissiveBlue', { color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 2.0 });
-        root.add(this._box(labWhite, { x: profile.torsoWidth * 1.12, y: 1.15, z: 0.5 }, { x: 0, y: torsoY - 0.05, z: 0 }, 'director_lab_trenchcoat', true));
+        root.add(this._box(labWhite, { x: ((profile.torso?.x || 0.56) * 2) * 1.12, y: 1.15, z: 0.5 }, { x: 0, y: torsoY - 0.05, z: 0 }, 'director_lab_trenchcoat', true));
         root.add(this._box(omegaBadge, { x: 0.1, y: 0.14, z: 0.04 }, { x: -0.2, y: torsoY + 0.3, z: 0.27 }, 'director_omega_clearance_badge'));
         root.add(this._box(dark, { x: 0.08, y: 0.16, z: 0.38 }, { x: profile.shoulderX + 0.12, y: torsoY - 0.68, z: 0.38 }, 'director_laser_pistol', true));
       } else if (type === 'weyland_bio_containment_synth') {
         // Synthétique de Confinement Biologique Lourd en scaphandre jaune anti-acide (Alien: Romulus / Isolation)
         const bioYellow = this._material('hazardYellow', { color: 0xeab308, roughness: 0.35, metalness: 0.45 });
         const visorCyan = this._material('emissiveDisplay', { color: 0x22d3ee, emissive: 0x0891b2, emissiveIntensity: 1.9 });
-        root.add(this._box(bioYellow, { x: profile.torsoWidth * 1.2, y: 1.05, z: 0.6 }, { x: 0, y: torsoY + 0.08, z: 0 }, 'bio_synth_sealed_suit', true));
+        root.add(this._box(bioYellow, { x: ((profile.torso?.x || 0.56) * 2) * 1.2, y: 1.05, z: 0.6 }, { x: 0, y: torsoY + 0.08, z: 0 }, 'bio_synth_sealed_suit', true));
         root.add(this._ellipsoid(bioYellow, { x: 0.4, y: 0.42, z: 0.4 }, { x: 0, y: torsoY + 1.3, z: 0.04 }, 'bio_synth_helmet_dome', 14));
         root.add(this._box(visorCyan, { x: 0.28, y: 0.14, z: 0.08 }, { x: 0, y: torsoY + 1.28, z: 0.4 }, 'bio_synth_hud_visor'));
         root.add(this._cylinder(dark, 0.08, 0.1, 0.9, { x: profile.shoulderX + 0.18, y: torsoY - 0.65, z: 0.5 }, { x: Math.PI / 2, y: 0, z: 0 }, 'bio_synth_foam_cannon', true));
@@ -2886,7 +3281,7 @@
         // Unité Anti-Émeute Coloniale USCM (Colonial Marines / Dark Descent) : visière polycarbonate et bâton électrique
         const navyArmor = this._material('darkMetal', { color: 0x1e293b, roughness: 0.5, metalness: 0.75 });
         const arcBlue = this._material('emissiveBlue', { color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 2.6 });
-        root.add(this._box(navyArmor, { x: profile.torsoWidth * 1.18, y: 0.95, z: 0.54 }, { x: 0, y: torsoY + 0.05, z: 0 }, 'riot_heavy_chestplate', true));
+        root.add(this._box(navyArmor, { x: ((profile.torso?.x || 0.56) * 2) * 1.18, y: 0.95, z: 0.54 }, { x: 0, y: torsoY + 0.05, z: 0 }, 'riot_heavy_chestplate', true));
         root.add(this._cylinder(dark, 0.045, 0.045, 0.85, { x: profile.shoulderX + 0.16, y: torsoY - 0.55, z: 0.48 }, { x: Math.PI / 4, y: 0, z: 0 }, 'riot_stun_baton_shaft', true));
         root.add(this._ellipsoid(arcBlue, { x: 0.07, y: 0.07, z: 0.07 }, { x: profile.shoulderX + 0.16, y: torsoY - 0.25, z: 0.78 }, 'riot_stun_baton_tip'));
       } else if (type === 'weyland_xenoborg_handler') {
@@ -2900,7 +3295,7 @@
         // Opérateur Fantôme Black Ops Weyland-Yutani (Dark Descent / Fireteam Elite) : NVG tri-focale et carabine silencieuse
         const stealthBlack = this._material('darkMetal', { color: 0x09090b, roughness: 0.35, metalness: 0.8 });
         const nvgGreen = this._material('emissiveGreen', { color: 0x22c55e, emissive: 0x15803d, emissiveIntensity: 2.8 });
-        root.add(this._box(stealthBlack, { x: profile.torsoWidth * 1.08, y: 0.9, z: 0.48 }, { x: 0, y: torsoY + 0.05, z: 0 }, 'black_ops_stealth_rig', true));
+        root.add(this._box(stealthBlack, { x: ((profile.torso?.x || 0.56) * 2) * 1.08, y: 0.9, z: 0.48 }, { x: 0, y: torsoY + 0.05, z: 0 }, 'black_ops_stealth_rig', true));
         for (let g = -1; g <= 1; g++) {
           root.add(this._cylinder(nvgGreen, 0.035, 0.035, 0.1, { x: g * 0.09, y: torsoY + 1.28 + (g === 0 ? 0.05 : 0), z: 0.38 }, { x: Math.PI / 2, y: 0, z: 0 }, `black_ops_trifocal_nvg_${g + 1}`));
         }
@@ -2918,7 +3313,7 @@
         // Marshal Colonial type Waits (Alien: Isolation / Hadley's Hope) : veste cuir, étoile dorée et fusil à pompe M37A2
         const leather = this._material('fabric', { color: 0x451a03, roughness: 0.68 });
         const badgeGold = this._material('emissiveAmber', { color: 0xfacc15, emissive: 0xca8a04, emissiveIntensity: 1.8 });
-        root.add(this._box(leather, { x: profile.torsoWidth * 1.12, y: 0.92, z: 0.46 }, { x: 0, y: torsoY + 0.04, z: 0 }, 'marshal_leather_duster', true));
+        root.add(this._box(leather, { x: ((profile.torso?.x || 0.56) * 2) * 1.12, y: 0.92, z: 0.46 }, { x: 0, y: torsoY + 0.04, z: 0 }, 'marshal_leather_duster', true));
         root.add(this._cylinder(badgeGold, 0.055, 0.055, 0.02, { x: -0.18, y: torsoY + 0.28, z: 0.26 }, { x: Math.PI / 2, y: 0, z: 0 }, 'marshal_star_badge'));
         root.add(this._box(dark, { x: 0.09, y: 0.16, z: 0.82 }, { x: profile.shoulderX + 0.15, y: torsoY - 0.66, z: 0.48 }, 'marshal_m37a2_shotgun', true));
       } else if (type === 'weyland_cyborg_enforcer') {
@@ -2931,7 +3326,7 @@
         // Incinérateur Biologique Weyland-Yutani en scaphandre aluminisé ignifugé (Alien 3 / Romulus)
         const silverSuit = this._material('lightMetal', { color: 0xe2e8f0, roughness: 0.22, metalness: 0.88 });
         const goldVisor = this._material('emissiveAmber', { color: 0xfbbf24, emissive: 0xd97706, emissiveIntensity: 1.6 });
-        root.add(this._box(silverSuit, { x: profile.torsoWidth * 1.22, y: 1.02, z: 0.58 }, { x: 0, y: torsoY + 0.06, z: 0 }, 'hazmat_aluminized_suit', true));
+        root.add(this._box(silverSuit, { x: ((profile.torso?.x || 0.56) * 2) * 1.22, y: 1.02, z: 0.58 }, { x: 0, y: torsoY + 0.06, z: 0 }, 'hazmat_aluminized_suit', true));
         root.add(this._box(goldVisor, { x: 0.3, y: 0.16, z: 0.08 }, { x: 0, y: torsoY + 1.28, z: 0.4 }, 'hazmat_gold_heat_visor'));
         root.add(this._cylinder(dark, 0.075, 0.095, 0.92, { x: profile.shoulderX + 0.18, y: torsoY - 0.65, z: 0.52 }, { x: Math.PI / 2, y: 0, z: 0 }, 'hazmat_bio_incinerator_nozzle', true));
       } else if (type === 'uscm_cryo_sweeper') {
@@ -2953,7 +3348,7 @@
       } else if (type === 'weyland_heavy_incinerator_synth') {
         // Synthétique Incinérateur Lourd Weyland-Yutani (Isolation / Fireteam Elite) : châssis or/noir et double brûleur
         const flameOrange = this._material('emissiveFlame', { color: 0xf97316, emissive: 0xea580c, emissiveIntensity: 2.5 });
-        root.add(this._box(armor, { x: profile.torsoWidth * 1.25, y: 1.06, z: 0.62 }, { x: 0, y: torsoY + 0.08, z: 0 }, 'heavy_pyro_synth_chassis', true));
+        root.add(this._box(armor, { x: ((profile.torso?.x || 0.56) * 2) * 1.25, y: 1.06, z: 0.62 }, { x: 0, y: torsoY + 0.08, z: 0 }, 'heavy_pyro_synth_chassis', true));
         for (let b = -1; b <= 1; b += 2) {
           root.add(this._cylinder(flameOrange, 0.065, 0.08, 0.88, { x: b * (profile.shoulderX + 0.16), y: torsoY - 0.64, z: 0.5 }, { x: Math.PI / 2, y: 0, z: 0 }, `heavy_pyro_twin_flamer_${b}`, true));
         }
@@ -2993,7 +3388,7 @@
       } else if (type === 'weyland_synth_overseer') {
         // Superviseur Synthétique Exécutif Weyland-Yutani (Isolation / Romulus) : col doré corporate et oeil ambre
         const execGold = this._material('emissiveAmber', { color: 0xfacc15, emissive: 0xca8a04, emissiveIntensity: 2.2 });
-        root.add(this._box(execGold, { x: profile.torsoWidth * 1.15, y: 0.22, z: 0.48 }, { x: 0, y: torsoY + 0.42, z: 0 }, 'synth_overseer_gold_mantle', true));
+        root.add(this._box(execGold, { x: ((profile.torso?.x || 0.56) * 2) * 1.15, y: 0.22, z: 0.48 }, { x: 0, y: torsoY + 0.42, z: 0 }, 'synth_overseer_gold_mantle', true));
         root.add(this._box(execGold, { x: 0.24, y: 0.1, z: 0.08 }, { x: 0, y: torsoY + 1.28, z: 0.38 }, 'synth_overseer_optic_bar'));
       } else if (type === 'weyland_mutagen_flamer_specialist') {
         // Spécialiste Incinérateur Mutagène Weyland-Yutani (Prometheus / Fireteam) : cuves dorsales vertes et lanceur
@@ -3044,7 +3439,7 @@
       } else if (type === 'weyland_praetorian_droid') {
         // Droïde de Garde Prétorien Weyland-Yutani (AvP / Dark Descent)
         const royalGold = this._material('emissiveAmber', { color: 0xfacc15, emissive: 0xca8a04, emissiveIntensity: 2.4 });
-        root.add(this._box(royalGold, { x: profile.torsoWidth * 1.24, y: 0.28, z: 0.54 }, { x: 0, y: torsoY + 0.45, z: 0 }, 'praetorian_droid_gold_crest_mantle', true));
+        root.add(this._box(royalGold, { x: ((profile.torso?.x || 0.56) * 2) * 1.24, y: 0.28, z: 0.54 }, { x: 0, y: torsoY + 0.45, z: 0 }, 'praetorian_droid_gold_crest_mantle', true));
         root.add(this._cylinder(royalGold, 0.08, 0.08, 1.08, { x: profile.shoulderX + 0.18, y: torsoY - 0.64, z: 0.56 }, { x: Math.PI / 2, y: 0, z: 0 }, 'praetorian_droid_twin_plasma', true));
       } else if (type === 'uscm_smart_missile_spotter') {
         // Observateur de Guidage Missiles Intelligents USCM (Aliens / Dark Descent)
@@ -3086,7 +3481,7 @@
       } else if (type === 'weyland_exec_security_synth') {
         // Synthétique Garde du Corps Exécutif Weyland-Yutani (Alien 3 / Isolation)
         const chromeGold = this._material('emissiveAmber', { color: 0xfde047, emissive: 0xca8a04, emissiveIntensity: 2.3 });
-        root.add(this._box(chromeGold, { x: profile.torsoWidth * 1.18, y: 0.94, z: 0.52 }, { x: 0, y: torsoY + 0.06, z: 0 }, 'exec_synth_gold_chrome_cuirass', true));
+        root.add(this._box(chromeGold, { x: ((profile.torso?.x || 0.56) * 2) * 1.18, y: 0.94, z: 0.52 }, { x: 0, y: torsoY + 0.06, z: 0 }, 'exec_synth_gold_chrome_cuirass', true));
         root.add(this._cylinder(dark, 0.06, 0.06, 0.96, { x: profile.shoulderX + 0.16, y: torsoY - 0.64, z: 0.52 }, { x: Math.PI / 2, y: 0, z: 0 }, 'exec_synth_mag_rifle', true));
       } else if (type === 'uscm_combat_cyberneticist') {
         // Cyber-Ingénieur de Guerre Électronique USCM (Aliens: Defiance / Dark Descent)
@@ -3131,7 +3526,7 @@
       } else if (type === 'weyland_sublevel_heavy_sentry_synth') {
         // Synthétique Sentinelle Blindé des Sous-Sols Weyland-Yutani (Alien: Isolation / Romulus)
         const sentryRed = this._material('emissiveRed', { color: 0xef4444, emissive: 0xb91c1c, emissiveIntensity: 2.4 });
-        root.add(this._box(sentryRed, { x: profile.torsoWidth * 1.2, y: 0.96, z: 0.55 }, { x: 0, y: torsoY + 0.08, z: 0 }, 'sentry_heavy_ballistic_chestplate', true));
+        root.add(this._box(sentryRed, { x: ((profile.torso?.x || 0.56) * 2) * 1.2, y: 0.96, z: 0.55 }, { x: 0, y: torsoY + 0.08, z: 0 }, 'sentry_heavy_ballistic_chestplate', true));
         root.add(this._cylinder(dark, 0.08, 0.12, 1.1, { x: profile.shoulderX + 0.18, y: torsoY - 0.62, z: 0.52 }, { x: Math.PI / 2, y: 0, z: 0 }, 'sentry_shock_suppression_maul', true));
       } else if (type === 'uscm_point_defense_technician') {
         // Technicien de Défense Rapprochée USCM (Aliens: Dark Descent)
@@ -3152,7 +3547,7 @@
         // Armure Mécanisée Cryo-Confinement Weyland-Yutani (Aliens vs Predator / Isolation)
         const cryoCyan = this._material('emissiveCyan', { color: 0x06b6d4, emissive: 0x0891b2, emissiveIntensity: 2.6 });
         const exoMetal = this._material('darkMetal', { color: 0x1e293b, roughness: 0.45, metalness: 0.88 });
-        root.add(this._box(exoMetal, { x: profile.torsoWidth * 1.35, y: 1.05, z: 0.6 }, { x: 0, y: torsoY + 0.1, z: 0 }, 'cryo_mech_heavy_carapace', true));
+        root.add(this._box(exoMetal, { x: ((profile.torso?.x || 0.56) * 2) * 1.35, y: 1.05, z: 0.6 }, { x: 0, y: torsoY + 0.1, z: 0 }, 'cryo_mech_heavy_carapace', true));
         root.add(this._cylinder(cryoCyan, 0.12, 0.12, 0.95, { x: profile.shoulderX + 0.22, y: torsoY - 0.6, z: 0.5 }, { x: Math.PI / 2, y: 0, z: 0 }, 'cryo_vapor_cannon_arm', true));
       } else if (type === 'uscm_forward_sensor_operator') {
         // Opérateur Détecteur Avancé & Relais Radar USCM (Aliens: Fireteam Elite / Colonial Marines)
@@ -3342,9 +3737,9 @@
       const dark = this._material('darkMetal', { color: 0x111827 });
       const skin = this._material('skin', { color: type === 'synthetic' ? 0xe5e7eb : 0xb7795b });
       const visor = this._material('glass', {
-        color: type === 'incinerator' ? 0xfbbf24 : 0x67e8f9,
-        emissive: type === 'synthetic' ? 0x38bdf8 : 0x000000,
-        emissiveIntensity: type === 'synthetic' ? 0.55 : 0
+        color: type === 'incinerator' ? 0xfbbf24 : (type === 'spacesuit' ? 0xf59e0b : 0x67e8f9),
+        emissive: type === 'synthetic' ? 0x38bdf8 : (type === 'spacesuit' ? 0xd97706 : 0x000000),
+        emissiveIntensity: type === 'synthetic' ? 0.55 : (type === 'spacesuit' ? 0.45 : 0)
       });
       const accent = this._material(
         type === 'incinerator' ? 'emissiveAmber' : 'emissiveGreen',
@@ -3505,6 +3900,10 @@
           6
         ));
       }
+      if (type === 'spacesuit') {
+        helmet.add(this._box(accent, { x: 0.12, y: 0.12, z: 0.16 }, { x: -0.42 * profile.helmetScale, y: 0.3, z: 0.26 }, 'eva_headlight_l'));
+        helmet.add(this._box(accent, { x: 0.12, y: 0.12, z: 0.16 }, { x: 0.42 * profile.helmetScale, y: 0.3, z: 0.26 }, 'eva_headlight_r'));
+      }
       root.add(helmet);
 
       root.add(this._box(
@@ -3514,6 +3913,19 @@
         'equipment_pack',
         true
       ));
+      if (type === 'spacesuit') {
+        for (let side = -1; side <= 1; side += 2) {
+          root.add(this._segment(
+            armor,
+            new T.Vector3(side * 0.22, torsoY - 0.3, -(profile.torso.z + profile.pack.z * 0.55)),
+            new T.Vector3(side * 0.22, torsoY + 0.4, -(profile.torso.z + profile.pack.z * 0.55)),
+            0.11,
+            0.11,
+            `eva_o2_tank_${side < 0 ? 'l' : 'r'}`,
+            10
+          ));
+        }
+      }
       root.add(this._box(
         accent,
         { x: 0.16, y: 0.1, z: 0.04 },
@@ -3751,7 +4163,16 @@
         leftPincer: 'p5000_hydraulic_pincer_left',
         rightPincer: 'p5000_hydraulic_pincer_right'
       };
-      return this._finalize(root, { modelType: 'human', subtype: 'powerloader', height: 5.65 });
+      // Biometric & architectural scaling: Canon Caterpillar P-5000 Power Loader (3.0m height)
+      const loaderAssembly = new T.Group();
+      loaderAssembly.name = 'loader_assembly';
+      while (root.children.length > 0) {
+        loaderAssembly.add(root.children[0]);
+      }
+      loaderAssembly.scale.setScalar(3.0 / 5.65);
+      root.add(loaderAssembly);
+      this.placeOnGround(root, 0);
+      return this._finalize(root, { modelType: 'human', subtype: 'powerloader', height: 3.0 });
     }
 
     // -------------------------------------------------------------------------
@@ -3875,10 +4296,20 @@
       root.add(innerAssembly);
 
       this._addCarapaceSpines(root, shell, 1.25, 7, 1.8, 1.28, -1);
+      // Biometric 1:1 Canon scaling: Ovomorph incubator is 0.85m tall (Alien 1979 / Aliens 1986)
+      const eggScale = 0.85 / 4.45;
+      const eggAssembly = new T.Group();
+      eggAssembly.name = 'egg_biometric_assembly';
+      while (root.children.length > 0) {
+        eggAssembly.add(root.children[0]);
+      }
+      eggAssembly.scale.setScalar(eggScale);
+      root.add(eggAssembly);
+      this.placeOnGround(root, 0);
       const egg = this._finalize(root, {
         modelType: 'egg',
         open: !!open,
-        height: open ? 3.55 : 4.45,
+        height: open ? 0.72 : 0.85,
         animationJoints: {
           petals: ['articulated_petal_0', 'articulated_petal_1', 'articulated_petal_2', 'articulated_petal_3']
         },
@@ -3889,11 +4320,19 @@
 
       egg.userData.setOpenProgress = (value) => {
         const progress = Math.max(0, Math.min(1, Number(value) || 0));
-        petalJoints.forEach((petal) => {
-          petal.rotation.x = closedPetalAngle + (openPetalAngle - closedPetalAngle) * progress;
+        petalJoints.forEach((petal, idx) => {
+          // Déphasage organique asynchrone entre les 4 pétales (Alien 1979)
+          const stagger = idx * 0.06;
+          const localProgress = Math.max(0, Math.min(1, (progress - stagger) / Math.max(0.01, 1 - stagger * 0.6)));
+          petal.rotation.x = closedPetalAngle + (openPetalAngle - closedPetalAngle) * localProgress;
         });
         apicalSeal.visible = progress < 0.08;
         innerAssembly.visible = progress > 0.08;
+        innerAssembly.traverse((child) => {
+          if (child.isMesh && child.material && !Array.isArray(child.material) && 'emissiveIntensity' in child.material) {
+            child.material.emissiveIntensity = 0.25 + progress * 1.1;
+          }
+        });
         egg.userData.openProgress = progress;
         egg.userData.open = progress >= 0.98;
       };
@@ -3907,6 +4346,7 @@
     // 8. PUBLIC MODEL: PARASITIC CRAWLER
     // -------------------------------------------------------------------------
     createFacehugger(variant = 'standard') {
+      if (variant === 'royal' || variant === 'royal_facehugger') return this.createRoyalFacehugger();
       const T = this._three();
       const root = new T.Group();
       const isBlackGoo = variant === 'black_goo';
@@ -3931,6 +4371,12 @@
         'central_carpal_body',
         36
       ));
+      // Wave 20 : Sacs respiratoires latéraux pulsants (Alien 1979)
+      const sacMat = isBlackGoo
+        ? this._material('skin', { color: 0x27272a, roughness: 0.35, clearcoat: 0.3 })
+        : this._material('skin', { color: 0xd4c3a3, roughness: 0.48, clearcoat: 0.35 });
+      root.add(this._ellipsoid(sacMat, { x: 0.26, y: 0.18, z: 0.42 }, { x: -0.62, y: 0.56, z: 0.05 }, 'respiratory_sac_left', 14));
+      root.add(this._ellipsoid(sacMat, { x: 0.26, y: 0.18, z: 0.42 }, { x: 0.62, y: 0.56, z: 0.05 }, 'respiratory_sac_right', 14));
       for (let plateIndex = 0; plateIndex < 5; plateIndex++) {
         root.add(this._ellipsoid(
           joints,
@@ -4046,18 +4492,17 @@
           6
         ));
       }
-      // Keep the detailed silhouette while counterbalancing the global player
-      // scale applied by the game. The resulting parasite is visibly smaller
-      // than a human head instead of spanning the whole upper body.
+      // Canon 1:1 biometrics: compact body ~0.35m, finger span ~0.25m, prehensile tail ~0.9m
       const scaledAssembly = new T.Group();
       scaledAssembly.name = 'crawler_scaled_assembly';
       while (root.children.length) scaledAssembly.add(root.children[0]);
-      scaledAssembly.scale.setScalar(0.82);
+      scaledAssembly.scale.setScalar(0.35);
       root.add(scaledAssembly);
+      this.placeOnGround(root, 0);
 
       const facehugger = this._finalize(root, {
         modelType: 'facehugger',
-        height: 0.66,
+        height: 0.35,
         forwardAxis: '+Z',
         animationJoints: {
           legs: Array.from({ length: 8 }, (_, index) => `crawler_leg_${index}`),
@@ -4132,19 +4577,51 @@
     }
 
     createRoyalFacehugger() {
+      const T = this._three();
       const hugger = this.createFacehugger();
-      hugger.name = 'royal_superfacehugger';
+      hugger.name = 'royal_facehugger';
       hugger.scale.setScalar(1.28);
       const royalArmorMat = this._material('chitin', {
         color: 0x3b1d11,
         roughness: 0.35,
         metalness: 0.4
       });
+      const webbingMat = this._material('membrane', {
+        color: 0x5c2b18,
+        roughness: 0.45,
+        metalness: 0.15,
+        transparent: true,
+        opacity: 0.82
+      });
       hugger.traverse((child) => {
         if (child.isMesh && child.name.includes('body')) {
           child.material = royalArmorMat;
         }
       });
+      // Palmures chitineuses interdigitales et plaques dorsales blindées (Alien 3)
+      for (let side = -1; side <= 1; side += 2) {
+        for (let w = 0; w < 3; w++) {
+          const web = this._box(
+            webbingMat,
+            { x: 0.28, y: 0.018, z: 0.14 },
+            { x: side * 0.24, y: 0.08, z: -0.14 + w * 0.14 },
+            `webbing_membrane_${side > 0 ? 'r' : 'l'}_${w}`
+          );
+          web.rotation.y = side * (0.25 - w * 0.15);
+          hugger.add(web);
+        }
+      }
+      for (let s = 0; s < 3; s++) {
+        const spine = this._cone(
+          royalArmorMat,
+          0.035,
+          0.11,
+          { x: 0, y: 0.16, z: -0.06 + s * 0.11 },
+          { x: -0.35, y: 0, z: 0 },
+          `royal_dorsal_spine_${s}`
+        );
+        hugger.add(spine);
+      }
       return hugger;
     }
 
@@ -4436,10 +4913,21 @@
           ));
         });
 
+        // Biometric 1:1 Canon scaling: Romulus Chrysalis Cocoon is 1.95m tall
+        const cocoonScale = 1.95 / 3.25;
+        const cocoonAssembly = new T.Group();
+        cocoonAssembly.name = 'cocoon_biometric_assembly';
+        while (root.children.length > 0) {
+          cocoonAssembly.add(root.children[0]);
+        }
+        cocoonAssembly.scale.setScalar(cocoonScale);
+        root.add(cocoonAssembly);
+        this.placeOnGround(root, 0);
+
         return this._finalize(root, {
           modelType: 'chestburster',
           chrysalis: true,
-          height: 3.25,
+          height: 1.95,
           animationJoints: [
             'pod_membrane',
             'amniotic_core',
@@ -4490,12 +4978,29 @@
         );
       }
       this._addTail(root, hide, chitin, { x: 0, y: 0.58, z: -0.72 }, 3.1, 0.3, -0.38, 0.11);
+      // Wave 21 : Segments dorsaux articulés du Chestburster standard pour ondulation sinueuse en S (Alien 1979)
+      for (let cs = 0; cs < 4; cs++) {
+        root.add(this._ellipsoid(
+          chitin,
+          { x: 0.24 - cs * 0.03, y: 0.14 - cs * 0.015, z: 0.22 },
+          { x: 0, y: 0.78 - cs * 0.04, z: 0.25 - cs * 0.34 },
+          `chestburster_seg_${cs}`,
+          10
+        ));
+      }
       this._addCarapaceSpines(root, chitin, 0.94, 7, 0.65, 0.52, -1);
+      // Canon 1:1 biometrics: serpentine vermiform body ~0.45m (Wave 25 : échelle 1:1 corrigée 0.09 -> 0.38)
+      const scaledAssembly = new T.Group();
+      scaledAssembly.name = 'chestburster_scaled_assembly';
+      while (root.children.length) scaledAssembly.add(root.children[0]);
+      scaledAssembly.scale.setScalar(0.38);
+      root.add(scaledAssembly);
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'chestburster',
         chrysalis: false,
-        height: 1.42,
-        animationJoints: ['juvenile_arm_-1', 'juvenile_arm_1', 'articulated_jaw']
+        height: 0.45,
+        animationJoints: ['juvenile_arm_-1', 'juvenile_arm_1', 'articulated_jaw', 'segmented_tail']
       });
     }
 
@@ -4504,6 +5009,7 @@
     // -------------------------------------------------------------------------
     createAdult(caste) {
       const normalizedCaste = String(caste || 'drone').toLowerCase();
+      if (normalizedCaste === 'swarmers' || normalizedCaste === 'swarmer' || normalizedCaste === 'swarmer_pack') return this.createSwarmerPack();
       if (normalizedCaste === 'runner') return this._createRunner();
       if (normalizedCaste === 'crusher') return this._createCrusher();
       if (normalizedCaste === 'mantis_drone' || normalizedCaste === 'mantis') return this.createMantisDrone();
@@ -4517,7 +5023,9 @@
       if (normalizedCaste === 'crab_drone' || normalizedCaste === 'crab') return this.createCrabDrone();
       if (normalizedCaste === 'charger') return this._createUprightAdult('charger');
       if (normalizedCaste === 'infiltrator') return this._createUprightAdult('infiltrator');
+      if (normalizedCaste === 'stalker') return this._createUprightAdult('pathogen_stalker');
       if (normalizedCaste === 'pathogen_stalker' || normalizedCaste === 'pathogen') return this._createUprightAdult('pathogen_stalker');
+      if (normalizedCaste === 'protomorph') return this.createCovenantXenomorph();
       if (normalizedCaste === 'snake_alien' || normalizedCaste === 'snake') return this._createUprightAdult('snake_alien');
       if (normalizedCaste === 'spider_alien' || normalizedCaste === 'spider') return this._createUprightAdult('spider_alien');
       if (normalizedCaste === 'flying_queen') return this._createUprightAdult('flying_queen');
@@ -4600,7 +5108,31 @@
       if (normalizedCaste === 'magma_crusher_behemoth_prime') return this._createUprightAdult('magma_crusher_behemoth_prime');
       if (normalizedCaste === 'shadow_stalker_phantom_apex') return this._createUprightAdult('shadow_stalker_phantom_apex');
       if (normalizedCaste === 'acid_queen_matriarch_omega') return this._createUprightAdult('acid_queen_matriarch_omega');
-      if (normalizedCaste === 'chitin_shield_crusher_juggernaut') return this._createUprightAdult('chitin_shield_crusher_juggernaut');
+if (normalizedCaste === 'chitin_shield_crusher_juggernaut') return this._createUprightAdult('chitin_shield_crusher_juggernaut');
+      if (normalizedCaste === 'pathogen_popper') return this._createUprightAdult('pathogen_popper');
+      if (normalizedCaste === 'pathogen_blight') return this._createUprightAdult('pathogen_blight');
+      if (normalizedCaste === 'pathogen_mimic') return this._createUprightAdult('pathogen_mimic');
+      if (normalizedCaste === 'harbinger') return this._createUprightAdult('harbinger');
+      if (normalizedCaste === 'engineer_hybrid') return this._createUprightAdult('engineer_hybrid');
+      if (normalizedCaste === 'arcology_lurker') return this._createUprightAdult('arcology_lurker');
+      if (normalizedCaste === 'atarax_ripper') return this._createUprightAdult('atarax_ripper');
+      if (normalizedCaste === 'caravan_stalker') return this._createUprightAdult('caravan_stalker');
+      if (normalizedCaste === 'dust_runner') return this._createUprightAdult('dust_runner');
+      if (normalizedCaste === 'exploder') return this._createUprightAdult('exploder');
+      if (normalizedCaste === 'foundry_crusher') return this._createUprightAdult('foundry_crusher');
+      if (normalizedCaste === 'foundry_drone') return this._createUprightAdult('foundry_drone');
+      if (normalizedCaste === 'k_series_yellow_xenomorph' || normalizedCaste === 'k_series') return this._createUprightAdult('k_series_yellow_xenomorph');
+      if (normalizedCaste === 'monica_line' || normalizedCaste === 'monica') return this._createUprightAdult('monica_line');
+      if (normalizedCaste === 'neuro_xeno_drone' || normalizedCaste === 'neuro_xeno') return this._createUprightAdult('neuro_xeno_drone');
+      if (normalizedCaste === 'pale_crucible_hunter' || normalizedCaste === 'crucible_hunter') return this._createUprightAdult('pale_crucible_hunter');
+      if (normalizedCaste === 'reef_spitter') return this._createUprightAdult('reef_spitter');
+      if (normalizedCaste === 'reef_stalker') return this._createUprightAdult('reef_stalker');
+      if (normalizedCaste === 'ripper_queen') return this._createUprightAdult('ripper_queen');
+      if (normalizedCaste === 'salvage_hive_brute') return this._createUprightAdult('salvage_hive_brute');
+      if (normalizedCaste === 'siege_royal') return this._createUprightAdult('siege_royal');
+      if (normalizedCaste === 'specimen_six_line' || normalizedCaste === 'specimen_six') return this._createUprightAdult('specimen_six_line');
+      if (normalizedCaste === 'warden') return this._createUprightAdult('warden');
+      if (normalizedCaste === 'ravager') return this._createUprightAdult('ravager');
       return this._createUprightAdult(normalizedCaste);
     }
 
@@ -4677,7 +5209,31 @@
       const magmaCrusherBehemothPrime = caste === 'magma_crusher_behemoth_prime';
       const shadowStalkerPhantomApex = caste === 'shadow_stalker_phantom_apex';
       const acidQueenMatriarchOmega = caste === 'acid_queen_matriarch_omega';
-      const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernaut';
+const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernaut';
+      const pathogenPopper = caste === 'pathogen_popper';
+      const pathogenBlight = caste === 'pathogen_blight';
+      const pathogenMimic = caste === 'pathogen_mimic';
+      const harbinger = caste === 'harbinger';
+      const engineerHybrid = caste === 'engineer_hybrid';
+      const arcologyLurker = caste === 'arcology_lurker';
+      const ataraxRipper = caste === 'atarax_ripper';
+      const caravanStalker = caste === 'caravan_stalker';
+      const dustRunner = caste === 'dust_runner';
+      const exploder = caste === 'exploder';
+      const foundryCrusher = caste === 'foundry_crusher';
+      const foundryDrone = caste === 'foundry_drone';
+      const kSeriesYellow = caste === 'k_series_yellow_xenomorph' || caste === 'k_series';
+      const monicaLine = caste === 'monica_line' || caste === 'monica';
+      const neuroXenoDrone = caste === 'neuro_xeno_drone' || caste === 'neuro_xeno';
+      const paleCrucibleHunter = caste === 'pale_crucible_hunter' || caste === 'crucible_hunter';
+      const reefSpitter = caste === 'reef_spitter';
+      const reefStalker = caste === 'reef_stalker';
+      const ripperQueen = caste === 'ripper_queen';
+      const salvageHiveBrute = caste === 'salvage_hive_brute';
+      const siegeRoyal = caste === 'siege_royal';
+      const specimenSixLine = caste === 'specimen_six_line' || caste === 'specimen_six';
+      const warden = caste === 'warden';
+      const ravager = caste === 'ravager';
       const pathogenBrute = caste === 'pathogen_brute';
       const gridAlien = caste === 'grid_alien';
       const defender = caste === 'defender';
@@ -4718,8 +5274,39 @@
       const lurker = caste === 'lurker';
       const gorillaAlien = caste === 'gorilla_alien';
 
-      const scale = acidQueenMatriarchOmega ? 1.74 : (magmaCrusherBehemothPrime ? 1.69 : (chitinShieldCrusherJuggernaut ? 1.41 : (shadowStalkerPhantomApex ? 1.15 : (acidBlisterBroodmother ? 1.73 : (obsidianSlagTitan ? 1.68 : (chitinArmoredCrusher ? 1.40 : (stalkerPhantomInfiltrator ? 1.15 : (corrosiveBileQueen ? 1.72 : (magmaCrustBehemoth ? 1.67 : (armoredSiegeStrider ? 1.39 : (stalkerShadowLurker ? 1.16 : (sporeBlisterMatriarch ? 1.70 : (obsidianMantleGoliath ? 1.66 : (chitinPlatedVanguard ? 1.38 : (spectralChameleonWraith ? 1.15 : (acidSporeCarrierQueen ? 1.71 : (pyroSlagJuggernaut ? 1.57 : (biomechDuneStrider ? 1.33 : (shadowCrawlerAmbusher ? 1.14 : (queenMother ? 1.75 : (ancientProgenitorQueen ? 1.74 : (myceliumQueenBroodmother ? 1.73 : (omegaPrimeEmpress ? 1.72 : (matriarchQueen ? 1.68 : (empress ? 1.65 : (primordialEngineerDeaconApex ? 1.55 : (synthChitinHybridXeno ? 1.35 : (radioactiveChernobylXeno ? 1.29 : (wingedNightStalker ? 1.25 : (titanCrusherBerserker ? 1.64 : (flyingQueen ? 1.58 : (king ? 1.62 : (ultramorph ? 1.56 : (deaconess ? 1.55 : (magmaCrustCrusher ? 1.55 : (wingedHarpyQueen ? 1.54 : (titanBoneBehemoth ? 1.53 : (goliathSiegeCrusher ? 1.52 : (cyberImplantRavager ? 1.49 : (chitinShieldPhalanx ? 1.48 : (raven ? 1.48 : (abomination ? 1.48 : (tungstenRibRavager ? 1.47 : (armoredJuggernaut ? 1.46 : (empressPraetorianVanguard ? 1.45 : (boneCrusherRavager ? 1.45 : (royalChestbursterAdult ? 1.44 : (pathogenBrute ? 1.44 : (obsidienneEmpressGuard ? 1.43 : (royal ? 1.42 : (acidBoilerMatriarch ? 1.41 : (berserkerAlien ? 1.4 : (praetorianExecutioner ? 1.39 : (alpha ? 1.38 : (pyroSlagXenomorph ? 1.37 : (gorillaAlien ? 1.36 : (newborn ? 1.35 : (irradiatedReactorXeno ? 1.34 : (plasmaFusedXeno ? 1.34 : (deaconAdult ? 1.34 : (royalGuard ? 1.33 : (parasiticCarrier ? 1.32 : (charger ? 1.32 : (corrosiveOvomorphCarrier ? 1.31 : (xenoborg ? 1.3 : (fungalMyceliumHost ? 1.29 : (anubiteXeno ? 1.28 : (bioMechanicalDefianceStalker ? 1.28 : (abyssalTrenchXeno ? 1.28 : (bullSpitter ? 1.28 : (palatine ? 1.28 : (voidVacuumStalker ? 1.27 : (razorWingGliderXeno ? 1.26 : (neomorphApex ? 1.26 : (causticBileBursterAdult ? 1.25 : (mutagenicSporeBurster ? 1.25 : (neomorphBloodbursterAlpha ? 1.25 : (cryoStalkerXeno ? 1.24 : (arachnidAlien ? 1.24 : (guardian ? 1.24 : (tarkatanStalker ? 1.23 : (neuroToxinWaspXeno ? 1.22 : (arachnoSpitter ? 1.22 : (carrier ? 1.22 : (bioElectricEelXeno ? 1.21 : (scorpionSpitter ? 1.21 : (predalien ? 1.32 : (chrysalisWarrior ? 1.25 : (defender ? 1.18 : (spiderAlien ? 1.2 : (snakeAlien ? 1.18 : (chameleonOpticStalker ? 1.16 : (pathogenStalker ? 1.16 : (gridAlien ? 1.15 : (deacon ? 1.12 : (flyingDrone ? 1.12 : (neomorph ? 1.08 : (redDrone ? 1.08 : (phantomLurker ? 1.07 : (warrior ? 1.06 : (infiltrator ? 1.05 : (lurker ? 1.04 : (boiler ? 1.04 : (offspring ? 1.15 : (burster ? 0.96 : (bodyburster ? 0.92 : 1))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+      // Canon 1:1 Biometric Scaling (1 Three.js unit = 1 meter):
+      // Drone: 2.15m (0.4266), Warrior: 2.30m (0.4563), Neomorph: 2.05m (0.4067),
+      // Predalien: 2.60m (0.5159), Newborn: 2.70m (0.5357), Praetorian: 3.20m (0.5424), Queen: 4.50m (0.7009)
+      const canonScale = royal ? 0.7009 : (guardian ? 0.5424 : (predalien ? 0.5159 : (newborn ? 0.5357 : (neomorph ? 0.4067 : (warrior ? 0.4563 : 0.4266)))));
+      const relativeModifier = pathogenPopper ? 0.28 : (ripperQueen ? 1.68 : (foundryCrusher ? 1.42 : (siegeRoyal ? 1.38 : (engineerHybrid ? 1.35 : (monicaLine ? 1.32 : (warden ? 1.30 : (salvageHiveBrute ? 1.28 : (ravager ? 1.26 : (ataraxRipper ? 1.22 : (harbinger ? 1.18 : (kSeriesYellow ? 1.08 : (specimenSixLine ? 1.08 : (pathogenMimic ? 1.08 : (caravanStalker ? 1.06 : (paleCrucibleHunter ? 1.06 : (reefStalker ? 1.06 : (foundryDrone ? 1.05 : (pathogenBlight ? 1.05 : (reefSpitter ? 1.05 : (arcologyLurker ? 1.04 : (neuroXenoDrone ? 1.02 : (exploder ? 1.02 : (dustRunner ? 0.95 : acidQueenMatriarchOmega ? 1.74 : (magmaCrusherBehemothPrime ? 1.69 : (chitinShieldCrusherJuggernaut ? 1.41 : (shadowStalkerPhantomApex ? 1.15 : (acidBlisterBroodmother ? 1.73 : (obsidianSlagTitan ? 1.68 : (chitinArmoredCrusher ? 1.40 : (stalkerPhantomInfiltrator ? 1.15 : (corrosiveBileQueen ? 1.72 : (magmaCrustBehemoth ? 1.67 : (armoredSiegeStrider ? 1.39 : (stalkerShadowLurker ? 1.16 : (sporeBlisterMatriarch ? 1.70 : (obsidianMantleGoliath ? 1.66 : (chitinPlatedVanguard ? 1.38 : (spectralChameleonWraith ? 1.15 : (acidSporeCarrierQueen ? 1.71 : (pyroSlagJuggernaut ? 1.57 : (biomechDuneStrider ? 1.33 : (shadowCrawlerAmbusher ? 1.14 : (queenMother ? 1.75 : (ancientProgenitorQueen ? 1.74 : (myceliumQueenBroodmother ? 1.73 : (omegaPrimeEmpress ? 1.72 : (matriarchQueen ? 1.68 : (empress ? 1.65 : (primordialEngineerDeaconApex ? 1.55 : (synthChitinHybridXeno ? 1.35 : (radioactiveChernobylXeno ? 1.29 : (wingedNightStalker ? 1.25 : (titanCrusherBerserker ? 1.64 : (flyingQueen ? 1.58 : (king ? 1.62 : (ultramorph ? 1.56 : (deaconess ? 1.55 : (magmaCrustCrusher ? 1.55 : (wingedHarpyQueen ? 1.54 : (titanBoneBehemoth ? 1.53 : (goliathSiegeCrusher ? 1.52 : (cyberImplantRavager ? 1.49 : (chitinShieldPhalanx ? 1.48 : (raven ? 1.48 : (abomination ? 1.48 : (tungstenRibRavager ? 1.47 : (armoredJuggernaut ? 1.46 : (empressPraetorianVanguard ? 1.45 : (boneCrusherRavager ? 1.45 : (royalChestbursterAdult ? 1.44 : (pathogenBrute ? 1.44 : (obsidienneEmpressGuard ? 1.43 : (acidBoilerMatriarch ? 1.41 : (berserkerAlien ? 1.4 : (praetorianExecutioner ? 1.39 : (alpha ? 1.38 : (pyroSlagXenomorph ? 1.37 : (gorillaAlien ? 1.36 : (irradiatedReactorXeno ? 1.34 : (plasmaFusedXeno ? 1.34 : (deaconAdult ? 1.34 : (royalGuard ? 1.33 : (parasiticCarrier ? 1.32 : (charger ? 1.32 : (corrosiveOvomorphCarrier ? 1.31 : (xenoborg ? 1.3 : (fungalMyceliumHost ? 1.29 : (anubiteXeno ? 1.28 : (bioMechanicalDefianceStalker ? 1.28 : (abyssalTrenchXeno ? 1.28 : (bullSpitter ? 1.28 : (palatine ? 1.28 : (voidVacuumStalker ? 1.27 : (razorWingGliderXeno ? 1.26 : (neomorphApex ? 1.26 : (causticBileBursterAdult ? 1.25 : (mutagenicSporeBurster ? 1.25 : (neomorphBloodbursterAlpha ? 1.25 : (cryoStalkerXeno ? 1.24 : (arachnidAlien ? 1.24 : (tarkatanStalker ? 1.23 : (neuroToxinWaspXeno ? 1.22 : (arachnoSpitter ? 1.22 : (carrier ? 1.22 : (bioElectricEelXeno ? 1.21 : (scorpionSpitter ? 1.21 : (chrysalisWarrior ? 1.25 : (defender ? 1.18 : (spiderAlien ? 1.2 : (snakeAlien ? 1.18 : (chameleonOpticStalker ? 1.16 : (pathogenStalker ? 1.16 : (gridAlien ? 1.15 : (deacon ? 1.12 : (flyingDrone ? 1.12 : (redDrone ? 1.08 : (phantomLurker ? 1.07 : (infiltrator ? 1.05 : (lurker ? 1.04 : (boiler ? 1.04 : (offspring ? 1.15 : (burster ? 0.96 : (bodyburster ? 0.92 : 1)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))));
+      const isSuperRoyal = empress || matriarchQueen || queenMother;
+      const isCanonSpecific = (royal && !isSuperRoyal) || guardian || predalien || newborn || neomorph || warrior || caste === 'drone';
+      const scale = isSuperRoyal ? (canonScale * 1.28) : (isCanonSpecific ? canonScale : (canonScale * relativeModifier));
       let chitinColor = 0x0b1518;
+      if (pathogenPopper) chitinColor = 0x4d7c0f; // Popper PathogÃ¨ne (Aliens: Fireteam Elite)
+      else if (pathogenBlight) chitinColor = 0x365314; // Blight PathogÃ¨ne Brume Acide (Aliens: Fireteam Elite)
+      else if (pathogenMimic) chitinColor = 0x111827; // Mimic PathogÃ¨ne ProtÃ©iforme (Prometheus / Fire & Stone)
+      else if (harbinger) chitinColor = 0x1e1b4b; // HÃ©raut PathogÃ¨ne Indigo Pur (Tantalus Frontier)
+      else if (engineerHybrid) chitinColor = 0xe2e8f0; // Hybride IngÃ©nieur Primordial MarbrÃ© (Prometheus / AFE2)
+      else if (arcologyLurker) chitinColor = 0x1e293b; // RÃ´deur d'Arcologie Furtif (Alien: Isolation / Tantalus)
+      else if (ataraxRipper) chitinColor = 0x172554; // Rippeur ATARAX Bleu Cobalt (Tantalus Frontier)
+      else if (caravanStalker) chitinColor = 0x78716c; // Traqueur de Caravane Gris PoussiÃ¨re (Tantalus Frontier)
+      else if (dustRunner) chitinColor = 0xa16207; // Runner des Dunes Ambre Ocre (Tantalus Frontier)
+      else if (exploder) chitinColor = 0xca8a04; // Explodeur Acide Bile Jaune Or (Fireteam Elite 2)
+      else if (foundryCrusher) chitinColor = 0x431407; // Crusher de Fonderie Scories & Lave Fiorina 161
+      else if (foundryDrone) chitinColor = 0x18181b; // Drone de Fonderie Noir Suie Fiorina 161
+      else if (kSeriesYellow) chitinColor = 0xeab308; // XÃ©nomorphe SÃ©rie K Jaune Moutarde (Warhammer / Extinction)
+      else if (monicaLine) chitinColor = 0x991b1b; // LignÃ©e Monica PrÃ©torienne Alpha Carmin (Aliens: Fireteam Elite)
+      else if (neuroXenoDrone) chitinColor = 0x0f172a; // Drone Neuro-ContrÃ´lÃ© avec Harnais TÃ©lÃ©mÃ©trique Weyland
+      else if (paleCrucibleHunter) chitinColor = 0xf8fafc; // Chasseur du Creuset PÃ¢le AlbÃ¢tre LV-223
+      else if (reefSpitter) chitinColor = 0x0d9488; // Cracheur RÃ©cifal OcÃ©anique Ceto Teal
+      else if (reefStalker) chitinColor = 0x06b6d4; // Traqueur RÃ©cifal Bioluminescent Cyan Ceto
+      else if (ripperQueen) chitinColor = 0x3b0764; // Reine Rippeur Pourpre FÃ©rale Royale (Tantalus Frontier)
+      else if (salvageHiveBrute) chitinColor = 0x57534e; // Brute de RÃ©cupÃ©ration Ferraille & Rouille Bronze
+      else if (siegeRoyal) chitinColor = 0x262626; // Garde SiÃ¨ge Royal Pavois d'Obsidienne ImpÃ©nÃ©trable
+      else if (specimenSixLine) chitinColor = 0x050505; // SpÃ©cimen Six Ã‰bÃ¨ne MarquÃ© au CrÃ¢ne (AvP 2010)
+      else if (warden) chitinColor = 0x334155; // Warden Sentinelle de Confinement Acier Bleu
+      else if (ravager) chitinColor = 0x292524; // Ravageur d'Assaut Os CalcifiÃ© Sombre (AvP Extinction)
       if (empress) chitinColor = 0x31102f; // Matriarche Ancienne Empress (AvP 2000 / 2010)
       else if (matriarchQueen) chitinColor = 0x1c1917; // Reine Matriarche Primordiale Calcifiée (Colonial Marines / Fireteam Elite)
       else if (ultramorph) chitinColor = 0x475569; // Ultramorph Titan Ingénieur (Prometheus Early Canon)
@@ -6106,10 +6693,12 @@
           ));
         }
       }
+      this.placeOnGround(root, 0);
+      const canonHeight = royal ? 4.50 : (guardian ? 3.20 : (newborn ? 2.70 : (predalien ? 2.60 : (warrior ? 2.30 : (neomorph ? 2.05 : 2.15)))));
       return this._finalize(root, {
         modelType: 'adult',
         caste,
-        height: (royal ? 7.4 : (alpha ? 6.8 : (guardian ? 6.25 : 5.25))),
+        height: canonHeight,
         animationJoints: {
           head: 'cranial_dome',
           jaw: 'articulated_jaw',
@@ -6126,8 +6715,9 @@
       const T = this._three();
       const root = new T.Group();
       root.name = 'adult_runner';
-      const primary = this._material('chitin', { color: 0x9a8980, roughness: 0.42, metalness: 0.12, clearcoat: 0.54 });
-      const secondary = this._material('resin', { color: 0x8e8174, opacity: 1, transparent: false });
+      // Canon Alien 3 : Crâne lisse fuselé couleur bronze / caramel
+      const primary = this._material('chitin', { color: 0xa16207, roughness: 0.38, metalness: 0.22, clearcoat: 0.65 });
+      const secondary = this._material('resin', { color: 0x78350f, opacity: 1, transparent: false });
       const bone = this._material('bone', { color: 0xc7b58b });
 
       root.add(this._ellipsoid(
@@ -6181,10 +6771,17 @@
       }
       this._addTail(root, primary, secondary, { x: 0, y: 1.55, z: -1.42 }, 5.5, 0.42, 0.55, 0.13);
       this._addCarapaceSpines(root, primary, 2.05, 11, 0.78, 1.42, -1);
+      // Canon 1:1 biometrics: low quadruped runner ~1.85m height (Alien 3)
+      const runnerAssembly = new T.Group();
+      runnerAssembly.name = 'runner_assembly';
+      while (root.children.length) runnerAssembly.add(root.children[0]);
+      runnerAssembly.scale.setScalar(1.85 / 2.55);
+      root.add(runnerAssembly);
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'runner',
-        height: 2.55,
+        height: 1.85,
         animationJoints: {
           head: 'runner_head', jaw: 'articulated_jaw', tail: 'segmented_tail',
           legs: Array.from({ length: 4 }, (_, index) => `runner_leg_${index}`)
@@ -6200,7 +6797,8 @@
       const T = this._three();
       const root = new T.Group();
       root.name = 'adult_crusher';
-      const scale = 1.45;
+      // Canon 1:1 biometrics: 3.5m armored ram with bulletproof cephalic shield
+      const scale = 3.50 / 3.80;
       const primary = this._material('chitin', { color: 0x18181b, roughness: 0.4, metalness: 0.52 });
       const secondary = this._material('chitinWarm', { color: 0x27272a });
       const bone = this._material('bone', { color: 0xa1a1aa });
@@ -6281,10 +6879,11 @@
       }
       this._addTail(root, primary, bone, { x: 0, y: 1.8 * scale, z: -1.8 * scale }, 6.2 * scale, 0.5 * scale, 0.65 * scale, 0.16 * scale);
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'crusher',
-        height: 3.8 * scale,
+        height: 3.50,
         animationJoints: Array.from({ length: 4 }, (_, index) => `crusher_leg_${index}`)
       });
     }
@@ -6637,12 +7236,23 @@
         'labhound_tracker'
       ));
 
+      // Biometric 1:1 Canon scaling: K-9 Service Dog / Cyber-Hound is 0.78m tall (Alien 3)
+      const houndScale = 0.78 / 2.25;
+      const houndAssembly = new T.Group();
+      houndAssembly.name = 'hound_biometric_assembly';
+      while (root.children.length > 0) {
+        houndAssembly.add(root.children[0]);
+      }
+      houndAssembly.scale.setScalar(houndScale);
+      root.add(houndAssembly);
+      this.placeOnGround(root, 0);
+
       return this._finalize(root, {
         modelType: 'serviceAnimal',
         subtype: isCyberHound ? 'weyland_cyber_hound' : 'labhound',
         requestedSubtype: requestedType,
         forwardAxis: '+Z',
-        height: 2.25,
+        height: 0.78,
         animationJoints: {
           head: 'labhound_head',
           tail: 'labhound_tail',
@@ -6676,6 +7286,8 @@
       if (normalizedType === 'powerloader') return this._createExosuit();
       if (normalizedType === 'labhound' || normalizedType === 'weyland_cyber_hound') return this._createServiceAnimal(requestedType);
       if (normalizedType === 'labrodent') return this._createLaboratoryRodent(requestedType);
+      if (normalizedType === 'sentry_turret' || normalizedType === 'turret' || normalizedType === 'sentry_gun') return this.createUA571CTurret();
+      if (normalizedType === 'security_drone' || normalizedType === 'skimmer_scan_drone') return this.createSecurityDrone();
 
       const imported = global.HiveAssetLibrary?.instantiate?.(normalizedType, { height: 4.25 });
       if (imported) {
@@ -6713,12 +7325,14 @@
       }
 
       const root = this._createHumanFigure(normalizedType, false);
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'human',
         subtype: normalizedType,
         requestedSubtype: requestedType,
         forwardAxis: '+Z',
-        height: 4.25
+        height: 4.25,
+        canonHeight: 1.80
       });
     }
 
@@ -6877,14 +7491,18 @@
         root.add(this._box(dark, { x: 0.82, y: 0.08, z: 0.52 }, { x: 0, y: 0.34, z: 0 }, 'ration_seal_strip'));
         root.add(this._box(rationLabel, { x: 0.45, y: 0.02, z: 0.28 }, { x: 0, y: 0.33, z: 0.08 }, 'weyland_yutani_food_label'));
       } else if (normalizedType === 'cryopod') {
-        // Chantier 15 : Caisson de stase cryogénique d'hypersommeil (Alien 1979 / Romulus)
+        // Chantier 15 & Wave 12 : Caisson de stase cryogénique d'hypersommeil (Alien 1979 / Romulus)
         const glassMat = this._material('visorGlass', { color: 0x38bdf8, opacity: 0.45 });
         const chassis = this._material('synthetic', { color: 0xe2e8f0, roughness: 0.22, metalness: 0.4 });
+        const cyanLed = this._material('emissiveGreen', { color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 2.8 });
         root.add(this._box(chassis, { x: 1.25, y: 0.45, z: 2.65 }, { x: 0, y: 0.22, z: 0 }, 'cryo_base', true));
         root.add(this._box(dark, { x: 1.05, y: 0.3, z: 2.45 }, { x: 0, y: 0.48, z: 0 }, 'cryo_interior'));
         root.add(this._box(glassMat, { x: 0.98, y: 0.32, z: 2.35 }, { x: 0, y: 0.72, z: 0 }, 'cryo_glass_lid'));
         root.add(this._ellipsoid(metal, { x: 0.35, y: 0.16, z: 0.95 }, { x: 0, y: 0.52, z: -0.1 }, 'sleeper_silhouette'));
         root.add(this._box(screen, { x: 0.42, y: 0.08, z: 0.25 }, { x: 0, y: 0.52, z: 1.15 }, 'cryo_vitals_screen'));
+        root.add(this._segment(metal, new T.Vector3(-0.52, 0.35, -0.6), new T.Vector3(-0.52, 0.72, -0.6), 0.04, 0.04, 'cryo_piston_left'));
+        root.add(this._segment(metal, new T.Vector3(0.52, 0.35, -0.6), new T.Vector3(0.52, 0.72, -0.6), 0.04, 0.04, 'cryo_piston_right'));
+        root.add(this._box(cyanLed, { x: 0.18, y: 0.05, z: 0.05 }, { x: 0, y: 0.52, z: 1.28 }, 'cryo_status_led'));
       } else if (normalizedType === 'blackgoo' || normalizedType === 'mutagen') {
         // Chantier 18 : Canister de fluide pathogène mutagène noir Z-01 (Prometheus / Romulus)
         const glass = this._material('visorGlass', { color: 0x1e293b, opacity: 0.65 });
@@ -6956,20 +7574,69 @@
       } else if (normalizedType === 'terminal' || normalizedType === 'seegson_terminal') {
         // Chantier 33 & 40 : Terminal mural Seegson / Weyland-Yutani 9 pouces CRT (Alien: Isolation)
         const casing = this._material('synthetic', { color: 0x94a3b8, roughness: 0.42, metalness: 0.2 });
-        const crtAmber = this._material('emissiveAmber', { color: 0xf59e0b, emissiveIntensity: 1.6 });
-        root.add(this._box(casing, { x: 1.1, y: 1.4, z: 0.35 }, { x: 0, y: 0.7, z: 0 }, 'terminal_housing', true));
-        root.add(this._box(crtAmber, { x: 0.68, y: 0.52, z: 0.06 }, { x: 0, y: 0.92, z: 0.18 }, 'crt_screen_9inch'));
-        root.add(this._box(dark, { x: 0.8, y: 0.28, z: 0.22 }, { x: 0, y: 0.28, z: 0.22 }, 'keyboard_bevel', true));
-        root.add(this._box(warning, { x: 0.2, y: 0.04, z: 0.05 }, { x: 0, y: 0.55, z: 0.18 }, 'cassette_drive_slot'));
+        const crtAmber = this._material('emissiveAmber', { color: 0xf59e0b, emissive: 0xd97706, emissiveIntensity: 1.6 });
+        const mountMat = this._material('darkMetal', { color: 0x1e293b, roughness: 0.35, metalness: 0.88 });
+
+        // Platine murale d'ancrage lourd et chemin de cÃ¢bles vertical sol-plafond
+        root.add(this._box(mountMat, { x: 1.25, y: 1.6, z: 0.08 }, { x: 0, y: 0.7, z: -0.1 }, 'terminal_wall_mount', true));
+        root.add(this._segment(mountMat, new T.Vector3(0, 0, -0.06), new T.Vector3(0, 4.2, -0.06), 0.045, 0.045, 'terminal_cable_trunking', 8));
+        root.add(this._box(mountMat, { x: 0.3, y: 0.7, z: 0.25 }, { x: 0, y: 0.35, z: 0.05 }, 'terminal_pedestal_stand', true));
+
+        // BoÃ®tier principal 9 pouces CRT et clavier inclinÃ©
+        root.add(this._box(casing, { x: 1.1, y: 1.4, z: 0.35 }, { x: 0, y: 0.7, z: 0.1 }, 'terminal_housing', true));
+        root.add(this._box(crtAmber, { x: 0.68, y: 0.52, z: 0.06 }, { x: 0, y: 0.92, z: 0.28 }, 'crt_screen_9inch'));
+        root.add(this._box(dark, { x: 0.8, y: 0.28, z: 0.22 }, { x: 0, y: 0.28, z: 0.32 }, 'keyboard_bevel', true));
+        root.add(this._box(warning, { x: 0.2, y: 0.04, z: 0.05 }, { x: 0, y: 0.55, z: 0.28 }, 'cassette_drive_slot'));
       } else if (normalizedType === 'camera' || normalizedType === 'security_camera') {
-        // Chantier 33 : Caméra de sécurité motorisée CRT Weyland-Yutani (Alien: Isolation)
-        const camMetal = this._material('darkMetal', { color: 0x0f172a, roughness: 0.3 });
-        const lensLed = this._material('emissiveGreen', { color: 0x22c55e, emissiveIntensity: 2.0 });
-        root.add(this._box(camMetal, { x: 0.3, y: 0.4, z: 0.18 }, { x: 0, y: 0.2, z: 0 }, 'camera_wall_bracket', true));
-        root.add(this._segment(camMetal, new T.Vector3(0, 0.2, 0.1), new T.Vector3(0, 0.2, 0.5), 0.06, 0.06, 'camera_swivel_arm', 10));
-        root.add(this._box(camMetal, { x: 0.28, y: 0.32, z: 0.75 }, { x: 0, y: 0.2, z: 0.85 }, 'camera_casing', true));
-        root.add(this._ring(dark, 0.16, 0.03, { x: 0, y: 0.2, z: 1.24 }, { x: 0, y: 0, z: 0 }, 'camera_lens_hood'));
-        root.add(this._ellipsoid(lensLed, { x: 0.08, y: 0.08, z: 0.05 }, { x: 0, y: 0.2, z: 1.25 }, 'camera_starlight_sensor', 12));
+        // Chantier 33 : CamÃ©ra de sÃ©curitÃ© motorisÃ©e CRT Weyland-Yutani (Alien: Isolation)
+        const camMetal = this._material('darkMetal', { color: 0x0f172a, roughness: 0.3, metalness: 0.85 });
+        const lensLed = this._material('emissiveGreen', { color: 0x22c55e, emissive: 0x16a34a, emissiveIntensity: 2.2 });
+        const conduitMat = this._material('industrial', { color: 0x334155, roughness: 0.45, metalness: 0.8 });
+
+        // 1. Platine d'ancrage murale lourde et boÃ®tier de jonction fixe (NE TOURNE PAS avec le balayage)
+        root.add(this._box(camMetal, { x: 0.45, y: 0.52, z: 0.12 }, { x: 0, y: 0.2, z: -0.06 }, 'camera_wall_bracket', true));
+        this._addBolt(root, conduitMat, { x: -0.16, y: 0.4, z: 0.01 }, 0.035, 'cam_bolt_tl');
+        this._addBolt(root, conduitMat, { x: 0.16, y: 0.4, z: 0.01 }, 0.035, 'cam_bolt_tr');
+        this._addBolt(root, conduitMat, { x: -0.16, y: 0.02, z: 0.01 }, 0.035, 'cam_bolt_bl');
+        this._addBolt(root, conduitMat, { x: 0.16, y: 0.02, z: 0.01 }, 0.035, 'cam_bolt_br');
+
+        // Gaine de cÃ¢blage blindÃ©e remontant vers le plafond (4.6m pour rejoindre les poutrelles Ã  y=8.4)
+        root.add(this._segment(conduitMat, new T.Vector3(0, 0.46, -0.04), new T.Vector3(0, 4.6, -0.04), 0.035, 0.035, 'camera_ceiling_conduit', 8));
+        root.add(this._ring(conduitMat, 0.065, 0.02, { x: 0, y: 4.58, z: -0.04 }, { x: Math.PI / 2, y: 0, z: 0 }, 'camera_conduit_collar'));
+
+        // Bras support fixe en col de cygne et pivot
+        root.add(this._segment(camMetal, new T.Vector3(0, 0.2, 0.0), new T.Vector3(0, 0.2, 0.45), 0.065, 0.065, 'camera_swivel_arm', 10));
+        root.add(this._cylinder(camMetal, 0.08, 0.08, 0.15, { x: 0, y: 0.2, z: 0.45 }, { x: 0, y: 0, z: 0 }, 'camera_swivel_pin'));
+
+        // 2. TÃªte pivotante motorisÃ©e (seul ce groupe pivote en balayage !)
+        const swivelHead = new T.Group();
+        swivelHead.name = 'camera_swivel_head';
+        swivelHead.position.set(0, 0.2, 0.45);
+
+        // ChÃ¢ssis de la camÃ©ra et dissipateur thermique
+        swivelHead.add(this._box(camMetal, { x: 0.32, y: 0.34, z: 0.72 }, { x: 0, y: 0, z: 0.36 }, 'camera_casing', true));
+        swivelHead.add(this._box(dark, { x: 0.34, y: 0.04, z: 0.5 }, { x: 0, y: 0.18, z: 0.36 }, 'camera_heatsink_fin'));
+        swivelHead.add(this._ring(dark, 0.17, 0.035, { x: 0, y: 0, z: 0.73 }, { x: 0, y: 0, z: 0 }, 'camera_lens_hood'));
+        const sensorMesh = this._ellipsoid(lensLed, { x: 0.09, y: 0.09, z: 0.05 }, { x: 0, y: 0, z: 0.74 }, 'camera_starlight_sensor', 12);
+        swivelHead.add(sensorMesh);
+
+        // 3. CÃ´ne de vision volumÃ©trique semi-transparent (VFX diÃ©gÃ©tique visualisant le champ surveillÃ©)
+        const coneMat = new T.MeshBasicMaterial({
+          color: 0x22c55e,
+          transparent: true,
+          opacity: 0.09,
+          wireframe: false,
+          depthWrite: false,
+          side: T.DoubleSide
+        });
+        const coneGeo = new T.ConeGeometry(4.6, 11.0, 16, 1, true);
+        const fovCone = new T.Mesh(coneGeo, coneMat);
+        fovCone.name = 'camera_fov_cone';
+        fovCone.rotation.x = -Math.PI / 2 + 0.28;
+        fovCone.position.set(0, -1.8, 5.8);
+        swivelHead.add(fovCone);
+
+        root.add(swivelHead);
       } else if (normalizedType === 'trap' || normalizedType === 'tripwire_trap') {
         // Chantier 35 : Piège au sol à harpons pneumatiques et filet électrifié (Alien 3 / Isolation)
         const baseMat = this._material('darkMetal', { color: 0x18181b, roughness: 0.4, metalness: 0.8 });
@@ -7136,6 +7803,14 @@
         // Sas d'accès latéral avec rampe
         root.add(this._box(hullDark, { x: 0.3, y: 2.2, z: 1.8 }, { x: 2.8, y: 1.3, z: 0.5 }, 'airlock_side_door', true));
         root.add(this._box(warning, { x: 0.08, y: 0.25, z: 1.5 }, { x: 2.9, y: 2.3, z: 0.5 }, 'airlock_hazard_stripe'));
+        // Wave 27 : Train d'atterrissage tricycle hydraulique, propulseurs VTOL ventraux, collier d'amarrage dorsal & rampe arrière (Alien 1979 Starcub)
+        const landingCoords = [{ x: 0, z: 4.9, id: 'nose' }, { x: -2.1, z: -2.2, id: 'port' }, { x: 2.1, z: -2.2, id: 'stbd' }];
+        landingCoords.forEach((lg) => {
+          root.add(this._cylinder(hullDark, 0.14, 0.16, 0.72, { x: lg.x, y: 0.36, z: lg.z }, { x: 0, y: 0, z: 0 }, `narcissus_gear_strut_${lg.id}`));
+          root.add(this._box(hullDark, { x: 0.65, y: 0.14, z: 0.85 }, { x: lg.x, y: 0.07, z: lg.z }, `narcissus_gear_pad_${lg.id}`));
+        });
+        root.add(this._cylinder(hullDark, 0.68, 0.76, 0.32, { x: 0, y: 3.12, z: -0.8 }, { x: 0, y: 0, z: 0 }, 'narcissus_dorsal_docking_collar'));
+        root.add(this._box(hullDark, { x: 2.4, y: 0.18, z: 1.8 }, { x: 0, y: 0.45, z: -4.6 }, 'narcissus_aft_boarding_ramp', true));
       } else if (normalizedType === 'ground_cryo_mist' || normalizedType === 'cryo_mist') {
         // Chantier 60 : Nappe de Brume Cryogénique au Ras du Sol (Alien 1979)
         const mistMat = new T.MeshStandardMaterial({
@@ -7806,6 +8481,11 @@
         for (let side = -1; side <= 1; side += 2) {
           root.add(this._segment(dark, new T.Vector3(side * 0.72, 0.2, -1.2), new T.Vector3(side * 0.72, 0.2, 1.2), 0.065, 0.065, `cryo_freon_line_${side}`, 10));
         }
+        // Vérins hydrauliques d'élévation gauche et droite
+        root.add(this._segment(frameMat, new T.Vector3(-0.68, 0.55, -0.8), new T.Vector3(-0.68, 1.15, -0.8), 0.05, 0.05, 'cryo_piston_left'));
+        root.add(this._segment(frameMat, new T.Vector3(0.68, 0.55, -0.8), new T.Vector3(0.68, 1.15, -0.8), 0.05, 0.05, 'cryo_piston_right'));
+        // LED d'état stase
+        root.add(this._box(cyanGlow, { x: 0.22, y: 0.06, z: 0.06 }, { x: 0, y: 0.95, z: 1.38 }, 'cryo_status_led'));
       } else if (normalizedType === 'hive_pheromone_spore') {
         // Chantier 113 : Système de Pulvérisation de Phéromones de Ruche & Brume Organique Épaississante (Aliens: Genocide / Isolation)
         const sporeChitin = this._material('resin', { color: 0x451a03, roughness: 0.35, metalness: 0.3 });
@@ -7976,26 +8656,37 @@
         // Console de commande de déverrouillage manuel
         root.add(this._box(dark, { x: 0.65, y: 0.85, z: 0.25 }, { x: -2.3, y: 1.4, z: 0.2 }, 'narcissus_manual_console', true));
       } else if (normalizedType === 'm577_apc' || normalizedType === 'apc') {
-        // Chantier 132 : Véhicule Blindé de Transport de Troupes M577 APC USCM (Aliens 1986)
+        // Chantier 132 : Véhicule Blindé de Transport de Troupes M577 APC USCM (Aliens 1986 - 8.5m x 3.4m x 2.8m)
         const uscmArmor = this._material('industrial', { color: 0x166534, roughness: 0.45, metalness: 0.65 });
         const heavyTire = this._material('darkMetal', { color: 0x09090b, roughness: 0.9, metalness: 0.05 });
         const cannonMetal = this._material('darkMetal', { color: 0x18181b, roughness: 0.25, metalness: 0.92 });
-        // Châssis blindé incliné titane/céramique
-        root.add(this._box(uscmArmor, { x: 3.2, y: 1.5, z: 6.4 }, { x: 0, y: 1.25, z: 0 }, 'apc_hull_main', true));
+        // Châssis blindé incliné titane/céramique 1:1 canon (8.5m de long, 3.4m de large, 2.8m de haut)
+        root.add(this._box(uscmArmor, { x: 3.4, y: 1.8, z: 8.5 }, { x: 0, y: 1.4, z: 0 }, 'apc_hull_main', true));
         // Glacis avant incliné à 45°
-        const glacis = this._box(uscmArmor, { x: 3.15, y: 1.1, z: 1.6 }, { x: 0, y: 1.45, z: 2.8 }, 'apc_glacis', true);
+        const glacis = this._box(uscmArmor, { x: 3.35, y: 1.3, z: 2.2 }, { x: 0, y: 1.5, z: 3.4 }, 'apc_glacis', true);
         glacis.rotation.x = -0.45;
         root.add(glacis);
-        // 4 Roues motrices géantes tout-terrain (diamètre 1.3m)
+        // 4 Roues motrices géantes tout-terrain (diamètre 1.6m)
         for (let rw = 0; rw < 4; rw++) {
-          const rwx = (rw % 2 === 0 ? -1 : 1) * 1.72;
-          const rwz = (rw < 2 ? -1 : 1) * 2.1;
-          root.add(this._cylinder(heavyTire, 0.65, 0.65, 0.48, { x: rwx, y: 0.65, z: rwz }, { x: 0, y: 0, z: Math.PI / 2 }, `apc_wheel_${rw}`));
+          const rwx = (rw % 2 === 0 ? -1 : 1) * 1.75;
+          const rwz = (rw < 2 ? -1 : 1) * 2.6;
+          root.add(this._cylinder(heavyTire, 0.8, 0.8, 0.52, { x: rwx, y: 0.8, z: rwz }, { x: 0, y: 0, z: Math.PI / 2 }, `apc_wheel_${rw}`));
         }
-        // Tourelle double canon 20mm Boyars escamotable sur le toit
-        root.add(this._cylinder(cannonMetal, 0.62, 0.68, 0.35, { x: 0.75, y: 2.2, z: -1.2 }, { x: 0, y: 0, z: 0 }, 'apc_turret_base'));
-        root.add(this._segment(cannonMetal, new T.Vector3(0.65, 2.3, -1.2), new T.Vector3(0.65, 2.3, 1.4), 0.06, 0.05, 'apc_cannon_barrel_left', 8));
-        root.add(this._segment(cannonMetal, new T.Vector3(0.85, 2.3, -1.2), new T.Vector3(0.85, 2.3, 1.4), 0.06, 0.05, 'apc_cannon_barrel_right', 8));
+        // Tourelle double canon 20mm Boyars escamotable sur le toit (y=2.8m)
+        root.add(this._cylinder(cannonMetal, 0.65, 0.7, 0.35, { x: 0.75, y: 2.45, z: -1.5 }, { x: 0, y: 0, z: 0 }, 'apc_turret_base'));
+        root.add(this._segment(cannonMetal, new T.Vector3(0.65, 2.55, -1.5), new T.Vector3(0.65, 2.55, 1.8), 0.065, 0.055, 'apc_cannon_barrel_left', 8));
+        root.add(this._segment(cannonMetal, new T.Vector3(0.85, 2.55, -1.5), new T.Vector3(0.85, 2.55, 1.8), 0.065, 0.055, 'apc_cannon_barrel_right', 8));
+        // Wave 27 : Rail dorsal Boyars, tourelle frontale GAU-113A, porte latérale coulissante tribord, projecteurs & lance-pots fumigènes
+        root.add(this._box(cannonMetal, { x: 0.42, y: 0.14, z: 5.8 }, { x: 0.75, y: 2.34, z: -1.1 }, 'apc_dorsal_turret_rail'));
+        root.add(this._box(cannonMetal, { x: 0.72, y: 0.42, z: 0.68 }, { x: 0, y: 1.95, z: 4.18 }, 'apc_chin_gau113_turret', true));
+        root.add(this._segment(cannonMetal, new T.Vector3(-0.14, 1.95, 4.45), new T.Vector3(-0.14, 1.95, 5.25), 0.045, 0.04, 'apc_gau113_barrel_l', 8));
+        root.add(this._segment(cannonMetal, new T.Vector3(0.14, 1.95, 4.45), new T.Vector3(0.14, 1.95, 5.25), 0.045, 0.04, 'apc_gau113_barrel_r', 8));
+        root.add(this._box(cannonMetal, { x: 0.14, y: 1.38, z: 1.65 }, { x: 1.72, y: 1.38, z: 0.25 }, 'apc_starboard_troop_door', true));
+        root.add(this._box(warning, { x: 0.16, y: 0.16, z: 1.55 }, { x: 1.73, y: 2.02, z: 0.25 }, 'apc_troop_door_hazard'));
+        const apcHeadlight = this._material('emissiveAmber', { color: 0xfef08a, emissiveIntensity: 1.8 });
+        root.add(this._box(apcHeadlight, { x: 0.36, y: 0.18, z: 0.1 }, { x: -1.15, y: 1.72, z: 4.28 }, 'apc_floodlight_l'));
+        root.add(this._box(apcHeadlight, { x: 0.36, y: 0.18, z: 0.1 }, { x: 1.15, y: 1.72, z: 4.28 }, 'apc_floodlight_r'));
+        this.placeOnGround(root, 0);
       } else if (normalizedType === 'water_droplet_vent' || normalizedType === 'droplet_vent') {
         // Chantier 134 : Sas de Condensation & Chutes de Gouttes d'Eau Industrielles (Alien 1979)
         const copperPipe = this._material('industrial', { color: 0xb45309, roughness: 0.4, metalness: 0.78 });
@@ -8203,6 +8894,8 @@
         root.add(this._box(halonBox, { x: 0.9, y: 1.2, z: 0.4 }, { x: 0, y: 1.6, z: 0 }, 'halon_generator_chassis', true));
         // Voyant de charge verte
         root.add(this._cylinder(greenLed, 0.06, 0.06, 0.04, { x: 0.25, y: 1.9, z: 0.22 }, { x: Math.PI / 2, y: 0, z: 0 }, 'halon_led'));
+        // Manomètre de pression barométrique
+        root.add(this._cylinder(halonBox, 0.07, 0.07, 0.03, { x: -0.28, y: 1.9, z: 0.22 }, { x: Math.PI / 2, y: 0, z: 0 }, 'halon_manometer'));
         // 3 Buses de diffusion orientées vers le bas
         for (let nz = -1; nz <= 1; nz++) {
           root.add(this._cylinder(halonBox, 0.08, 0.05, 0.25, { x: nz * 0.25, y: 0.9, z: 0.1 }, { x: 0, y: 0, z: 0 }, `halon_nozzle_${nz}`));
@@ -8625,6 +9318,7 @@
         root.add(this._cylinder(dark, 0.08, 0.08, 0.7, { x: 0, y: 1.65, z: 0 }, { x: 0, y: 0, z: Math.PI / 2 }, 'halon_manifold'));
         root.add(this._cone(chromeNozzle, 0.18, 0.35, { x: 0, y: 1.85, z: 0.15 }, { x: Math.PI / 4, y: 0, z: 0 }, 'halon_discharge_horn'));
         root.add(this._box(hazard, { x: 0.35, y: 0.2, z: 0.04 }, { x: 0, y: 1.25, z: 0.22 }, 'halon_hazard_sign'));
+        root.add(this._cylinder(halonRed, 0.08, 0.08, 0.04, { x: 0, y: 1.5, z: 0.22 }, { x: Math.PI / 2, y: 0, z: 0 }, 'halon_manometer'));
       } else if (normalizedType === 'm20_claymore_mine' || normalizedType === 'claymore_mine') {
         // Chantier 226 : Munitions de Défense Périmétrique USCM M20 Claymore Directional Mine (Aliens 1986 / Dark Descent)
         const oliveCasing = this._material('industrial', { color: 0x3f6212, roughness: 0.65, metalness: 0.25 });
@@ -12439,6 +13133,21 @@
       swivelHead.add(this._ellipsoid(laserSensor, { x: 0.08, y: 0.08, z: 0.12 }, { x: 0, y: 0.34, z: 0.28 }, 'thermal_sensor_lens', 16));
       swivelHead.add(this._box(digitalCounter, { x: 0.18, y: 0.09, z: 0.03 }, { x: 0.25, y: 0.28, z: -0.2 }, 'digital_ammo_display'));
 
+      // Wave 20 : Cône laser/radar de balayage UA 571-C (arc d'acquisition 70° Aliens Director's Cut)
+      const coneGeo = new T.ConeGeometry(2.6, 8.5, 16, 1, true);
+      const coneMat = new T.MeshBasicMaterial({
+        color: 0x22c55e,
+        transparent: true,
+        opacity: 0.12,
+        side: T.DoubleSide,
+        depthWrite: false
+      });
+      const laserCone = new T.Mesh(coneGeo, coneMat);
+      laserCone.name = 'sentry_laser_cone';
+      laserCone.rotation.x = -Math.PI / 2;
+      laserCone.position.set(0, 0.34, 4.55);
+      swivelHead.add(laserCone);
+
       swivelHead.add(this._segment(
         ammoDrumMat,
         new T.Vector3(0, -0.18, -0.1),
@@ -12451,7 +13160,16 @@
 
       root.add(swivelHead);
 
-      const finalized = this._finalize(root, { modelType: 'sentryTurret', height: 1.4 });
+      // Canon Aliens 1986 : Tourelle UA 571-C sur trépied stable (1.15m de hauteur totale)
+      const turretAssembly = new T.Group();
+      turretAssembly.name = 'turret_assembly';
+      while (root.children.length > 0) {
+        turretAssembly.add(root.children[0]);
+      }
+      turretAssembly.scale.setScalar(1.15 / 1.40);
+      root.add(turretAssembly);
+
+      const finalized = this._finalize(root, { modelType: 'sentryTurret', height: 1.15 });
       this.placeOnGround(finalized, 0);
       return finalized;
     }
@@ -12561,6 +13279,136 @@
       return this.createIndustrialProp('narcissus_shuttle');
     }
 
+    // Wave 25 : Véhicules In-Lore 1:1 (UD-4L Cheyenne Dropship, Sevastopol Transit Car & EEV Type 37 Escape Pod)
+    createUD4LCheyenne() {
+      const T = this._three();
+      const root = new T.Group();
+      root.name = 'ud4l_cheyenne_dropship';
+      const hullMat = this._material('industrial', { color: 0x3b4738, roughness: 0.46, metalness: 0.72 });
+      const darkMat = this._material('darkMetal', { color: 0x1e2428, roughness: 0.35, metalness: 0.85 });
+      const glassMat = this._material('emissiveGreen', { color: 0x22c55e, emissiveIntensity: 0.85 });
+      const beaconMat = this._material('emissiveAmber', { color: 0xf59e0b, emissiveIntensity: 1.6 });
+
+      // Fuselage central blindé + nez incliné
+      root.add(this._box(hullMat, { x: 4.4, y: 2.2, z: 10.5 }, { x: 0, y: 2.1, z: 0 }, 'cheyenne_fuselage', true));
+      root.add(this._box(hullMat, { x: 3.4, y: 1.5, z: 3.6 }, { x: 0, y: 1.85, z: 6.4 }, 'cheyenne_nose', true));
+      root.add(this._box(glassMat, { x: 2.5, y: 0.75, z: 1.8 }, { x: 0, y: 2.55, z: 5.5 }, 'cheyenne_cockpit'));
+      // Nacelles de missiles latérales déployées & tuyères VTOL
+      for (const side of [-1, 1]) {
+        root.add(this._box(hullMat, { x: 2.8, y: 0.42, z: 3.2 }, { x: side * 3.4, y: 2.2, z: -0.6 }, `cheyenne_wing_${side}`, true));
+        root.add(this._box(darkMat, { x: 1.1, y: 1.1, z: 3.8 }, { x: side * 4.7, y: 2.1, z: -0.2 }, `cheyenne_missile_pod_${side}`, true));
+        root.add(this._box(darkMat, { x: 1.2, y: 1.1, z: 2.4 }, { x: side * 1.5, y: 2.3, z: -5.8 }, `cheyenne_vtol_${side}`, true));
+        root.add(this._box(darkMat, { x: 0.45, y: 1.1, z: 1.6 }, { x: side * 2.1, y: 0.55, z: 2.6 }, `cheyenne_skid_f_${side}`));
+        root.add(this._box(darkMat, { x: 0.45, y: 1.1, z: 1.6 }, { x: side * 2.1, y: 0.55, z: -3.2 }, `cheyenne_skid_r_${side}`));
+      }
+      root.add(this._ellipsoid(beaconMat, { x: 0.22, y: 0.16, z: 0.22 }, { x: 0, y: 3.35, z: -2.0 }, 'cheyenne_beacon', 10));
+      return this._finalize(root, { modelType: 'vehicle', subtype: 'ud4l_cheyenne', height: 3.5 });
+    }
+
+    createSevastopolTransitCar() {
+      const T = this._three();
+      const root = new T.Group();
+      root.name = 'sevastopol_transit_car';
+      const bodyMat = this._material('industrial', { color: 0x94a3b8, roughness: 0.44, metalness: 0.65 });
+      const stripeMat = this._material('industrial', { color: 0xeab308, roughness: 0.5, metalness: 0.35 });
+      const darkMat = this._material('darkMetal', { color: 0x1e293b, roughness: 0.38, metalness: 0.85 });
+      const winMat = this._material('emissiveAmber', { color: 0xfde68a, emissiveIntensity: 0.9 });
+
+      root.add(this._box(bodyMat, { x: 3.2, y: 2.8, z: 8.4 }, { x: 0, y: 1.9, z: 0 }, 'transit_hull', true));
+      root.add(this._box(stripeMat, { x: 3.28, y: 0.38, z: 8.48 }, { x: 0, y: 0.92, z: 0 }, 'transit_hazard_band'));
+      root.add(this._box(darkMat, { x: 2.6, y: 0.55, z: 7.4 }, { x: 0, y: 0.35, z: 0 }, 'transit_mag_bogie'));
+      for (const zOff of [-2.4, 0, 2.4]) {
+        root.add(this._box(winMat, { x: 3.26, y: 0.85, z: 1.55 }, { x: 0, y: 2.15, z: zOff }, `transit_window_${zOff}`));
+      }
+      return this._finalize(root, { modelType: 'vehicle', subtype: 'sevastopol_transit_car', height: 3.3 });
+    }
+
+    createEEVEscapePod() {
+      const T = this._three();
+      const root = new T.Group();
+      root.name = 'eev_type37_pod';
+      const hullMat = this._material('industrial', { color: 0xe2e8f0, roughness: 0.38, metalness: 0.6 });
+      const darkMat = this._material('darkMetal', { color: 0x1e293b, roughness: 0.42, metalness: 0.85 });
+      const portMat = this._material('emissiveAmber', { color: 0xf59e0b, emissiveIntensity: 1.2 });
+
+      root.add(this._box(hullMat, { x: 2.2, y: 1.8, z: 4.4 }, { x: 0, y: 1.05, z: 0 }, 'eev_pressure_hull', true));
+      root.add(this._box(darkMat, { x: 2.35, y: 0.45, z: 4.6 }, { x: 0, y: 0.28, z: 0 }, 'eev_heat_shield'));
+      root.add(this._box(portMat, { x: 0.9, y: 0.42, z: 0.14 }, { x: 0, y: 1.4, z: 2.22 }, 'eev_viewport'));
+      return this._finalize(root, { modelType: 'vehicle', subtype: 'eev_escape_pod', height: 2.0 });
+    }
+
+    // Wave 26 : Tracteur Orbital Lourd Daihotai (Aliens 1986 Hadley's Hope) & Chargeur Logistique Weyland
+    createDaihotaiTractor() {
+      const T = this._three();
+      const root = new T.Group();
+      root.name = 'daihotai_orbital_tractor';
+      const bodyMat = this._material('industrial', { color: 0xd97706, roughness: 0.48, metalness: 0.55 });
+      const darkMat = this._material('darkMetal', { color: 0x1e293b, roughness: 0.4, metalness: 0.82 });
+      const glassMat = this._material('emissiveAmber', { color: 0x38bdf8, emissiveIntensity: 0.65 });
+
+      root.add(this._box(bodyMat, { x: 2.8, y: 1.5, z: 5.4 }, { x: 0, y: 1.15, z: 0 }, 'daihotai_chassis', true));
+      root.add(this._box(bodyMat, { x: 2.4, y: 1.25, z: 2.2 }, { x: 0, y: 2.35, z: 0.9 }, 'daihotai_cab', true));
+      root.add(this._box(glassMat, { x: 2.1, y: 0.65, z: 0.14 }, { x: 0, y: 2.42, z: 2.02 }, 'daihotai_windshield'));
+      for (const side of [-1, 1]) {
+        for (const zW of [-1.8, 0, 1.8]) {
+          root.add(this._ellipsoid(darkMat, { x: 0.34, y: 0.58, z: 0.58 }, { x: side * 1.55, y: 0.58, z: zW }, `daihotai_wheel_${side}_${zW}`, 10));
+        }
+      }
+      return this._finalize(root, { modelType: 'vehicle', subtype: 'daihotai_tractor', height: 3.0 });
+    }
+
+    createWeylandCargoLoader() {
+      const T = this._three();
+      const root = new T.Group();
+      root.name = 'weyland_cargo_loader';
+      const frameMat = this._material('industrial', { color: 0x475569, roughness: 0.44, metalness: 0.72 });
+      const darkMat = this._material('darkMetal', { color: 0x0f172a, roughness: 0.38, metalness: 0.85 });
+      const accentMat = this._material('emissiveAmber', { color: 0xf59e0b, emissiveIntensity: 1.2 });
+
+      root.add(this._box(frameMat, { x: 2.6, y: 0.9, z: 4.2 }, { x: 0, y: 0.65, z: 0 }, 'loader_bed', true));
+      root.add(this._box(darkMat, { x: 2.2, y: 2.4, z: 0.45 }, { x: 0, y: 1.85, z: 1.9 }, 'loader_mast', true));
+      root.add(this._box(accentMat, { x: 0.35, y: 0.22, z: 0.35 }, { x: 0, y: 3.12, z: 1.9 }, 'loader_strobe'));
+      return this._finalize(root, { modelType: 'vehicle', subtype: 'weyland_cargo_loader', height: 3.2 });
+    }
+
+    // Wave 27 : Remorqueur Orbital ÉCHO-12 (Prologue Acte I) & Chariot de Maintenance Autonome Seegson (Alien: Isolation)
+    createEcho12SalvageTug() {
+      const T = this._three();
+      const root = new T.Group();
+      root.name = 'echo12_orbital_salvage_tug';
+      const hullMat = this._material('industrial', { color: 0x64748b, roughness: 0.52, metalness: 0.62 });
+      const darkMat = this._material('darkMetal', { color: 0x1e293b, roughness: 0.42, metalness: 0.86 });
+      const plasmaMat = this._material('emissiveCyan', { color: 0x38bdf8, emissive: 0x0284c7, emissiveIntensity: 1.6 });
+
+      root.add(this._box(hullMat, { x: 3.6, y: 2.2, z: 6.4 }, { x: 0, y: 1.45, z: 0 }, 'echo12_tug_hull', true));
+      root.add(this._box(darkMat, { x: 2.8, y: 1.2, z: 2.2 }, { x: 0, y: 2.65, z: 1.2 }, 'echo12_tug_bridge', true));
+      for (const side of [-1, 1]) {
+        root.add(this._cylinder(darkMat, 0.48, 0.56, 1.35, { x: side * 1.4, y: 1.35, z: -3.4 }, { x: Math.PI / 2, y: 0, z: 0 }, `echo12_thruster_bell_${side}`));
+        root.add(this._ellipsoid(plasmaMat, { x: 0.38, y: 0.38, z: 0.16 }, { x: side * 1.4, y: 1.35, z: -4.08 }, `echo12_plasma_core_${side}`, 12));
+        root.add(this._box(darkMat, { x: 0.38, y: 0.42, z: 1.4 }, { x: side * 1.45, y: 1.1, z: 3.6 }, `echo12_grappling_clamp_${side}`, true));
+      }
+      return this._finalize(root, { modelType: 'vehicle', subtype: 'echo12_salvage_tug', height: 3.4 });
+    }
+
+    createSeegsonCargoTug() {
+      const T = this._three();
+      const root = new T.Group();
+      root.name = 'seegson_autonomous_cargo_tug';
+      const orangeMat = this._material('industrial', { color: 0xea580c, roughness: 0.46, metalness: 0.58 });
+      const darkMat = this._material('darkMetal', { color: 0x0f172a, roughness: 0.38, metalness: 0.85 });
+      const opticMat = this._material('emissiveAmber', { color: 0xfacc15, emissiveIntensity: 1.9 });
+
+      root.add(this._box(orangeMat, { x: 2.1, y: 1.1, z: 3.4 }, { x: 0, y: 0.78, z: 0 }, 'seegson_tug_chassis', true));
+      root.add(this._box(darkMat, { x: 1.5, y: 0.85, z: 1.2 }, { x: 0, y: 1.55, z: -0.7 }, 'seegson_tug_battery_cell', true));
+      root.add(this._box(opticMat, { x: 1.1, y: 0.18, z: 0.12 }, { x: 0, y: 1.05, z: 1.72 }, 'seegson_tug_optical_bar'));
+      for (const side of [-1, 1]) {
+        for (const zW of [-1.1, 1.1]) {
+          root.add(this._cylinder(darkMat, 0.38, 0.38, 0.28, { x: side * 1.12, y: 0.38, z: zW }, { x: 0, y: 0, z: Math.PI / 2 }, `seegson_tug_wheel_${side}_${zW}`));
+        }
+      }
+      return this._finalize(root, { modelType: 'vehicle', subtype: 'seegson_cargo_tug', height: 2.1 });
+    }
+
     // -------------------------------------------------------------------------
     // Chantier 60 : Nappe de Brume Cryogénique au Ras du Sol (Alien 1979)
     // -------------------------------------------------------------------------
@@ -12594,6 +13442,12 @@
     // -------------------------------------------------------------------------
     createSwarmerPack() {
       return this.createIndustrialProp('swarmer_pack');
+    }
+    createSwarmers() {
+      return this.createSwarmerPack();
+    }
+    createSwarmer() {
+      return this.createSwarmerPack();
     }
 
     // -------------------------------------------------------------------------
@@ -12949,7 +13803,8 @@
       const royalFlesh = this._material('chitinWarm', { color: 0x4a1d36, roughness: 0.38 });
       const royalChitin = this._material('chitin', { color: 0x221033, roughness: 0.22, metalness: 0.55 });
       const bone = this._material('bone', { color: 0xc8b6d8 });
-      const scale = 1.38;
+      // Canon 1:1 biometrics: Royal Chestburster is 0.62m tall (larger than 0.45m standard Chestburster)
+      const scale = 0.52;
 
       // Segments corporels sinueux de serpent royal
       for (let s = 0; s < 9; s++) {
@@ -13009,11 +13864,21 @@
         );
       }
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'queen_burster',
         caste: 'queen_burster',
-        height: 1.65,
-        animationJoints: ['queen_burster_head', 'queen_burster_crest', 'queen_burster_segment_0', 'queen_burster_segment_4']
+        height: 0.62,
+        animationJoints: [
+          'queen_burster_head',
+          'queen_burster_crest',
+          'queen_burster_segment_0',
+          'queen_burster_segment_2',
+          'queen_burster_segment_4',
+          'queen_burster_segment_6',
+          'queen_burster_main_arm_-1',
+          'queen_burster_main_arm_1'
+        ]
       });
     }
 
@@ -13076,7 +13941,8 @@
       const paleSkin = this._material('chitinWarm', { color: 0xf8fafc, roughness: 0.72, metalness: 0.05 });
       const bloodFlesh = this._material('chitin', { color: 0xdc2626, roughness: 0.25, metalness: 0.1 });
       const fangBone = this._material('bone', { color: 0xffffff });
-      const scale = 1.15;
+      // Canon 1:1 biometrics: Juvenile Belugamorph / Bloodburster is 0.55m tall (Alien: Covenant)
+      const scale = 0.52;
 
       // Segments corporels sinueux blanc craie translucide
       for (let s = 0; s < 8; s++) {
@@ -13116,11 +13982,19 @@
         );
       }
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'chestburster',
         caste: 'belugamorph',
-        height: 1.25,
-        animationJoints: ['belugamorph_head', 'belugamorph_segment_0', 'belugamorph_segment_3']
+        height: 0.55,
+        animationJoints: [
+          'belugamorph_head',
+          'belugamorph_segment_0',
+          'belugamorph_segment_2',
+          'belugamorph_segment_4',
+          'belugamorph_arm_-1',
+          'belugamorph_arm_1'
+        ]
       });
     }
 
@@ -13238,7 +14112,7 @@
       root.name = 'spined_burster';
       const paleChitin = this._material('chitinWarm', { color: 0x451a03, roughness: 0.35, metalness: 0.3 });
       const spineBone = this._material('bone', { color: 0xfef08a });
-      const scale = 0.95;
+      const scale = 0.62;
 
       for (let s = 0; s < 7; s++) {
         const rad = (0.28 - s * 0.03) * scale;
@@ -13249,11 +14123,12 @@
       root.add(this._ellipsoid(paleChitin, { x: 0.34 * scale, y: 0.26 * scale, z: 0.52 * scale }, { x: 0, y: 0.38 * scale, z: 0.42 * scale }, 'spined_head', 14));
       this._addJaw(root, paleChitin, spineBone, { x: 0, y: 0.28 * scale, z: 0.72 * scale }, 0.4 * scale, false);
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'chestburster',
         caste: 'spined_burster',
-        height: 0.85,
-        animationJoints: ['spined_head', 'spined_seg_0', 'spined_seg_3']
+        height: 0.48,
+        animationJoints: ['spined_head', 'spined_seg_0', 'spined_seg_2', 'spined_seg_4']
       });
     }
 
@@ -13315,7 +14190,7 @@
       root.name = 'neomorph_bloodburster';
       const chalkSkin = this._material('resin', { color: 0xf8fafc, roughness: 0.25, opacity: 0.92, transparent: true });
       const bloodCrimson = this._material('emissiveRed', { color: 0xdc2626, emissive: 0x991b1b, emissiveIntensity: 1.5 });
-      const scale = 0.92;
+      const scale = 0.62;
 
       for (let s = 0; s < 6; s++) {
         const rad = (0.24 - s * 0.025) * scale;
@@ -13324,11 +14199,12 @@
       root.add(this._ellipsoid(chalkSkin, { x: 0.28 * scale, y: 0.22 * scale, z: 0.55 * scale }, { x: 0, y: 0.32 * scale, z: 0.38 * scale }, 'bloodburster_head', 14));
       root.add(this._box(bloodCrimson, { x: 0.16 * scale, y: 0.08 * scale, z: 0.24 * scale }, { x: 0, y: 0.25 * scale, z: 0.58 * scale }, 'bloodburster_bloody_teeth'));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'chestburster',
         caste: 'neomorph_bloodburster',
-        height: 0.82,
-        animationJoints: ['bloodburster_head', 'bloodburster_seg_0', 'bloodburster_seg_2']
+        height: 0.46,
+        animationJoints: ['bloodburster_head', 'bloodburster_seg_0', 'bloodburster_seg_2', 'bloodburster_seg_4']
       });
     }
 
@@ -13404,11 +14280,23 @@
         root.add(this._segment(armMat, new T.Vector3(side * 0.28 * scale, 0.75 * scale, 0.22 * scale), new T.Vector3(side * 0.45 * scale, 0.42 * scale, 0.45 * scale), 0.06 * scale, 0.04 * scale, `snake_arm_${side}`, 8));
       }
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'snake_drone',
-        height: 1.45 * scale,
-        animationJoints: ['snake_head', 'snake_seg_0', 'snake_seg_2', 'snake_seg_5']
+        height: 1.65,
+        animationJoints: [
+          'snake_head',
+          'snake_hood',
+          'snake_seg_0',
+          'snake_seg_2',
+          'snake_seg_4',
+          'snake_seg_6',
+          'snake_seg_8',
+          'snake_arm_-1',
+          'snake_arm_1',
+          'snake_stinger'
+        ]
       });
     }
 
@@ -13433,7 +14321,7 @@
       const T = this._three();
       const root = new T.Group();
       root.name = 'armored_chestburster';
-      const scale = 0.95;
+      const scale = 0.65;
       const paleFlesh = this._material('resin', { color: 0xe2e8f0, roughness: 0.35 });
       const darkArmor = this._material('darkMetal', { color: 0x0f172a, roughness: 0.25, metalness: 0.75 });
 
@@ -13447,11 +14335,12 @@
       // Tête cuirassée
       root.add(this._ellipsoid(darkArmor, { x: 0.26 * scale, y: 0.2 * scale, z: 0.52 * scale }, { x: 0, y: 0.3 * scale, z: 0.36 * scale }, 'armored_burster_head', 14));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'chestburster',
         caste: 'armored_chestburster',
-        height: 0.78,
-        animationJoints: ['armored_burster_head', 'armored_burster_seg_0']
+        height: 0.48,
+        animationJoints: ['armored_burster_head', 'armored_burster_seg_0', 'armored_burster_seg_2']
       });
     }
 
@@ -13526,11 +14415,22 @@
       // Dard caudal aiguillon
       root.add(this._cone(scytheBlade, 0.06 * scale, 0.35 * scale, { x: 0, y: 0.75 * scale, z: -1.05 * scale }, { x: -Math.PI / 3, y: 0, z: 0 }, 'mantis_tail_stinger'));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'mantis_drone',
-        height: 1.85 * scale,
-        animationJoints: ['mantis_head', 'mantis_torso']
+        height: 2.35,
+        animationJoints: [
+          'mantis_head',
+          'mantis_torso',
+          'mantis_arm_upper_-1',
+          'mantis_arm_upper_1',
+          'mantis_scythe_-1',
+          'mantis_scythe_1',
+          'mantis_thigh_-1',
+          'mantis_thigh_1',
+          'mantis_tail_stinger'
+        ]
       });
     }
 
@@ -13555,7 +14455,7 @@
       const T = this._three();
       const root = new T.Group();
       root.name = 'cloaked_runner_burster';
-      const scale = 0.88;
+      const scale = 0.62;
       const ghostChitin = this._material('resin', {
         color: 0x64748b,
         roughness: 0.15,
@@ -13572,11 +14472,12 @@
       root.add(this._ellipsoid(ghostChitin, { x: 0.24 * scale, y: 0.18 * scale, z: 0.48 * scale }, { x: 0, y: 0.25 * scale, z: 0.32 * scale }, 'cloaked_head', 12));
       root.add(this._box(eyeGlow, { x: 0.08 * scale, y: 0.04 * scale, z: 0.12 * scale }, { x: 0, y: 0.24 * scale, z: 0.46 * scale }, 'cloaked_optic'));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'chestburster',
         caste: 'cloaked_runner_burster',
-        height: 0.7,
-        animationJoints: ['cloaked_head', 'cloaked_seg_0']
+        height: 0.45,
+        animationJoints: ['cloaked_head', 'cloaked_seg_0', 'cloaked_seg_2']
       });
     }
 
@@ -13651,11 +14552,21 @@
       root.add(this._cone(bullChitin, 0.15 * scale, 0.9 * scale, { x: 0, y: 0.75 * scale, z: -0.9 * scale }, { x: -Math.PI / 4, y: 0, z: 0 }, 'bull_tail'));
       root.add(this._ellipsoid(hornBone, { x: 0.18 * scale, y: 0.15 * scale, z: 0.22 * scale }, { x: 0, y: 0.65 * scale, z: -1.4 * scale }, 'bull_tail_club', 10));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'bull_drone',
-        height: 1.7 * scale,
-        animationJoints: ['bull_head', 'bull_torso']
+        height: 2.25,
+        animationJoints: [
+          'bull_head',
+          'bull_torso',
+          'bull_foreleg_-1',
+          'bull_foreleg_1',
+          'bull_hindthigh_-1',
+          'bull_hindthigh_1',
+          'bull_tail',
+          'bull_tail_club'
+        ]
       });
     }
 
@@ -13709,11 +14620,22 @@
       // Queue courte articulée
       root.add(this._cone(gorillaChitin, 0.12 * scale, 0.65 * scale, { x: 0, y: 0.7 * scale, z: -0.55 * scale }, { x: -Math.PI / 4, y: 0, z: 0 }, 'gorilla_tail'));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'gorilla_drone',
-        height: 1.8 * scale,
-        animationJoints: ['gorilla_head', 'gorilla_chest']
+        height: 2.40,
+        animationJoints: [
+          'gorilla_head',
+          'gorilla_chest',
+          'gorilla_arm_upper_-1',
+          'gorilla_arm_upper_1',
+          'gorilla_forearm_-1',
+          'gorilla_forearm_1',
+          'gorilla_leg_-1',
+          'gorilla_leg_1',
+          'gorilla_tail'
+        ]
       });
     }
 
@@ -13792,11 +14714,22 @@
       // Queue puissante à dard éperon
       root.add(this._cone(tuskObsidian, 0.1 * scale, 0.7 * scale, { x: 0, y: 0.7 * scale, z: -0.55 * scale }, { x: -Math.PI / 3, y: 0, z: 0 }, 'boar_tail'));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'boar_drone',
-        height: 1.7 * scale,
-        animationJoints: ['boar_head', 'boar_chest']
+        height: 1.95,
+        animationJoints: [
+          'boar_head',
+          'boar_chest',
+          'boar_tusk_-1',
+          'boar_tusk_1',
+          'boar_arm_-1',
+          'boar_arm_1',
+          'boar_leg_-1',
+          'boar_leg_1',
+          'boar_tail'
+        ]
       });
     }
 
@@ -13845,11 +14778,23 @@
       // Triple dard venimeux terminal luminescent
       root.add(this._cone(venomBarb, 0.07 * scale, 0.35 * scale, { x: 0, y: 2.25 * scale, z: 0.25 * scale }, { x: Math.PI / 2, y: 0, z: 0 }, 'scorpion_venom_sting'));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'scorpion_drone',
-        height: 2.3 * scale,
-        animationJoints: ['scorpion_head', 'scorpion_chest', 'scorpion_tail_arch']
+        height: 2.30,
+        animationJoints: [
+          'scorpion_head',
+          'scorpion_chest',
+          'scorpion_tail_arch',
+          'scorpion_venom_sting',
+          'scorpion_pincer_-1',
+          'scorpion_pincer_1',
+          'scorpion_arm_-1',
+          'scorpion_arm_1',
+          'scorpion_leg_-1',
+          'scorpion_leg_1'
+        ]
       });
     }
 
@@ -13946,11 +14891,21 @@
       ], 0.065 * scale, 'cougar_tail_tube', 14, 6));
       root.add(this._cone(tendonGlow, 0.05 * scale, 0.25 * scale, { x: 0, y: 0.25 * scale, z: -1.85 * scale }, { x: -Math.PI / 3, y: 0, z: 0 }, 'cougar_tail_blade'));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'cougar_drone',
-        height: 1.35 * scale,
-        animationJoints: ['cougar_head', 'cougar_chest']
+        height: 1.60,
+        animationJoints: [
+          'cougar_head',
+          'cougar_chest',
+          'cougar_foreleg_-1',
+          'cougar_foreleg_1',
+          'cougar_hindleg_-1',
+          'cougar_hindleg_1',
+          'cougar_tail_tube',
+          'cougar_tail_blade'
+        ]
       });
     }
 
@@ -13994,11 +14949,22 @@
       // Queue robuste d'ancrage
       root.add(this._cone(workerChitin, 0.09 * scale, 0.75 * scale, { x: 0, y: 0.65 * scale, z: -0.55 * scale }, { x: -Math.PI / 3, y: 0, z: 0 }, 'worker_tail'));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'worker_drone',
-        height: 1.6 * scale,
-        animationJoints: ['worker_head', 'worker_chest']
+        height: 1.75,
+        animationJoints: [
+          'worker_head',
+          'worker_chest',
+          'worker_spade_claw_-1',
+          'worker_spade_claw_1',
+          'worker_arm_-1',
+          'worker_arm_1',
+          'worker_leg_-1',
+          'worker_leg_1',
+          'worker_tail'
+        ]
       });
     }
 
@@ -14116,11 +15082,23 @@
       root.add(this._segment(rhinoChitin, new T.Vector3(0, 0.75 * scale, -0.5 * scale), new T.Vector3(0, 0.35 * scale, -1.2 * scale), 0.16 * scale, 0.1 * scale, 'rhino_tail_base', 8));
       root.add(this._cone(hornBone, 0.14 * scale, 0.6 * scale, { x: 0, y: 0.25 * scale, z: -1.45 * scale }, { x: -Math.PI / 3, y: 0, z: 0 }, 'rhino_tail_club'));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'rhino_drone',
-        height: 1.85 * scale,
-        animationJoints: ['rhino_head', 'rhino_chest']
+        height: 2.65,
+        animationJoints: [
+          'rhino_head',
+          'rhino_chest',
+          'rhino_forearm_-1',
+          'rhino_forearm_1',
+          'rhino_talon_-1',
+          'rhino_talon_1',
+          'rhino_leg_-1',
+          'rhino_leg_1',
+          'rhino_tail_base',
+          'rhino_tail_club'
+        ]
       });
     }
 
@@ -14178,11 +15156,24 @@
       // Queue articulée bivalve
       root.add(this._segment(crabChitin, new T.Vector3(0, 0.7 * scale, -0.45 * scale), new T.Vector3(0, 0.3 * scale, -1.15 * scale), 0.13 * scale, 0.08 * scale, 'crab_tail', 8));
 
+      this.placeOnGround(root, 0);
       return this._finalize(root, {
         modelType: 'adult',
         caste: 'crab_drone',
-        height: 1.7 * scale,
-        animationJoints: ['crab_head', 'crab_carapace']
+        height: 2.15,
+        animationJoints: [
+          'crab_head',
+          'crab_carapace',
+          'crab_arm_-1',
+          'crab_arm_1',
+          'crab_chela_-1',
+          'crab_chela_1',
+          'crab_claw_mobile_-1',
+          'crab_claw_mobile_1',
+          'crab_leg_-1',
+          'crab_leg_1',
+          'crab_tail'
+        ]
       });
     }
 
@@ -15269,7 +16260,82 @@
     createHadleyGeothermalWellheadValveTree() { return this.createIndustrialProp('hadley_geothermal_wellhead_valve_tree'); }
     createFiorinaFoundryCraneCab() { return this.createIndustrialProp('fiorina_foundry_crane_cab'); }
     createAurigaTransgenicIncubator() { return this.createIndustrialProp('auriga_transgenic_incubator'); }
-    createRomulusCryoExpansionTank() { return this.createIndustrialProp('romulus_cryo_expansion_tank'); }
+createRomulusCryoExpansionTank() { return this.createIndustrialProp('romulus_cryo_expansion_tank'); }
+    // Bestiaire Ã‰tendu ALIEN_BASE (XÃ©nomorphes & PathogÃ¨nes)
+    createPathogenPopper() { return this.createAdult('pathogen_popper'); }
+    createPathogenBlight() { return this.createAdult('pathogen_blight'); }
+    createPathogenMimic() { return this.createAdult('pathogen_mimic'); }
+    createHarbinger() { return this.createAdult('harbinger'); }
+    createEngineerHybrid() { return this.createAdult('engineer_hybrid'); }
+    createArcologyLurker() { return this.createAdult('arcology_lurker'); }
+    createAtaraxRipper() { return this.createAdult('atarax_ripper'); }
+    createCaravanStalker() { return this.createAdult('caravan_stalker'); }
+    createDustRunner() { return this.createAdult('dust_runner'); }
+    createExploder() { return this.createAdult('exploder'); }
+    createFoundryCrusher() { return this.createAdult('foundry_crusher'); }
+    createFoundryDrone() { return this.createAdult('foundry_drone'); }
+    createKSeriesYellowXenomorph() { return this.createAdult('k_series_yellow_xenomorph'); }
+    createMonicaLine() { return this.createAdult('monica_line'); }
+    createNeuroXenoDrone() { return this.createAdult('neuro_xeno_drone'); }
+    createPaleCrucibleHunter() { return this.createAdult('pale_crucible_hunter'); }
+    createReefSpitter() { return this.createAdult('reef_spitter'); }
+    createReefStalker() { return this.createAdult('reef_stalker'); }
+    createRipperQueen() { return this.createAdult('ripper_queen'); }
+    createSalvageHiveBrute() { return this.createAdult('salvage_hive_brute'); }
+    createSiegeRoyal() { return this.createAdult('siege_royal'); }
+    createSpecimenSixLine() { return this.createAdult('specimen_six_line'); }
+    createWarden() { return this.createAdult('warden'); }
+    createRavager() { return this.createAdult('ravager'); }
+    // UnitÃ©s d'Opposition SynthÃ©tiques, Automates, Humains & Faune ALIEN_BASE
+    createSyntheticDetonator(compact = false) { return this.createHuman('synthetic_detonator', compact); }
+    createSyntheticContainment(compact = false) { return this.createHuman('synthetic_containment', compact); }
+    createSyntheticHeavy(compact = false) { return this.createHuman('synthetic_heavy', compact); }
+    createSyntheticTrooper(compact = false) { return this.createHuman('synthetic_trooper', compact); }
+    createSyntheticEnforcer(compact = false) { return this.createHuman('synthetic_enforcer', compact); }
+    createSyntheticSniper(compact = false) { return this.createHuman('synthetic_sniper', compact); }
+    createSyntheticIncinerator(compact = false) { return this.createHuman('synthetic_incinerator', compact); }
+    createAutomatonSpider(compact = false) { return this.createHuman('automaton_spider', compact); }
+    createAutomatonBulwark(compact = false) { return this.createHuman('automaton_bulwark', compact); }
+    createAutomatonHuntsman(compact = false) { return this.createHuman('automaton_huntsman', compact); }
+    createAutomatonPeacekeeper(compact = false) { return this.createHuman('automaton_peacekeeper', compact); }
+    createAutomatonIgniter(compact = false) { return this.createHuman('automaton_igniter', compact); }
+    createAutomatonBombardier(compact = false) { return this.createHuman('automaton_bombardier', compact); }
+    createAtaraxController(compact = false) { return this.createHuman('atarax_controller', compact); }
+    createColonialRaider(compact = false) { return this.createHuman('colonial_raider', compact); }
+    createCultHost(compact = false) { return this.createHuman('cult_host', compact); }
+    createUppVanguard(compact = false) { return this.createHuman('upp_vanguard', compact); }
+    createCetoReefPredator(compact = false) { return this.createHuman('ceto_reef_predator', compact); }
+    createKorariStalker(compact = false) { return this.createHuman('korari_stalker', compact); }
+    createTantalusTunnelVermin(compact = false) { return this.createHuman('tantalus_tunnel_vermin', compact); }
+    createWildBoarHost(compact = false) { return this.createHuman('wild_boar_host', compact); }
+    // Opposition, Bosses & Aliases ALIEN_BASE
+    createMaintenanceTechnician(compact = false) { return this.createHuman('maintenance_technician', compact); }
+    createXenobiologist(compact = false) { return this.createHuman('xenobiologist', compact); }
+    createSecurityAgent(compact = false) { return this.createHuman('security_agent', compact); }
+    createOrbitalRifleman(compact = false) { return this.createHuman('orbital_rifleman', compact); }
+    createThermalOperator(compact = false) { return this.createHuman('thermal_operator', compact); }
+    createGyroGunner(compact = false) { return this.createHuman('gyro_gunner', compact); }
+    createCaptureCommando(compact = false) { return this.createHuman('capture_commando', compact); }
+    createArgosSynthetic(compact = false) { return this.createHuman('argos_synthetic', compact); }
+    createSecurityDrone() { return this.createIndustrialProp('skimmer_scan_drone'); }
+    createSentryTurret() { return this.createUA571CTurret(); }
+    createAsterRho(compact = false) { return this.createHuman('aster_rho', compact); }
+    createBriareos7(compact = false) { return this.createHuman('briareos_7', compact); }
+    createBriareosBoss(compact = false) { return this.createHuman('briareos_7', compact); }
+    createMantis4(compact = false) { return this.createHuman('mantis_4', compact); }
+    createMantisBoss(compact = false) { return this.createHuman('mantis_4', compact); }
+    createPalimpsesteTerminal() { return this.createIndustrialProp('data_terminal'); }
+    createPalimpseste() { return this.createIndustrialProp('data_terminal'); }
+    createProtomorph() { return this.createCovenantXenomorph(); }
+    createBombardier(compact = false) { return this.createHuman('automaton_bombardier', compact); }
+    createBulwark(compact = false) { return this.createHuman('automaton_bulwark', compact); }
+    createHuntsman(compact = false) { return this.createHuman('automaton_huntsman', compact); }
+    createIgniter(compact = false) { return this.createHuman('automaton_igniter', compact); }
+    createPeacekeeper(compact = false) { return this.createHuman('automaton_peacekeeper', compact); }
+    createCombatSynthetic(compact = false) { return this.createHuman('synthetic_trooper', compact); }
+    createDetonator(compact = false) { return this.createHuman('synthetic_detonator', compact); }
+    createEnforcer(compact = false) { return this.createHuman('synthetic_enforcer', compact); }
+    createTrooper(compact = false) { return this.createHuman('synthetic_trooper', compact); }
     createSevastopolApolloCoolingPlenum() { return this.createIndustrialProp('sevastopol_apollo_cooling_plenum'); }
     createUscmSulacoOrdnanceDolly() { return this.createIndustrialProp('uscm_sulaco_ordnance_dolly'); }
     createHadleyScrubberBlowerFan() { return this.createIndustrialProp('hadley_scrubber_blower_fan'); }

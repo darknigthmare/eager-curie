@@ -1,4 +1,4 @@
-/* global window */
+﻿/* global window */
 
 (() => {
   "use strict";
@@ -500,7 +500,7 @@
         actId: "ACT_4",
         title: "La nursery",
         description: "Transformer les niveaux de raffinage en site d'incubation défendable.",
-        playableCaste: "drone",
+        playableCaste: "adult_branch",
         objectives: [
           {
             id: "weave_first_resin",
@@ -537,7 +537,7 @@
         actId: "ACT_5",
         title: "Lignée royale",
         description: "Achever un cycle royal au lieu de faire apparaître une Reine par une dépense de biomasse.",
-        playableCaste: "praetorian",
+        playableCaste: "queen",
         objectives: [
           {
             id: "secure_royal_host",
@@ -611,6 +611,13 @@
         description: "Vaincre la dernière force de confinement puis choisir le destin de la ruche.",
         playableCaste: "queen",
         objectives: [
+          {
+            id: "defeat_briareos",
+            eventId: "boss.briareos.defeated",
+            type: "primary",
+            label: "Détruire le synthétique de siège BRIAREOS-7",
+            required: true
+          },
           {
             id: "defeat_exosuit",
             eventId: "boss.mantis.defeated",
@@ -1494,6 +1501,8 @@
         hive: "Ruche",
         station: "MNEMOSYNE",
         opposition: "Opposition",
+        arsenal: "Arsenal",
+        vehicles: "Véhicules",
         archives: "Archives"
       },
       entries: [
@@ -1688,6 +1697,344 @@
             "MNEMOSYNE n'a pas été victime d'un accident isolé. IRISE avait préparé plusieurs protocoles " +
             "de récupération avant même l'arrivée d'ÉCHO-12.",
           unlock: { type: "campaignComplete", targetId: "any" }
+        },
+        {
+          id: "codex_reflexe_adn",
+          category: "biology",
+          title: "Réflexe ADN (Adaptation Hôte)",
+          body:
+            "L'embryon XX121 assimile immédiatement des séquences structurelles de son hôte durant la gestation, " +
+            "adaptant sa morphologie finale (bipède, quadrupède ou hybride) au biotope de la station.",
+          unlock: { type: "event", targetId: "dna_reflex" }
+        },
+        {
+          id: "codex_castes_etendues",
+          category: "biology",
+          title: "Castes Étendues de la Ruche",
+          body:
+            "Sous pression tactique prolongée, la lignée royale différencie des phénotypes spécialisés : " +
+            "Crusher blindé, Prowler embusqué, Spitter acide, Praetorian et Garde Palatine.",
+          unlock: { type: "event", targetId: "extended_castes" }
+        },
+        {
+          id: "codex_protocole_kappa",
+          category: "station",
+          title: "Protocole KAPPA (Exosquelettes MANTIS-4)",
+          body:
+            "Mesure ultime d'IRISE : déploiement des exosquelettes de confinement KAPPA et de l'unité " +
+            "MANTIS-4 à bouclier cinétique pour purger la nurserie avant l'effondrement des relais.",
+          unlock: { type: "bossSeen", targetId: "MANTIS_4" }
+        },
+        {
+          id: "codex_weyland_curie07",
+          category: "station",
+          title: "Station Curie-07 / MNEMOSYNE (Division IRISE–Weyland)",
+          body:
+            "Station orbitale clandestine codée MNEMOSYNE (registre civil : Curie-07), co-exploitée par la filiale IRISE et la " +
+            "division Bio-Armement Weyland-Yutani en orbite du secteur LV-X91 / KG-348. Son noyau IA PALIMPSESTE opère sur " +
+            "architecture APOLLO / M.U.T.H.U.R. pour effacer toute trace biologique dès que le confinement échoue.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "imani_kade",
+          category: "archives",
+          title: "Dr Imani Kade — Xénobiologiste (ÉCHO-12)",
+          body:
+            "Spécialiste en confinement biologique affectée au remorqueur ÉCHO-12. Première victime de l'ouverture du caisson " +
+            "cryo-ovomorphe dans la baie médicale, son génome a servi de matrice initiale au spécimen XX121 sur MNEMOSYNE.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "aster_rho",
+          category: "archives",
+          title: "Surveillante Aster Rho — Détachement KAPPA",
+          body:
+            "Commandante tactique de sécurité sur MNEMOSYNE. Équipée d'un masque respiratoire blindé à double attache et d'un " +
+            "protocole d'isolement thermique, elle tente d'empêcher la colonisation de la station avant la purge terminale.",
+          unlock: { type: "bossSeen", targetId: "ASTER_RHO" }
+        },
+        {
+          id: "elian_torv",
+          category: "archives",
+          title: "Directrice Elian Torv — Consortium IRISE",
+          body:
+            "Responsable exécutive du programme bio-armes sur MNEMOSYNE. Fidèle à la Directive 937, elle ordonne le verrouillage " +
+            "des cloisons sur son propre personnel et le déploiement de BRIAREOS-7 et MANTIS-4 pour préserver l'échantillon.",
+          unlock: { type: "event", targetId: "elian_torv" }
+        },
+        {
+          id: "codex_m41a_pulse_rifle",
+          category: "arsenal",
+          title: "Fusil à Impulsion M41A (10×24mm Sans Douille)",
+          body:
+            "Arme réglementaire des Colonial Marines et du détachement KAPPA. Doté d'un compteur digital de 95 cartouches " +
+            "explosives et d'un lance-grenades 30mm U1 sous le canon, sa fenêtre de rechargement reste sa principale vulnérabilité.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_m56_smartgun",
+          category: "arsenal",
+          title: "Mitrailleuse Gyro-Stabilisée M56 Smartgun",
+          body:
+            "Arme lourde à harnais articulé et viseur infrarouge auto-traquant. Sa cadence saturante cloue les xénomorphes " +
+            "en couloir ouvert, mais son encombrement limite la mobilité de l'artilleur en combat rapproché.",
+          unlock: { type: "event", targetId: "smartgun" }
+        },
+        {
+          id: "codex_m240_incinerator",
+          category: "arsenal",
+          title: "Incinérateur M240 & Combinaisons Ignifugées",
+          body:
+            "Lance-flammes au napalm gélifié utilisé pour déloger les spécimens des conduits et brûler la bio-résine. " +
+            "La chaleur extrême déclenche une aversion thermique réflexe chez la plupart des castes, hors Reine et Crusher.",
+          unlock: { type: "event", targetId: "incinerator" }
+        },
+        {
+          id: "codex_ua571c_sentry",
+          category: "arsenal",
+          title: "Tourelle Automatique UA 571-C / KAPPA-7",
+          body:
+            "Système de défense autonome à détection de mouvement (arc 70°, tambour 500 cartouches 10mm). Ses lentilles " +
+            "optiques peuvent être vitrifiées par un jet d'acide, et ses canons surchauffent sous feu prolongé.",
+          unlock: { type: "event", targetId: "sentry_turret" }
+        },
+        {
+          id: "codex_m314_tracker",
+          category: "arsenal",
+          title: "Détecteur de Mouvement M314 (Doppler)",
+          body:
+            "Radar à ultrasons à écran phosphore vert détectant tout déplacement jusqu'à 30m avec différentiel altimétrique. " +
+            "Ses bips sonores peuvent trahir son porteur à courte distance et son signal est brouillé lors des blackouts EMP.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_m577_apc",
+          category: "vehicles",
+          title: "Transport Blindé M577 APC (USCM)",
+          body:
+            "Véhicule de transport blindé tout-terrain à tourelle dorsale rétractable déployé dans les baies de fret. " +
+            "Son châssis en alliage léger résiste aux armes légères mais reste vulnérable à l'acide moléculaire.",
+          unlock: { type: "event", targetId: "m577_apc" }
+        },
+        {
+          id: "codex_ud4l_cheyenne",
+          category: "vehicles",
+          title: "Vaisseau de Largage UD-4L Cheyenne",
+          body:
+            "Navette tactique VTOL capable de transporter un M577 APC et une section complète de Marines depuis l'orbite. " +
+            "Stationnée sur le pad Est de MNEMOSYNE avec ses nacelles de missiles air-sol verrouillées.",
+          unlock: { type: "event", targetId: "ud4l_cheyenne" }
+        },
+        {
+          id: "codex_narcissus_eev",
+          category: "vehicles",
+          title: "Navette Narcissus & Capsules EEV Type 37",
+          body:
+            "Embarcations de sauvetage orbital pressurisées équipées de caissons cryogéniques. Cibles prioritaires pour " +
+            "les survivants en fuite — ou vecteurs idéaux de dissémination pour un œuf ou un embryon clandestin.",
+          unlock: { type: "event", targetId: "narcissus" }
+        },
+        {
+          id: "codex_echo12_tug",
+          category: "vehicles",
+          title: "Remorqueur ÉCHO-12 & Rame de Transit Seegson",
+          body:
+            "Le remorqueur orbital ÉCHO-12 a remorqué la cargaison contaminée jusqu'au dock de MNEMOSYNE. Le réseau interne " +
+            "de la station est desservi par des rames de transit pressurisées Seegson à rail magnétique.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_upp_factions",
+          category: "station",
+          title: "Factions Orbitales (USCM, UPP, Marshals & Seegson)",
+          body:
+            "Au-delà du consortium IRISE / Weyland-Yutani, la frontière est disputée entre l'USCM, les commandos de l'UPP " +
+            "(armés de fusils AK-4047), les Colonial Marshals (M37A2) et les automates industriels Seegson (Working Joes).",
+          unlock: { type: "event", targetId: "factions" }
+        },
+        {
+          id: "codex_empress_ravager",
+          category: "biology",
+          title: "Castes Ultimes (Impératrice, Ravager, Predalien & Néomorphe)",
+          body:
+            "Au sommet de la hiérarchie biomécanique trône l'Impératrice (Queen Mother, >5.8m), entourée de Ravagers " +
+            "à lames brachiales, de Boilers acides, de Carriers et d'hybrides apocryphes (Predalien, Néomorphe, Deacon).",
+          unlock: { type: "event", targetId: "empress" }
+        },
+        {
+          id: "codex_stalker_lurker",
+          category: "biology",
+          title: "Traqueurs d'Ombre (Stalker & Lurker)",
+          body:
+            "Phénotypes d'embuscade spécialisés dans la traque silencieuse en conduits et plafonds sombres. " +
+            "Leur carapace mate absorbe les faisceaux de lampes-torches et leur bond foudroyant brise les lignes arrière.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_boiler_carrier",
+          category: "biology",
+          title: "Castes de Ruche Spécialisées (Boiler & Carrier)",
+          body:
+            "Le Boiler accumule un acide instable sous haute pression qui détone au contact thermique ou à la mort. " +
+            "Le Carrier porte des essaims parasites sur ses crêtes dorsales pour submerger les barricades.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_daihotai_tractor",
+          category: "vehicles",
+          title: "Tracteur Orbital Daihotai & Chargeur Logistique",
+          body:
+            "Véhicules utilitaires lourds à six roues motrices utilisés dans les baies de fret de Hadley's Hope et " +
+            "MNEMOSYNE pour le remorquage des conteneurs cryogéniques et le chargement des navettes.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_colonial_marshals",
+          category: "opposition",
+          title: "Bureau des Colonial Marshals (M37A2)",
+          body:
+            "Autorité fédérale de maintien de l'ordre dans les stations frontalières. Équipés du fusil à pompe M37A2 " +
+            "calibre 12, ils excellent en combat de coursive à bout portant mais s'exposent aux projections d'acide.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_seegson_boltgun",
+          category: "arsenal",
+          title: "Boulonneuse Industrielle Seegson (Maintenance Jack)",
+          body:
+            "Outil de rivetage haute pression détourné en arme de fortune par les survivants de la station. " +
+            "Capable de perforer une carapace à courte portée après mise sous tension pneumatique.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_f44aa_storm_rifle",
+          category: "arsenal",
+          title: "Fusil d'Assaut F44AA & Carabine de Pilote",
+          body:
+            "Fusil à impulsion léger doté d'un système de visée assistée par suivi thermique, déployé par les équipages " +
+            "orbitaux et les pilotes de navette UD-4L Cheyenne capables de coordonner un appui-feu.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_sadar_xm99_lance",
+          category: "arsenal",
+          title: "Armement Lourd USCM (M83A2 SADAR, Lance M78 & Railgun M90)",
+          body:
+            "Arsenal antichar et anti-apex du Corps des Marines Coloniaux : le lance-roquettes guidé M83A2 SADAR, " +
+            "le mortier léger M402, la lance à impulsions M78 et le railgun électromagnétique M90 capables de percer " +
+            "le blindage frontal d'un Crusher ou d'une Praetorian.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_royal_pheromone_aura",
+          category: "biology",
+          title: "Aura Phéromonale Royale & Dominance Impératrice",
+          body:
+            "La Reine, la Matriarche et l'Impératrice Suprême sécrètent un champ bio-phéromonal dense qui régénère " +
+            "la chitine des castes environnantes, renforce leur résistance aux impacts balistiques (-20%) et décuple " +
+            "leur férocité synaptique (+15% dégâts).",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_seegson_cargo_tug",
+          category: "vehicles",
+          title: "Chariot Autonome Seegson & Remorqueur ÉCHO-12",
+          body:
+            "Chariots de manutention automatisés Seegson alimentés par cellules plasma haute capacité et remorqueur " +
+            "orbital de récupération ÉCHO-12 amarré au sas de fret de MNEMOSYNE. Leurs batteries peuvent être " +
+            "surchargées pour provoquer un arc de court-circuit ou un nuage thermique aveuglant.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_specimen_xx121_respiration",
+          category: "biology",
+          title: "Spécimen XX121 — Métabolisme & Anoxie",
+          body:
+            "Les autopsies du Dr Aris Thorne confirment l'absence d'appareil alvéolaire pulmonaire. " +
+            "La respiration cellulaire est régie par une matrice de silicates polarisés et un circuit acide fluorosulfurique. " +
+            "L'organisme est totalement invulnérable au gaz asphyxiant Halon 1301 et peut survivre en dépressurisation orbitale totale.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_order_937",
+          category: "archives",
+          title: "Directive Spéciale 937 (Weyland-Yutani)",
+          body:
+            "Ordre prioritaire absolu gravé en ROM dans l'unité centrale APOLLO : " +
+            "\"Garantir impérativement la récupération et l'isolement du spécimen intact pour analyse et rapatriement. " +
+            "Toutes autres considérations de sécurité ou de sauvetage sont révoquées. Personnel et équipage sacrifiables.\"",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_halon_atmosphere",
+          category: "station",
+          title: "Extinction Industrielle Halon 1301",
+          body:
+            "Dispositif automatisé d'extinction d'incendie par détente brutale de bromochlorodifluorométhane. " +
+            "Chute le taux d'O2 ambiant de 20.9% à moins de 4.5% en 2.8 secondes. " +
+            "Provoque l'hypoxie létale des colons en détresse, tout en offrant un brouillard de camouflage thermique idéal pour le Xénomorphe.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_cryo_stasis_tech",
+          category: "station",
+          title: "Caissons Cryogéniques Weyland Stasis Mk.IV",
+          body:
+            "Unités de biostase à double vérin hydraulique et circuit d'azote liquide LN2 à -180°C. " +
+            "Conçues pour la conservation cryogénique des embryons et des hôtes humains. " +
+            "Une verrière fracturée déclenche une vaporisation d'azote, un décalque givré au sol et un choc d'hypothermie instantané.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_seegson_ap7",
+          category: "opposition",
+          title: "Androïde Seegson Working Joe AP-7",
+          body:
+            "Synthétique industriel lourd revêtu de caoutchouc isolant. " +
+            "Doté d'une force hydraulique colossale et insensible aux toxines, il est reprogrammé sous directive de quarantaine " +
+            "pour sceller les issues et éliminer toute interférence civile.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_hive_mind_resonance",
+          category: "biology",
+          title: "Réseau Synaptique & Résonance de la Reine",
+          body:
+            "Les sécrétions de bio-résine de la Ruche ne constituent pas qu'un matériau structurel : elles forment un réseau " +
+            "conducteur de vibrations acoustiques subsoniques et de phéromones volatiles. Toute intrusion dans la résine " +
+            "alerte instantanément la Matriarche et coordonne les castes guerrières à travers les conduits de Curie-07.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
+        },
+        {
+          id: "codex_apollo_self_destruct",
+          category: "archives",
+          title: "Protocole d'Autodestruction Apollo / Réacteur",
+          body:
+            "Procédure de stérilisation thermonucléaire gravée dans les noyaux d'urgence de la station Mnemosyne. " +
+            "En cas de rupture définitive du confinement de Classe 5, l'IA centrale amorce la surcharge du cœur à fusion " +
+            "pour désintégrer la station en orbite de KG-348, à moins que l'essaim ne sectionne les relais synaptiques.",
+          unlockedByDefault: true,
+          unlock: { type: "default" }
         }
       ]
     },
@@ -1788,6 +2135,125 @@
           "Le Conseil veut pouvoir qualifier LV-X91 d'accident industriel. J'ai signé. " +
           "Je comprends enfin pourquoi cette station porte le nom de la mémoire : chacun ici travaille à la faire disparaître.",
         unlock: { type: "mission", targetId: "A5_M01" }
+      },
+      {
+        id: "journal_dr_thorne_01",
+        title: "Dissection XX121 — Note 42",
+        author: "Dr Aris Thorne (Chef Xénobiologie)",
+        location: "Curie-07, Laboratoire Confiné B",
+        timestamp: "Cycle 01 — 11:22",
+        text:
+          "L'exosquelette n'est pas fait de chitine animale terrestre, mais d'une matrice complexe de polymères de silicium " +
+          "et de protéines ultra-denses. Le sang agit comme une batterie électrochimique concentrée d'acide fluorosulfurique. " +
+          "Même plongé dans une atmosphère saturée d'Halon 1301 sans oxygène, les tissus musculaires continuent de réagir. " +
+          "Cet organisme ne respire pas... il transcende les limites de la biologie connue.",
+        unlockedByDefault: true,
+        unlock: { type: "default" }
+      },
+      {
+        id: "journal_vasquez_halon_vent",
+        title: "Pression Halon & Rupture Grilles",
+        author: "Elena Vasquez (Ingénieur Systèmes)",
+        location: "Pont Industriel - Salle des pompes",
+        timestamp: "Cycle 01 — 14:05",
+        text:
+          "Les manomètres des générateurs de Halon 1301 s'affolent dans les sous-sections 3 et 4. " +
+          "Des chutes de pression brutales sont enregistrées près des conduits de ventilation principaux. " +
+          "Quelque chose a tordu les grilles en acier renforcé depuis l'intérieur du conduit technique. " +
+          "J'ai prévenu la sécurité, mais les synthétiques Working Joe répètent en boucle que tout est sous contrôle...",
+        unlockedByDefault: true,
+        unlock: { type: "default" }
+      },
+      {
+        id: "journal_orson_transmission",
+        title: "Transmission Prioritaire Ordre 937",
+        author: "Directeur de Sécurité Orson",
+        location: "Poste de Commandement Central",
+        timestamp: "Cycle 01 — 16:50",
+        text:
+          "Message chiffré reçu du siège de Weyland-Yutani : 'Nous avons pris acte de la brèche de confinement. " +
+          "Aucun vaisseau d'évacuation ne sera dépêché tant que l'échantillon vivant n'est pas sécurisé dans le module étanche. " +
+          "Vous avez ordre de purger au gaz inerte et de verrouiller les portes étanches.' Ils nous abandonnent ici avec le prédateur.",
+        unlockedByDefault: true,
+        unlock: { type: "default" }
+      },
+      {
+        id: "journal_seegson_log_ap7",
+        title: "Journal d'Incident Synthétique AP-7",
+        author: "Unité Seegson Working Joe #284",
+        location: "Secteur Sas Cryogénique",
+        timestamp: "Cycle 01 — 19:15",
+        text:
+          "Directive APOLLO reçue : Maintenir les portes étanches closes. Des ouvriers civils tentent de forcer l'accès au sas médical. " +
+          "Notification vocale émise : 'Vous perturbez les opérations de la station'. Recours à la force motrice appliqué. " +
+          "La température de la salle cryogénique chute brutalement. Le spécimen biologique a été aperçu rampant sur les poutrelles du plafond.",
+        unlockedByDefault: true,
+        unlock: { type: "default" }
+      },
+      {
+        id: "journal_hull_breach_09",
+        title: "Brèche Acide Pont C — Gravité Zéro",
+        author: "Technicien K. Mercer",
+        location: "Pont C — Zone d'Inversion Gravitationnelle",
+        timestamp: "Cycle 01 — 22:14",
+        text:
+          "Lorsque l'escouade de sécurité a tiré sur le spécimen près des bobines Zéro-G, son sang n'est pas tombé au sol. " +
+          "Des sphères d'acide fluo-sulfurique se sont mises à dériver lentement dans la coursive. Deux d'entre elles ont " +
+          "traversé le caillebotis et rongé trois ponts successifs jusqu'au conduit de maintenance inférieur. Il s'en est servi pour fuir.",
+        unlockedByDefault: true,
+        unlock: { type: "default" }
+      },
+      {
+        id: "journal_dockyard_p5000",
+        title: "Soute Cargo — Manœuvre Caterpillar P-5000",
+        author: "Chef de Quai D. Vance",
+        location: "Baie d'Amarrage 02",
+        timestamp: "Cycle 02 — 01:38",
+        text:
+          "Les armes légères ne suffisent plus face aux castes blindées qui gardent la Reine. J'ai démarré l'exosquelette " +
+          "Caterpillar P-5000 et soudé la passerelle d'évacuation au chalumeau industriel. Si la créature approche à moins de trois mètres, " +
+          "les pinces hydrauliques peuvent encore la broyer... à condition qu'elle ne tranche pas les flexibles avec sa queue.",
+        unlockedByDefault: true,
+        unlock: { type: "default" }
+      },
+      {
+        id: "journal_kade_origin",
+        title: "Rapport d'Autopsie Préliminaire — Spécimen ÉCHO-12",
+        author: "Dr Imani Kade (Xénobiologiste en chef)",
+        location: "Laboratoire Médical Cryo-Nord",
+        timestamp: "Cycle 01 — 08:12",
+        text:
+          "L'ovomorphe transféré depuis la soute d'ÉCHO-12 présente une activité bio-électrique malgré trente ans de vide spatial. " +
+          "La Directrice Elian Torv m'a interdit d'activer le protocole de stérilisation thermique. Elle veut un hôte vivant " +
+          "pour observer la transcription du réflexe ADN. La membrane apicale vient de frémir...",
+        unlockedByDefault: true,
+        unlock: { type: "default" }
+      },
+      {
+        id: "journal_aster_quarantine",
+        title: "Verrouillage Tactique KAPPA & Masque Respiratoire",
+        author: "Surveillante Aster Rho (Commandement KAPPA)",
+        location: "Armurerie Nord-Est",
+        timestamp: "Cycle 01 — 11:40",
+        text:
+          "Le signal biométrique du Dr Kade s'est éteint dans l'aile médicale. J'ai ordonné le bouclage immédiat des cloisons " +
+          "étanches et fait doubler les attaches de nos masques respiratoires. Ce parasite vise directement les voies aériennes. " +
+          "Si Torv croit que mes hommes serviront d'incubateurs pour le Consortium IRISE, elle se trompe.",
+        unlockedByDefault: true,
+        unlock: { type: "default" }
+      },
+      {
+        id: "journal_torv_palimpseste",
+        title: "Directive PALIMPSESTE // Accord Secret IRISE–Weyland",
+        author: "Directrice Elian Torv",
+        location: "Noyau Central PALIMPSESTE",
+        timestamp: "Cycle 02 — 02:55",
+        text:
+          "L'organisme a engendré une Matriarche dans le secteur Sud-Est. J'ai transféré l'autorité complète au noyau PALIMPSESTE : " +
+          "déploiement du synthétique de siège BRIAREOS-7 et de l'exosquelette MANTIS-4. Si les trois relais de refroidissement " +
+          "tombent aux mains de la Ruche, la purge thermonucléaire sera neutralisée et MNEMOSYNE appartiendra à l'espèce XX121.",
+        unlockedByDefault: true,
+        unlock: { type: "default" }
       }
     ],
 

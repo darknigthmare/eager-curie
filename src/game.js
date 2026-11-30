@@ -1,4 +1,4 @@
-﻿/* HIVE ASCENSION
+/* HIVE ASCENSION
  * Complete campaign pass: lore-safe castes, original characters, detailed models,
  * mission tracking, save data, accessibility, expanded enemies, bosses and endings.
  */
@@ -26,7 +26,9 @@
         const AudioCtx = window.AudioContext || window.webkitAudioContext;
         this.ctx = new AudioCtx();
         this.masterGain = this.ctx.createGain();
-        this.masterGain.gain.value = this.volume;
+        this.masterGain.gain.value = this.isMuted ? 0 : this.volume;
+        this.sfxGain = this.ctx.createGain();
+        this.sfxGain.connect(this.masterGain);
         if (this.ctx.createDynamicsCompressor) {
           this.compressor = this.ctx.createDynamicsCompressor();
           this.compressor.threshold.setValueAtTime(-16, this.ctx.currentTime);
@@ -59,10 +61,35 @@
       }
     }
 
+    get audioCtx() {
+      return this.ctx;
+    }
+
     resume() {
       if (this.ctx && this.ctx.state === 'suspended') {
         this.ctx.resume();
       }
+    }
+
+    _calcSpatialPan(x, z, maxDist = 25) {
+      if (!this.ctx) return null;
+      if (!Number.isFinite(x) || !Number.isFinite(z)) return null;
+      const listenerX = rendererEngine?.camera?.position?.x ?? playerCreature?.x ?? 0;
+      const listenerZ = playerCreature?.z ?? rendererEngine?.camera?.position?.z ?? 0;
+      const dist = Math.hypot(x - listenerX, z - listenerZ);
+      if (dist > maxDist * 2.2) return false;
+      if (this.ctx.createStereoPanner) {
+        const panner = this.ctx.createStereoPanner();
+        const pan = Math.max(-0.95, Math.min(0.95, (x - listenerX) / Math.max(1, maxDist * 0.75)));
+        panner.pan.setValueAtTime(pan, this.ctx.currentTime);
+        return panner;
+      }
+      return null;
+    }
+
+    _createPanner(x, z, maxDist = 25) {
+      const res = this._calcSpatialPan(x, z, maxDist);
+      return res === false ? null : res;
     }
 
     connect(node, x = null, z = null, radius = 58) {
@@ -150,16 +177,24 @@
     setVolume(value) {
       this.volume = Math.max(0, Math.min(1, Number(value) || 0));
       if (this.masterGain && this.ctx) {
-        this.masterGain.gain.setTargetAtTime(this.isMuted ? 0 : this.volume, this.ctx.currentTime, 0.03);
+        const now = this.ctx.currentTime;
+        this.masterGain.gain.cancelScheduledValues(now);
+        this.masterGain.gain.setTargetAtTime(this.isMuted ? 0 : this.volume, now, 0.03);
       }
     }
 
-    toggleMuted() {
-      this.isMuted = !this.isMuted;
+    setMuted(muted) {
+      this.isMuted = Boolean(muted);
       if (this.masterGain && this.ctx) {
-        this.masterGain.gain.setTargetAtTime(this.isMuted ? 0 : this.volume, this.ctx.currentTime, 0.03);
+        const now = this.ctx.currentTime;
+        this.masterGain.gain.cancelScheduledValues(now);
+        this.masterGain.gain.setTargetAtTime(this.isMuted ? 0 : this.volume, now, 0.03);
       }
       return this.isMuted;
+    }
+
+    toggleMuted() {
+      return this.setMuted(!this.isMuted);
     }
 
     // Audit QA #17 : Ducking audio dynamique sur le bus des détonations/mortiers pour préserver répliques vocales, M314 et feulements
@@ -197,13 +232,42 @@
       drone.start();
       harmonic.start();
       lfo.start();
-      this.ambienceNodes = { drone, harmonic, gain, lfo, lfoGain };
+      // Wave 20 : Souffle de ventilation life-support Nostromo / Sevastopol (bruit rose filtré)
+      let airSource = null;
+      let airGain = null;
+      try {
+        const airLen = this.ctx.sampleRate * 2;
+        const airBuf = this.ctx.createBuffer(1, airLen, this.ctx.sampleRate);
+        const airData = airBuf.getChannelData(0);
+        let b0 = 0, b1 = 0, b2 = 0;
+        for (let i = 0; i < airLen; i++) {
+          const white = Math.random() * 2 - 1;
+          b0 = 0.997 * b0 + white * 0.029;
+          b1 = 0.985 * b1 + white * 0.032;
+          b2 = 0.950 * b2 + white * 0.048;
+          airData[i] = (b0 + b1 + b2) * 0.5;
+        }
+        airSource = this.ctx.createBufferSource();
+        airSource.buffer = airBuf;
+        airSource.loop = true;
+        const airFilter = this.ctx.createBiquadFilter();
+        airFilter.type = 'bandpass';
+        airFilter.frequency.value = 185;
+        airFilter.Q.value = 1.4;
+        airGain = this.ctx.createGain();
+        airGain.gain.value = 0.018;
+        airSource.connect(airFilter);
+        airFilter.connect(airGain);
+        this.connect(airGain);
+        airSource.start();
+      } catch (_e) {}
+      this.ambienceNodes = { drone, harmonic, gain, lfo, lfoGain, airSource, airGain };
     }
 
     stopAmbience() {
       if (!this.ambienceNodes) return;
-      for (const key of ['drone', 'harmonic', 'lfo']) {
-        try { this.ambienceNodes[key].stop(); } catch (_error) {}
+      for (const key of ['drone', 'harmonic', 'lfo', 'airSource']) {
+        try { this.ambienceNodes[key]?.stop?.(); } catch (_error) {}
       }
       this.ambienceNodes = null;
     }
@@ -212,15 +276,18 @@
       if (!this.initialized || this.isMuted) return;
       this.resume();
       const now = this.ctx.currentTime;
-      const freq = Math.max(550, 2450 - dist * 95);
+      // Mission Wave 3 : Modulation Doppler dynamique (750 Hz à 30m jusqu'à 2400 Hz à <= 3m)
+      const normD = Math.max(0, Math.min(1, (dist - 3) / 27));
+      const freq = Math.round(2400 - normD * 1650);
 
       const emitPing = (timeOffset) => {
         const osc = this.ctx.createOscillator();
         const gain = this.ctx.createGain();
         osc.type = 'sine';
         osc.frequency.setValueAtTime(freq, now + timeOffset);
+        osc.frequency.exponentialRampToValueAtTime(Math.max(200, freq * 0.94), now + timeOffset + 0.065);
         gain.gain.setValueAtTime(0.38, now + timeOffset);
-        gain.gain.exponentialRampToValueAtTime(0.01, now + timeOffset + 0.068);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + timeOffset + 0.068);
         osc.connect(gain);
         this.connect(gain);
         osc.start(now + timeOffset);
@@ -228,8 +295,8 @@
       };
 
       emitPing(0);
-      if (dist < 4.5) {
-        emitPing(0.082); // Double-bip d'alerte frénétique Weyland-Yutani M314
+      if (dist < 3.5) {
+        emitPing(0.068); // Cadence double-clic rapide à courte distance (Aliens 1986 / Isolation)
       }
     }
 
@@ -314,11 +381,30 @@
       const gain = this.ctx.createGain();
       osc.type = 'triangle';
       osc.frequency.setValueAtTime(100, now);
-      osc.frequency.linearRampToValueAtTime(380, now + 0.4);
+      osc.frequency.linearRampToValueAtTime(380, now + 0.55);
       gain.gain.setValueAtTime(0.4, now);
-      gain.gain.exponentialRampToValueAtTime(0.01, now + 0.45);
+      gain.gain.exponentialRampToValueAtTime(0.01, now + 0.65);
       osc.connect(gain); this.connect(gain);
-      osc.start(now); osc.stop(now + 0.45);
+      osc.start(now); osc.stop(now + 0.65);
+
+      // Crissement organique humide + sifflement de dépressurisation des 4 pétales (Alien 1979)
+      const dur = 0.85;
+      const bufSize = Math.floor(this.ctx.sampleRate * dur);
+      const buf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / bufSize);
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = buf;
+      const bpf = this.ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(950, now);
+      bpf.frequency.exponentialRampToValueAtTime(2200, now + dur);
+      bpf.Q.value = 3.2;
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.28, now);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      noise.connect(bpf); bpf.connect(ng); this.connect(ng);
+      noise.start(now); noise.stop(now + dur);
     }
 
     playHatch() {
@@ -554,6 +640,55 @@
       noise.start(now);
     }
 
+    // Chantier 116 : Brouillage Radio et Parasitage Électromagnétique de Portée (Aliens 1986 / Isolation)
+    playRadioStatic(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const bufferSize = Math.floor(this.ctx.sampleRate * 0.28);
+      const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * (0.35 + Math.sin(i * 0.08) * 0.25);
+      }
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = buffer;
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1450, now);
+      filter.Q.setValueAtTime(2.6, now);
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.36, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+      noise.connect(filter);
+      filter.connect(gain);
+      this.connect(gain, x, z, 45);
+      noise.start(now);
+    }
+
+    // Chantier 124 : Résonance Métallique & Écho Sismique de Tuyauterie (Alien: Isolation)
+    playPipeClangDistortion(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(820, now);
+      osc.frequency.exponentialRampToValueAtTime(140, now + 0.65);
+      const filter = this.ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(680, now);
+      filter.Q.setValueAtTime(4.2, now);
+      gain.gain.setValueAtTime(0.48, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+      osc.connect(filter);
+      filter.connect(gain);
+      this.connect(gain, x, z, 60);
+      osc.start(now);
+      osc.stop(now + 0.65);
+    }
+
     playBlastDoorHydraulics(x = null, z = null) {
       if (!this.initialized || this.isMuted) return;
       this.resume();
@@ -697,23 +832,6 @@
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
       osc.connect(gain);
       this.connect(gain, x, z, 45);
-      osc.start(now); osc.stop(now + 0.2);
-    }
-
-    playElectricArc(x = null, z = null) {
-      if (!this.initialized || this.isMuted) return;
-      this.resume();
-      const now = this.ctx.currentTime;
-      const osc = this.ctx.createOscillator();
-      const gain = this.ctx.createGain();
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(120, now);
-      osc.frequency.linearRampToValueAtTime(850, now + 0.08);
-      osc.frequency.linearRampToValueAtTime(60, now + 0.16);
-      gain.gain.setValueAtTime(0.55, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2);
-      osc.connect(gain);
-      this.connect(gain, x, z, 55);
       osc.start(now); osc.stop(now + 0.2);
     }
 
@@ -1044,22 +1162,234 @@
       osc.start(now); osc.stop(now + 0.8);
     }
 
-    playFootstep(type = 'human', x = null, z = null) {
+    // -------------------------------------------------------------------------
+    // Synthetiseurs WebAudio Proceduraux Diegetiques AAA
+    // -------------------------------------------------------------------------
+    playMaterialFootstep(surface = 'metal', x = null, z = null, isXeno = false, isHeavy = false) {
       if (!this.initialized || this.isMuted) return;
       this.resume();
       const now = this.ctx.currentTime;
-      const osc = this.ctx.createOscillator();
       const gain = this.ctx.createGain();
-      const heavy = ['powerloader', 'exosuit'].includes(type);
-      osc.type = heavy ? 'square' : 'triangle';
-      osc.frequency.setValueAtTime(heavy ? 54 : 105, now);
-      osc.frequency.exponentialRampToValueAtTime(heavy ? 24 : 62, now + 0.1);
-      gain.gain.setValueAtTime(heavy ? 0.38 : 0.11, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
-      osc.connect(gain);
-      this.connect(gain, x, z, 48);
-      osc.start(now);
-      osc.stop(now + 0.13);
+
+      if (surface === 'water') {
+        const splashDuration = 0.09;
+        const splashBuffer = this.ctx.createBuffer(1, Math.floor(this.ctx.sampleRate * splashDuration), this.ctx.sampleRate);
+        const data = splashBuffer.getChannelData(0);
+        for (let i = 0; i < data.length; i++) {
+          data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (data.length * 0.35));
+        }
+        const src = this.ctx.createBufferSource();
+        src.buffer = splashBuffer;
+        const filter = this.ctx.createBiquadFilter();
+        filter.type = 'bandpass';
+        filter.frequency.setValueAtTime(2400, now);
+        filter.Q.setValueAtTime(2.2, now);
+
+        const bubbleOsc = this.ctx.createOscillator();
+        const bubbleGain = this.ctx.createGain();
+        bubbleOsc.type = 'sine';
+        bubbleOsc.frequency.setValueAtTime(820, now);
+        bubbleOsc.frequency.exponentialRampToValueAtTime(310, now + splashDuration);
+        bubbleGain.gain.setValueAtTime(0.24, now);
+        bubbleGain.gain.exponentialRampToValueAtTime(0.01, now + splashDuration);
+        bubbleOsc.connect(bubbleGain);
+        bubbleGain.connect(gain);
+        bubbleOsc.start(now); bubbleOsc.stop(now + splashDuration);
+
+        src.connect(filter);
+        filter.connect(gain);
+        gain.gain.setValueAtTime(0.28, now);
+        gain.gain.exponentialRampToValueAtTime(0.01, now + splashDuration);
+        this.connect(gain, x, z, 42);
+        src.start(now);
+      } else if (surface === 'resin') {
+        const duration = 0.14;
+        const subThump = this.ctx.createOscillator();
+        const subGain = this.ctx.createGain();
+        subThump.type = 'triangle';
+        subThump.frequency.setValueAtTime(78, now);
+        subThump.frequency.exponentialRampToValueAtTime(32, now + duration);
+        subGain.gain.setValueAtTime(isHeavy ? 0.42 : 0.22, now);
+        subGain.gain.exponentialRampToValueAtTime(0.005, now + duration);
+        subThump.connect(subGain); subGain.connect(gain);
+        subThump.start(now); subThump.stop(now + duration);
+
+        const squelchOsc = this.ctx.createOscillator();
+        const squelchFilter = this.ctx.createBiquadFilter();
+        const squelchGain = this.ctx.createGain();
+        squelchOsc.type = 'sawtooth';
+        squelchOsc.frequency.setValueAtTime(480, now);
+        squelchFilter.type = 'bandpass';
+        squelchFilter.frequency.setValueAtTime(620, now);
+        squelchFilter.frequency.exponentialRampToValueAtTime(190, now + duration);
+        squelchFilter.Q.setValueAtTime(3.8, now);
+        squelchGain.gain.setValueAtTime(0.18, now);
+        squelchGain.gain.exponentialRampToValueAtTime(0.005, now + duration);
+        squelchOsc.connect(squelchFilter); squelchFilter.connect(squelchGain); squelchGain.connect(gain);
+        squelchOsc.start(now); squelchOsc.stop(now + duration);
+
+        this.connect(gain, x, z, 38);
+      } else {
+        const duration = isHeavy ? 0.22 : 0.12;
+        const metalImpact = this.ctx.createOscillator();
+        const metalGain = this.ctx.createGain();
+        metalImpact.type = isHeavy ? 'square' : 'triangle';
+        metalImpact.frequency.setValueAtTime(isHeavy ? 58 : 110, now);
+        metalImpact.frequency.exponentialRampToValueAtTime(isHeavy ? 28 : 55, now + duration);
+        metalGain.gain.setValueAtTime(isHeavy ? 0.38 : 0.14, now);
+        metalGain.gain.exponentialRampToValueAtTime(0.002, now + duration);
+        metalImpact.connect(metalGain); metalGain.connect(gain);
+        metalImpact.start(now); metalImpact.stop(now + duration);
+
+        const pingOsc = this.ctx.createOscillator();
+        const pingFilter = this.ctx.createBiquadFilter();
+        const pingGain = this.ctx.createGain();
+        pingOsc.type = 'sine';
+        pingOsc.frequency.setValueAtTime(2150, now);
+        pingFilter.type = 'bandpass';
+        pingFilter.frequency.setValueAtTime(isXeno ? 3200 : 820, now);
+        pingFilter.Q.setValueAtTime(4.5, now);
+        pingGain.gain.setValueAtTime(isXeno ? 0.18 : 0.10, now);
+        pingGain.gain.exponentialRampToValueAtTime(0.001, now + 0.08);
+        pingOsc.connect(pingFilter); pingFilter.connect(pingGain); pingGain.connect(gain);
+        pingOsc.start(now); pingOsc.stop(now + 0.09);
+
+        this.connect(gain, x, z, 48);
+      }
+    }
+
+    playFootstep(type = 'human', x = null, z = null, surface = 'metal') {
+      const heavy = ['powerloader', 'exosuit', 'crusher', 'king'].includes(type);
+      const isXeno = ['drone', 'warrior', 'facehugger', 'runner', 'praetorian', 'queen'].includes(type);
+      this.playMaterialFootstep(surface, x, z, isXeno, heavy);
+    }
+
+    playXenoGutturalBreathing(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const duration = 1.6;
+
+      const subOsc = this.ctx.createOscillator();
+      const subGain = this.ctx.createGain();
+      subOsc.type = 'sine';
+      subOsc.frequency.setValueAtTime(48, now);
+      subGain.gain.setValueAtTime(0.001, now);
+      subGain.gain.linearRampToValueAtTime(0.18, now + 0.5);
+      subGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+      subOsc.connect(subGain); subOsc.start(now); subOsc.stop(now + duration);
+
+      const bufferSize = Math.floor(this.ctx.sampleRate * duration);
+      const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        const env = Math.sin((i / bufferSize) * Math.PI);
+        data[i] = (Math.random() * 2 - 1) * Math.pow(env, 1.8);
+      }
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = buffer;
+      const f1 = this.ctx.createBiquadFilter();
+      f1.type = 'bandpass';
+      f1.frequency.setValueAtTime(580, now);
+      f1.Q.setValueAtTime(3.4, now);
+
+      const f2 = this.ctx.createBiquadFilter();
+      f2.type = 'bandpass';
+      f2.frequency.setValueAtTime(1380, now);
+      f2.Q.setValueAtTime(2.8, now);
+
+      const breathGain = this.ctx.createGain();
+      breathGain.gain.setValueAtTime(0.12, now);
+      noise.connect(f1); f1.connect(f2); f2.connect(breathGain);
+
+      const master = this.ctx.createGain();
+      subGain.connect(master);
+      breathGain.connect(master);
+      this.connect(master, x, z, 35);
+      noise.start(now);
+    }
+
+    playHighFrequencyElectricArc(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const duration = 0.28;
+
+      const humOsc = this.ctx.createOscillator();
+      const humGain = this.ctx.createGain();
+      humOsc.type = 'sawtooth';
+      humOsc.frequency.setValueAtTime(120, now);
+      humGain.gain.setValueAtTime(0.12, now);
+      humGain.gain.exponentialRampToValueAtTime(0.005, now + duration);
+      humOsc.connect(humGain); humOsc.start(now); humOsc.stop(now + duration);
+
+      const arcBuffer = this.ctx.createBuffer(1, Math.floor(this.ctx.sampleRate * duration), this.ctx.sampleRate);
+      const d = arcBuffer.getChannelData(0);
+      for (let i = 0; i < d.length; i++) {
+        const spike = Math.random() < 0.08 ? (Math.random() * 2 - 1) : 0;
+        d[i] = spike * Math.exp(-i / (d.length * 0.4));
+      }
+      const arcSource = this.ctx.createBufferSource();
+      arcSource.buffer = arcBuffer;
+      const arcFilter = this.ctx.createBiquadFilter();
+      arcFilter.type = 'highpass';
+      arcFilter.frequency.setValueAtTime(4600, now);
+      const arcGain = this.ctx.createGain();
+      arcGain.gain.setValueAtTime(0.35, now);
+      arcGain.gain.exponentialRampToValueAtTime(0.01, now + duration);
+      arcSource.connect(arcFilter); arcFilter.connect(arcGain);
+
+      const mix = this.ctx.createGain();
+      humGain.connect(mix);
+      arcGain.connect(mix);
+      this.connect(mix, x, z, 38);
+      arcSource.start(now);
+    }
+
+    playCavernousHullCreak(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const duration = 2.4;
+
+      const groanOsc = this.ctx.createOscillator();
+      const groanGain = this.ctx.createGain();
+      groanOsc.type = 'sawtooth';
+      groanOsc.frequency.setValueAtTime(38, now);
+      groanOsc.frequency.linearRampToValueAtTime(54, now + 1.1);
+      groanOsc.frequency.exponentialRampToValueAtTime(26, now + duration);
+
+      const groanFilter = this.ctx.createBiquadFilter();
+      groanFilter.type = 'lowpass';
+      groanFilter.frequency.setValueAtTime(180, now);
+      groanFilter.Q.setValueAtTime(6.0, now);
+
+      groanGain.gain.setValueAtTime(0.001, now);
+      groanGain.gain.linearRampToValueAtTime(0.24, now + 0.8);
+      groanGain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+      groanOsc.connect(groanFilter);
+      groanFilter.connect(groanGain);
+      this.connect(groanGain, x, z, 75);
+      groanOsc.start(now); groanOsc.stop(now + duration);
+    }
+
+    playSyntheticCalmChime(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      [880, 1174.66].forEach((freq, idx) => {
+        const chime = this.ctx.createOscillator();
+        const chimeGain = this.ctx.createGain();
+        chime.type = 'sine';
+        chime.frequency.setValueAtTime(freq, now + idx * 0.12);
+        chimeGain.gain.setValueAtTime(0.14, now + idx * 0.12);
+        chimeGain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.12 + 0.65);
+        chime.connect(chimeGain);
+        this.connect(chimeGain, x, z, 30);
+        chime.start(now + idx * 0.12);
+        chime.stop(now + idx * 0.12 + 0.7);
+      });
     }
 
     playHostCough(x = null, z = null) {
@@ -1607,30 +1937,172 @@
       osc.stop(now + 0.9);
     }
 
-    // Chantier 42 : Souffle d'aspiration du vide spatial (Vacuum Whoosh)
+    // Mission Wave 11 : Souffle d'aspiration violent du vide spatial & chute spectrale vers le silence assourdi (Alien 1979 / Romulus)
     playVacuumWhoosh(x = null, z = null) {
       if (!this.initialized || this.isMuted) return;
       this.resume();
-      const now = this.ctx.currentTime;
-      const bufferSize = this.ctx.sampleRate * 0.8;
-      const buffer = this.ctx.createBuffer(1, bufferSize, this.ctx.sampleRate);
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const duration = 1.35;
+      const bufferSize = Math.floor(ctx.sampleRate * duration);
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
       const data = buffer.getChannelData(0);
       for (let i = 0; i < bufferSize; i++) {
-        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (this.ctx.sampleRate * 0.4));
+        const env = Math.exp(-i / (ctx.sampleRate * 0.45));
+        data[i] = (Math.random() * 2 - 1) * env;
       }
-      const noise = this.ctx.createBufferSource();
+      const noise = ctx.createBufferSource();
       noise.buffer = buffer;
-      const filter = this.ctx.createBiquadFilter();
-      filter.type = 'lowpass';
-      filter.frequency.setValueAtTime(800, now);
-      filter.frequency.exponentialRampToValueAtTime(150, now + 0.8);
-      const gain = this.ctx.createGain();
-      gain.gain.setValueAtTime(0.75, now);
-      gain.gain.exponentialRampToValueAtTime(0.01, now + 0.8);
-      noise.connect(filter);
-      filter.connect(gain);
-      this.connect(gain, x, z, 85);
+
+      // 1. Sifflement violent d'air aspiré sous pression (venturi whistle 3400Hz -> 750Hz -> 80Hz)
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(3400, now);
+      bpf.frequency.exponentialRampToValueAtTime(750, now + 0.35);
+      bpf.frequency.exponentialRampToValueAtTime(80, now + duration);
+      bpf.Q.setValueAtTime(4.2, now);
+      bpf.Q.linearRampToValueAtTime(1.2, now + 0.6);
+
+      // 2. Chute spectrale passe-bas vers le silence assourdi du vide spatial (2600Hz -> 55Hz)
+      const lpf = ctx.createBiquadFilter();
+      lpf.type = 'lowpass';
+      lpf.frequency.setValueAtTime(2600, now);
+      lpf.frequency.exponentialRampToValueAtTime(55, now + 0.95);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.9, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + duration);
+
+      noise.connect(bpf);
+      bpf.connect(lpf);
+      lpf.connect(gain);
+      this.connect(gain, x, z, 90);
       noise.start(now);
+      noise.stop(now + duration);
+    }
+
+    // Mission Wave 11 : Cliquetis métallique sourd d'ancrage magnétique sur plancher d'acier (Alien: Isolation / Aliens)
+    playMagneticBootClank(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      // 1. Impulsion électromagnétique de verrouillage solénoïde (clic métallique aigu 2100Hz -> 1250Hz)
+      const oscLatch = ctx.createOscillator();
+      const gainLatch = ctx.createGain();
+      oscLatch.type = 'triangle';
+      oscLatch.frequency.setValueAtTime(2100, now);
+      oscLatch.frequency.exponentialRampToValueAtTime(1250, now + 0.022);
+      gainLatch.gain.setValueAtTime(0.42, now);
+      gainLatch.gain.exponentialRampToValueAtTime(0.001, now + 0.025);
+      oscLatch.connect(gainLatch);
+      this.connect(gainLatch, x, z, 35);
+      oscLatch.start(now);
+      oscLatch.stop(now + 0.025);
+
+      // 2. Impact lourd de semelle d'acier sur caillebotis (sub-bass thud 95Hz -> 40Hz)
+      const oscThud = ctx.createOscillator();
+      const gainThud = ctx.createGain();
+      oscThud.type = 'sine';
+      oscThud.frequency.setValueAtTime(95, now + 0.005);
+      oscThud.frequency.exponentialRampToValueAtTime(40, now + 0.09);
+      gainThud.gain.setValueAtTime(0.7, now + 0.005);
+      gainThud.gain.exponentialRampToValueAtTime(0.001, now + 0.1);
+      oscThud.connect(gainThud);
+      this.connect(gainThud, x, z, 40);
+      oscThud.start(now + 0.005);
+      oscThud.stop(now + 0.1);
+
+      // 3. Résonance métallique du plancher (bruit filtré passe-bande acier 840Hz)
+      const bufferSize = Math.floor(ctx.sampleRate * 0.12);
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.028));
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buffer;
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(840, now);
+      bpf.Q.setValueAtTime(6.5, now);
+      const gainNoise = ctx.createGain();
+      gainNoise.gain.setValueAtTime(0.55, now);
+      gainNoise.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+      noise.connect(bpf);
+      bpf.connect(gainNoise);
+      this.connect(gainNoise, x, z, 38);
+      noise.start(now);
+      noise.stop(now + 0.12);
+    }
+
+    // Mission Wave 11 : Explosion sourde de rupture de joint atmosphérique sous différentiel de pression (Alien: Romulus / Nostromo)
+    playAirlockOuterSealRupture(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      // 1. Détonation sourde et onde de choc barométrique (sub-bass boom 65Hz -> 26Hz)
+      const oscBoom = ctx.createOscillator();
+      const gainBoom = ctx.createGain();
+      oscBoom.type = 'sine';
+      oscBoom.frequency.setValueAtTime(65, now);
+      oscBoom.frequency.exponentialRampToValueAtTime(26, now + 0.55);
+      gainBoom.gain.setValueAtTime(1.0, now);
+      gainBoom.gain.exponentialRampToValueAtTime(0.001, now + 0.65);
+      oscBoom.connect(gainBoom);
+      this.connect(gainBoom, x, z, 120);
+      oscBoom.start(now);
+      oscBoom.stop(now + 0.65);
+
+      // 2. Fracas mécanique de cisaillement des verrous et déchirure du joint élastomère (1950Hz -> 240Hz)
+      const crackDur = 0.18;
+      const crackBufSize = Math.floor(ctx.sampleRate * crackDur);
+      const crackBuf = ctx.createBuffer(1, crackBufSize, ctx.sampleRate);
+      const crackData = crackBuf.getChannelData(0);
+      for (let i = 0; i < crackBufSize; i++) {
+        crackData[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.035));
+      }
+      const crackSource = ctx.createBufferSource();
+      crackSource.buffer = crackBuf;
+      const crackFilter = ctx.createBiquadFilter();
+      crackFilter.type = 'bandpass';
+      crackFilter.frequency.setValueAtTime(1950, now);
+      crackFilter.frequency.exponentialRampToValueAtTime(240, now + crackDur);
+      crackFilter.Q.setValueAtTime(3.5, now);
+      const crackGain = ctx.createGain();
+      crackGain.gain.setValueAtTime(0.85, now);
+      crackGain.gain.exponentialRampToValueAtTime(0.001, now + crackDur);
+      crackSource.connect(crackFilter);
+      crackFilter.connect(crackGain);
+      this.connect(crackGain, x, z, 110);
+      crackSource.start(now);
+      crackSource.stop(now + crackDur);
+
+      // 3. Souffle d'échappement initial du gaz atmosphérique haute pression (1400Hz -> 120Hz)
+      const gasDur = 0.85;
+      const gasBufSize = Math.floor(ctx.sampleRate * gasDur);
+      const gasBuf = ctx.createBuffer(1, gasBufSize, ctx.sampleRate);
+      const gasData = gasBuf.getChannelData(0);
+      for (let i = 0; i < gasBufSize; i++) {
+        gasData[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.28));
+      }
+      const gasSource = ctx.createBufferSource();
+      gasSource.buffer = gasBuf;
+      const gasFilter = ctx.createBiquadFilter();
+      gasFilter.type = 'lowpass';
+      gasFilter.frequency.setValueAtTime(1400, now);
+      gasFilter.frequency.exponentialRampToValueAtTime(120, now + gasDur);
+      const gasGain = ctx.createGain();
+      gasGain.gain.setValueAtTime(0.75, now);
+      gasGain.gain.exponentialRampToValueAtTime(0.001, now + gasDur);
+      gasSource.connect(gasFilter);
+      gasFilter.connect(gasGain);
+      this.connect(gasGain, x, z, 100);
+      gasSource.start(now);
+      gasSource.stop(now + gasDur);
     }
 
     // Chantier 43 : Jet de vapeur chimique de décontamination (Alien 3 / Isolation)
@@ -2237,6 +2709,7 @@
       osc.stop(now + 0.95);
     }
 
+
     // Chantier 73 : Aboiement strident cybernétique & morsure d'acier Cyber-Hound (Aliens: Dark Descent)
     playCyberHoundBark(x = null, z = null) {
       if (!this.initialized || this.isMuted) return;
@@ -2716,6 +3189,7 @@
       osc.stop(now + 0.95);
     }
 
+
     // Chantier 92 : Tir Sniper M42A Scoped Pulse Rifle USCM (Aliens 1986 / Dark Descent)
     playSniperPulseRifleShot(x = null, z = null) {
       if (!this.initialized || this.isMuted) return;
@@ -2993,6 +3467,7 @@
       osc.start(now);
       osc.stop(now + 0.95);
     }
+
 
     // Chantier 104 : Émergence dorsale et cri du Bodyburster (Alien: Covenant 2017)
     playBackbursterErupt(x = null, z = null) {
@@ -3623,6 +4098,7 @@
       osc.start(now);
       osc.stop(now + 0.95);
     }
+
 
     // Chantier 138 : Grésillement de balayage CRT et stridence électromagnétique caméra thermique (Aliens / Isolation)
     playThermalCameraScream(x = null, z = null) {
@@ -5445,6 +5921,539 @@
       noise.stop(now + 0.45);
     }
 
+    // -------------------------------------------------------------------------
+    // Mission Wave 13 : Toux et Spasmes d'Hypoxie Humaine sous Halon 1301 (Alien: Isolation)
+    // -------------------------------------------------------------------------
+    playHumanChokingGasp(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      // 1. Quinte de toux saccadée (onde triangle 180 Hz -> 260 Hz)
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(180, now);
+      osc.frequency.exponentialRampToValueAtTime(260, now + 0.12);
+      osc.frequency.exponentialRampToValueAtTime(140, now + 0.28);
+      gain.gain.setValueAtTime(0.45, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+      osc.connect(gain);
+      this.connect(gain, x, z, 65);
+      osc.start(now);
+      osc.stop(now + 0.32);
+
+      // 2. Souffle court de suffocation (bruit filtré passe-bande)
+      const dur = 0.35;
+      const bufSize = Math.floor(ctx.sampleRate * dur);
+      const buf = ctx.createBuffer(1, bufSize, ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) {
+        d[i] = (Math.random() * 2 - 1) * Math.sin(Math.PI * (i / bufSize));
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buf;
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(850, now);
+      bpf.Q.setValueAtTime(2.2, now);
+      const gainNoise = ctx.createGain();
+      gainNoise.gain.setValueAtTime(0.35, now);
+      gainNoise.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      noise.connect(bpf);
+      bpf.connect(gainNoise);
+      this.connect(gainNoise, x, z, 60);
+      noise.start(now);
+      noise.stop(now + dur);
+    }
+
+    // -------------------------------------------------------------------------
+    // Mission Wave 13 : Alarme Bitonale d'Évacuation Gaz Inerte Halon 1301 (Alien 1979)
+    // -------------------------------------------------------------------------
+    playHalonKlaxonWarning(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      // Alarme bitonale 880 Hz puis 660 Hz
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(880, now);
+      osc.frequency.setValueAtTime(660, now + 0.18);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(2400, now);
+      gain.gain.setValueAtTime(0.35, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.38);
+      osc.connect(filter);
+      filter.connect(gain);
+      this.connect(gain, x, z, 75);
+      osc.start(now);
+      osc.stop(now + 0.38);
+    }
+
+    // -------------------------------------------------------------------------
+    // Mission Wave 14 : Boot Chime Diégétique Terminal Apollo OS (Alien: Isolation)
+    // -------------------------------------------------------------------------
+    playApolloBootChime() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      // 1. Degauss bobine CRT basse fréquence (55Hz -> 110Hz)
+      const subOsc = ctx.createOscillator();
+      const subGain = ctx.createGain();
+      subOsc.type = 'sine';
+      subOsc.frequency.setValueAtTime(55, now);
+      subOsc.frequency.exponentialRampToValueAtTime(110, now + 0.35);
+      subGain.gain.setValueAtTime(0.3, now);
+      subGain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+      subOsc.connect(subGain);
+      subGain.connect(this.masterGain);
+      subOsc.start(now);
+      subOsc.stop(now + 0.4);
+
+      // 2. Chime Apollo bitonal aigu (880Hz -> 1760Hz)
+      const chimeOsc = ctx.createOscillator();
+      const chimeGain = ctx.createGain();
+      chimeOsc.type = 'sine';
+      chimeOsc.frequency.setValueAtTime(880, now + 0.15);
+      chimeOsc.frequency.setValueAtTime(1760, now + 0.28);
+      chimeGain.gain.setValueAtTime(0.001, now);
+      chimeGain.gain.setValueAtTime(0.25, now + 0.15);
+      chimeGain.gain.exponentialRampToValueAtTime(0.001, now + 0.7);
+      chimeOsc.connect(chimeGain);
+      chimeGain.connect(this.masterGain);
+      chimeOsc.start(now + 0.15);
+      chimeOsc.stop(now + 0.7);
+    }
+
+    // -------------------------------------------------------------------------
+    // Mission Wave 14 : Crépitement Cathodique Transformateur THT & Tube CRT
+    // -------------------------------------------------------------------------
+    playCrtDefragBuzz() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(60, now);
+      osc.frequency.linearRampToValueAtTime(120, now + 0.2);
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(850, now);
+      gain.gain.setValueAtTime(0.2, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      osc.connect(bpf);
+      bpf.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.22);
+    }
+
+    // -------------------------------------------------------------------------
+    // Mission Wave 14 : Bip Cursor / Clic Rétro Survol Boutons Menu Diégétique
+    // -------------------------------------------------------------------------
+    playMenuHoverBeep() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(2100, now);
+      osc.frequency.exponentialRampToValueAtTime(1600, now + 0.018);
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.018);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.018);
+    }
+
+    // -------------------------------------------------------------------------
+    // Mission Wave 16 : Synthétiseurs Tactiques RTS de la Ruche
+    // -------------------------------------------------------------------------
+    playRtsUnitSelect() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(920, now);
+      osc.frequency.exponentialRampToValueAtTime(1380, now + 0.055);
+      gain.gain.setValueAtTime(0.18, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.07);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.07);
+    }
+
+    playRtsOrderPing(x = null, z = null, command = 'HUNT') {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const profiles = {
+        HUNT: { type: 'sawtooth', f1: 520, f2: 780, dur: 0.14 },
+        CAPTURE: { type: 'sine', f1: 310, f2: 240, dur: 0.19 },
+        DEFEND: { type: 'triangle', f1: 220, f2: 330, dur: 0.18 },
+        INFEST: { type: 'sawtooth', f1: 180, f2: 420, dur: 0.22 },
+        RUSH: { type: 'sawtooth', f1: 380, f2: 960, dur: 0.20 },
+        ROYAL_GUARD: { type: 'triangle', f1: 260, f2: 520, dur: 0.24 }
+      };
+      const p = profiles[command] || profiles.HUNT;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = p.type;
+      osc.frequency.setValueAtTime(p.f1, now);
+      osc.frequency.exponentialRampToValueAtTime(p.f2, now + p.dur * 0.75);
+      gain.gain.setValueAtTime(0.24, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + p.dur);
+      osc.connect(gain);
+      this.connect(gain, x, z, 55);
+      osc.start(now);
+      osc.stop(now + p.dur + 0.02);
+    }
+
+    playRtsUnitHatched(caste = 'drone', x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const heavy = ['praetorian', 'palatine', 'crusher', 'offspring'].includes(caste);
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = heavy ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(heavy ? 180 : 340, now);
+      osc.frequency.exponentialRampToValueAtTime(heavy ? 420 : 760, now + 0.24);
+      gain.gain.setValueAtTime(0.25, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.3);
+      osc.connect(gain);
+      this.connect(gain, x, z, 65);
+      osc.start(now);
+      osc.stop(now + 0.32);
+    }
+
+    playQueenUnderAttackAlert(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      [0, 0.18].forEach((off) => {
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(520, now + off);
+        osc.frequency.exponentialRampToValueAtTime(190, now + off + 0.16);
+        gain.gain.setValueAtTime(0.26, now + off);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + off + 0.17);
+        osc.connect(gain);
+        gain.connect(this.masterGain);
+        osc.start(now + off);
+        osc.stop(now + off + 0.18);
+      });
+    }
+
+    playRtsRelayIsolated(x = null, z = null, relayCount = 1) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const pitchBoost = 1 + Math.max(0, (relayCount - 1) * 0.22);
+
+      const osc1 = ctx.createOscillator();
+      const gain1 = ctx.createGain();
+      osc1.type = 'sawtooth';
+      osc1.frequency.setValueAtTime(220 * pitchBoost, now);
+      osc1.frequency.exponentialRampToValueAtTime(68, now + 0.32);
+      gain1.gain.setValueAtTime(0.32, now);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.34);
+      osc1.connect(gain1);
+      this.connect(gain1, x, z, 70);
+      osc1.start(now);
+      osc1.stop(now + 0.35);
+
+      const osc2 = ctx.createOscillator();
+      const gain2 = ctx.createGain();
+      osc2.type = 'sine';
+      osc2.frequency.setValueAtTime(780 * pitchBoost, now + 0.14);
+      osc2.frequency.setValueAtTime(1180 * pitchBoost, now + 0.26);
+      gain2.gain.setValueAtTime(0.001, now);
+      gain2.gain.setValueAtTime(0.24, now + 0.14);
+      gain2.gain.exponentialRampToValueAtTime(0.001, now + 0.62);
+      osc2.connect(gain2);
+      gain2.connect(this.masterGain);
+      osc2.start(now + 0.14);
+      osc2.stop(now + 0.64);
+    }
+
+    // -------------------------------------------------------------------------
+    // Mission Wave 17 : Synthétiseurs 1:1 Phases 1 à 5 (Laser LV-426, Reptation, Ovipositeur, Cri Royal)
+    // -------------------------------------------------------------------------
+    playLaserFieldDisturbance(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(1600, now);
+      osc.frequency.exponentialRampToValueAtTime(240, now + 0.25);
+      gain.gain.setValueAtTime(0.22, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
+      osc.connect(gain);
+      this.connect(gain, x, z, 60);
+      osc.start(now);
+      osc.stop(now + 0.28);
+    }
+
+    playSpiderSkitter(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      for (let i = 0; i < 3; i++) {
+        const t = now + i * 0.032;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(1400 + i * 250, t);
+        osc.frequency.exponentialRampToValueAtTime(600, t + 0.02);
+        gain.gain.setValueAtTime(0.09, t);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.024);
+        osc.connect(gain);
+        this.connect(gain, x, z, 35);
+        osc.start(t);
+        osc.stop(t + 0.025);
+      }
+    }
+
+    playOvipositorLay(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(85, now);
+      osc.frequency.linearRampToValueAtTime(145, now + 0.2);
+      osc.frequency.exponentialRampToValueAtTime(55, now + 0.55);
+      gain.gain.setValueAtTime(0.32, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.58);
+      osc.connect(gain);
+      this.connect(gain, x, z, 65);
+      osc.start(now);
+      osc.stop(now + 0.58);
+    }
+
+    playRoyalCry(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      this.playQueenRoar?.(x, z);
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(520, now);
+      osc.frequency.exponentialRampToValueAtTime(1240, now + 0.25);
+      osc.frequency.exponentialRampToValueAtTime(340, now + 0.9);
+      gain.gain.setValueAtTime(0.28, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.95);
+      osc.connect(gain);
+      this.connect(gain, x, z, 95);
+      osc.start(now);
+      osc.stop(now + 0.95);
+    }
+
+    // -------------------------------------------------------------------------
+    // Mission Wave 19 : Synthétiseurs 1:1 Acide Multi-Ponts, Néons & Splash Caustique
+    // -------------------------------------------------------------------------
+    playAcidDeckBurnThrough(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(140, now);
+      osc.frequency.exponentialRampToValueAtTime(42, now + 0.75);
+      gain.gain.setValueAtTime(0.32, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.8);
+      osc.connect(gain);
+      this.connect(gain, x, z, 75);
+      osc.start(now);
+      osc.stop(now + 0.8);
+
+      const dur = 0.9;
+      const bufSize = Math.floor(this.ctx.sampleRate * dur);
+      const buf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / bufSize, 0.7);
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = buf;
+      const bpf = this.ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(2600, now);
+      bpf.Q.value = 1.8;
+      const ng = this.ctx.createGain();
+      ng.gain.setValueAtTime(0.34, now);
+      ng.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      noise.connect(bpf); bpf.connect(ng); this.connect(ng, x, z, 70);
+      noise.start(now); noise.stop(now + dur);
+    }
+
+    playFluorescentBuzz(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(100, now);
+      gain.gain.setValueAtTime(0.08, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+      osc.connect(gain);
+      this.connect(gain, x, z, 40);
+      osc.start(now);
+      osc.stop(now + 0.25);
+    }
+
+    playXenomorphAcidSplashRecoil(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const dur = 0.42;
+      const bufSize = Math.floor(this.ctx.sampleRate * dur);
+      const buf = this.ctx.createBuffer(1, bufSize, this.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / bufSize);
+      const noise = this.ctx.createBufferSource();
+      noise.buffer = buf;
+      const hpf = this.ctx.createBiquadFilter();
+      hpf.type = 'highpass';
+      hpf.frequency.setValueAtTime(1900, now);
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.3, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      noise.connect(hpf); hpf.connect(gain); this.connect(gain, x, z, 55);
+      noise.start(now); noise.stop(now + dur);
+    }
+
+    // Wave 20 : Clic métallique à sec (culasse UA 571-C vide 000 RDS) & restauration des 13 méthodes audio manquantes
+    playDryFireClick(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(1650, now);
+      osc.frequency.exponentialRampToValueAtTime(420, now + 0.045);
+      gain.gain.setValueAtTime(0.24, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05);
+      osc.connect(gain);
+      this.connect(gain, x, z, 48);
+      osc.start(now);
+      osc.stop(now + 0.055);
+    }
+
+    // Wave 22 : Claquement métallique d'éjection et d'insertion de chargeur M41A Pulse Rifle (Aliens 1986)
+    playM41AReloadClack(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      [0, 0.24].forEach((offset, idx) => {
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(idx === 0 ? 1180 : 1520, now + offset);
+        osc.frequency.exponentialRampToValueAtTime(idx === 0 ? 320 : 480, now + offset + 0.065);
+        gain.gain.setValueAtTime(0.22, now + offset);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + offset + 0.075);
+        osc.connect(gain);
+        this.connect(gain, x, z, 52);
+        osc.start(now + offset);
+        osc.stop(now + offset + 0.08);
+      });
+    }
+
+    playAcidBurn(x = null, z = null) { this.playAcidSizzle?.(x, z); }
+    playAcidBurnSizzle(x = null, z = null) { this.playAcidDeckBurnThrough?.(x, z); }
+    playChestburst(x = null, z = null) { this.playChestburstScreech?.(x, z); }
+    playEggHatch(x = null, z = null) { this.playEggOpen?.(x, z); }
+    playHissSound(x = null, z = null) { this.playXenoHiss?.(x, z); }
+    playHeavyImpact(x = null, z = null) { this.playMetalImpact?.(x, z); }
+    playMetalTear(x = null, z = null) { this.playMetalImpact?.(x, z); }
+    playMetalClawSparks(x = null, z = null) { this.playWelderSparks?.(x, z); }
+    playRadioAlertBeep(x = null, z = null) { this.playMotionTrackerRapidBeep?.(x, z); }
+    playPowerHum(x = null, z = null) { this.playFluorescentBuzz?.(x, z); }
+
+    playHumanPanicScream(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(520 + Math.random() * 140, now);
+      osc.frequency.exponentialRampToValueAtTime(880, now + 0.14);
+      osc.frequency.exponentialRampToValueAtTime(340, now + 0.48);
+      gain.gain.setValueAtTime(0.22, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.5);
+      osc.connect(gain);
+      this.connect(gain, x, z, 55);
+      osc.start(now);
+      osc.stop(now + 0.52);
+    }
+
+    playLeapAttack(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const osc = this.ctx.createOscillator();
+      const gain = this.ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(220, now);
+      osc.frequency.exponentialRampToValueAtTime(640, now + 0.16);
+      gain.gain.setValueAtTime(0.26, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      osc.connect(gain);
+      this.connect(gain, x, z, 50);
+      osc.start(now);
+      osc.stop(now + 0.24);
+    }
+
+    playPistolShot(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const now = this.ctx.currentTime;
+      const dur = 0.14;
+      const buf = this.ctx.createBuffer(1, Math.floor(this.ctx.sampleRate * dur), this.ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < d.length; i++) d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / d.length, 2);
+      const src = this.ctx.createBufferSource();
+      src.buffer = buf;
+      const gain = this.ctx.createGain();
+      gain.gain.setValueAtTime(0.32, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      src.connect(gain);
+      this.connect(gain, x, z, 65);
+      src.start(now);
+      src.stop(now + dur);
+    }
+
+
     // Chantier 225 : Broyage Écrasant Pinces Chélipèdes Killer Crab Alien (Kenner 1992)
     playCrabPincerCrush(x = null, z = null) {
       if (!this.initialized || this.isMuted) return;
@@ -6010,28 +7019,164 @@
     }
 
     // -------------------------------------------------------------------------
-    // Chantier 251 : Sifflement Cryogénique Azote Liquide Nostromo (Alien 1979)
+    // Mission Wave 12 : Fissure Verrière Cryogénique sous Pression (Alien 1979 / Aliens 1986)
+    // -------------------------------------------------------------------------
+    playCryoPodGlassCrack(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      // 1. Claquement sec de rupture de verre trempé renforcé (2200Hz -> 480Hz)
+      const oscCrack = ctx.createOscillator();
+      const gainCrack = ctx.createGain();
+      oscCrack.type = 'sawtooth';
+      oscCrack.frequency.setValueAtTime(2200, now);
+      oscCrack.frequency.exponentialRampToValueAtTime(480, now + 0.08);
+      gainCrack.gain.setValueAtTime(0.85, now);
+      gainCrack.gain.exponentialRampToValueAtTime(0.001, now + 0.09);
+      oscCrack.connect(gainCrack);
+      this.connect(gainCrack, x, z, 75);
+      oscCrack.start(now);
+      oscCrack.stop(now + 0.09);
+
+      // 2. Éclatement cristallin & micro-fissures (bruit filtré passe-haut)
+      const bufferSize = Math.floor(ctx.sampleRate * 0.12);
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.025));
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buffer;
+      const hpf = ctx.createBiquadFilter();
+      hpf.type = 'highpass';
+      hpf.frequency.setValueAtTime(3200, now);
+      const gainNoise = ctx.createGain();
+      gainNoise.gain.setValueAtTime(0.65, now);
+      gainNoise.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+      noise.connect(hpf);
+      hpf.connect(gainNoise);
+      this.connect(gainNoise, x, z, 70);
+      noise.start(now);
+      noise.stop(now + 0.12);
+
+      // 3. Fuite sifflante de gaz cryogénique liquéfié sous 40 bars (2200Hz -> 480Hz + souffle)
+      const hissDur = 0.65;
+      const hissBufSize = Math.floor(ctx.sampleRate * hissDur);
+      const hissBuf = ctx.createBuffer(1, hissBufSize, ctx.sampleRate);
+      const hissData = hissBuf.getChannelData(0);
+      for (let i = 0; i < hissBufSize; i++) {
+        hissData[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.22));
+      }
+      const hissSource = ctx.createBufferSource();
+      hissSource.buffer = hissBuf;
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(2200, now);
+      bpf.frequency.exponentialRampToValueAtTime(480, now + hissDur);
+      bpf.Q.setValueAtTime(3.8, now);
+      const gainHiss = ctx.createGain();
+      gainHiss.gain.setValueAtTime(0.55, now + 0.02);
+      gainHiss.gain.exponentialRampToValueAtTime(0.001, now + hissDur);
+      hissSource.connect(bpf);
+      bpf.connect(gainHiss);
+      this.connect(gainHiss, x, z, 65);
+      hissSource.start(now + 0.02);
+      hissSource.stop(now + hissDur);
+    }
+
+    // -------------------------------------------------------------------------
+    // Mission Wave 12 : Décharge Puissante d'Azote Cryogénique & Résonance de Vanne (Alien 1979 / Aliens 1986)
     // -------------------------------------------------------------------------
     playCryoVentHiss(x = null, z = null) {
       if (!this.initialized || this.isMuted) return;
       this.resume();
-      const now = this.ctx.currentTime;
-      const osc = this.ctx.createOscillator();
-      const filter = this.ctx.createBiquadFilter();
-      const gain = this.ctx.createGain();
-      osc.type = 'sawtooth';
-      osc.frequency.setValueAtTime(1600, now);
-      osc.frequency.exponentialRampToValueAtTime(800, now + 0.8);
-      filter.type = 'bandpass';
-      filter.frequency.setValueAtTime(2200, now);
-      filter.Q.setValueAtTime(3.5, now);
-      gain.gain.setValueAtTime(0.7, now);
-      gain.gain.exponentialRampToValueAtTime(0.01, now + 0.8);
-      osc.connect(filter);
-      filter.connect(gain);
-      this.connect(gain, x, z, 70);
-      osc.start(now);
-      osc.stop(now + 0.8);
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const duration = 0.95;
+
+      // 1. Décharge puissante d'azote cryogénique : Bruit blanc modulé sous filtre passe-bande à 1800 Hz
+      const bufferSize = Math.floor(ctx.sampleRate * duration);
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.35));
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buffer;
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(1800, now);
+      bpf.frequency.exponentialRampToValueAtTime(750, now + duration);
+      bpf.Q.setValueAtTime(3.2, now);
+      const gainNoise = ctx.createGain();
+      gainNoise.gain.setValueAtTime(0.85, now);
+      gainNoise.gain.exponentialRampToValueAtTime(0.001, now + duration);
+      noise.connect(bpf);
+      bpf.connect(gainNoise);
+      this.connect(gainNoise, x, z, 75);
+      noise.start(now);
+      noise.stop(now + duration);
+
+      // 2. Résonance basse de vanne cryogénique (120 Hz)
+      const oscValve = ctx.createOscillator();
+      const gainValve = ctx.createGain();
+      oscValve.type = 'triangle';
+      oscValve.frequency.setValueAtTime(120, now);
+      oscValve.frequency.exponentialRampToValueAtTime(54, now + 0.32);
+      gainValve.gain.setValueAtTime(0.65, now);
+      gainValve.gain.exponentialRampToValueAtTime(0.001, now + 0.35);
+      oscValve.connect(gainValve);
+      this.connect(gainValve, x, z, 70);
+      oscValve.start(now);
+      oscValve.stop(now + 0.35);
+    }
+
+    // -------------------------------------------------------------------------
+    // Mission Wave 12 : Râle d'Éveil de Stase & Inspiration Convulsive (Alien 1979 / Aliens 1986)
+    // -------------------------------------------------------------------------
+    playStasisAwakeningGasp(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      // 1. Inspiration convulsive et spasme de décongélation (onde triangle 420Hz -> 180Hz)
+      const oscGasp = ctx.createOscillator();
+      const gainGasp = ctx.createGain();
+      oscGasp.type = 'triangle';
+      oscGasp.frequency.setValueAtTime(420, now);
+      oscGasp.frequency.exponentialRampToValueAtTime(180, now + 0.45);
+      gainGasp.gain.setValueAtTime(0.01, now);
+      gainGasp.gain.linearRampToValueAtTime(0.55, now + 0.12);
+      gainGasp.gain.exponentialRampToValueAtTime(0.001, now + 0.5);
+      oscGasp.connect(gainGasp);
+      this.connect(gainGasp, x, z, 60);
+      oscGasp.start(now);
+      oscGasp.stop(now + 0.5);
+
+      // 2. Souffle glottal étouffé sous mucus cryogénique
+      const dur = 0.55;
+      const bufSize = Math.floor(ctx.sampleRate * dur);
+      const buf = ctx.createBuffer(1, bufSize, ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) {
+        d[i] = (Math.random() * 2 - 1) * Math.sin(Math.PI * (i / bufSize));
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buf;
+      const lpf = ctx.createBiquadFilter();
+      lpf.type = 'lowpass';
+      lpf.frequency.setValueAtTime(650, now);
+      const gainBreath = ctx.createGain();
+      gainBreath.gain.setValueAtTime(0.4, now);
+      gainBreath.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      noise.connect(lpf);
+      lpf.connect(gainBreath);
+      this.connect(gainBreath, x, z, 55);
+      noise.start(now);
+      noise.stop(now + dur);
     }
 
     // -------------------------------------------------------------------------
@@ -7495,6 +8640,1144 @@
       osc.start(now);
       osc.stop(now + 1.4);
     }
+
+    // Chantier 33 : Servomoteur de Caméra de Surveillance CCTV Seegson / Weyland (Alien: Isolation)
+    playCameraServoPan(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this._calcSpatialPan(x, z, 14);
+      if (panNode === false) return;
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(1180, now);
+      osc.frequency.exponentialRampToValueAtTime(940, now + 0.18);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1050, now);
+      filter.Q.setValueAtTime(4.2, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.065, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+      osc.connect(filter);
+      filter.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain); }
+      else { gain.connect(this.sfxGain); }
+      osc.start(now);
+      osc.stop(now + 0.18);
+    }
+
+    // Chantier 33 : Bip d'Alerte Optique Caméra de Sécurité (Alien: Isolation)
+    playCameraAlertBeep(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this._calcSpatialPan(x, z, 22);
+      if (panNode === false) return;
+      const osc1 = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      osc1.type = 'square';
+      osc2.type = 'sawtooth';
+      osc1.frequency.setValueAtTime(2480, now);
+      osc1.frequency.setValueAtTime(3120, now + 0.06);
+      osc2.frequency.setValueAtTime(1240, now);
+      osc2.frequency.setValueAtTime(1560, now + 0.06);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.24, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.15);
+      osc1.connect(gain);
+      osc2.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain); }
+      else { gain.connect(this.sfxGain); }
+      osc1.start(now); osc2.start(now);
+      osc1.stop(now + 0.15); osc2.stop(now + 0.15);
+    }
+
+    // Chantier 23 : Servomoteur Pas-à-Pas et Pivotement Tourelle UA 571-C (Aliens 1986)
+    playTurretSwivel(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this._calcSpatialPan(x, z, 18);
+      if (panNode === false) return;
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(420, now);
+      osc.frequency.linearRampToValueAtTime(360, now + 0.16);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(390, now);
+      filter.Q.setValueAtTime(3.5, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.09, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+      osc.connect(filter);
+      filter.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain); }
+      else { gain.connect(this.sfxGain); }
+      osc.start(now);
+      osc.stop(now + 0.16);
+    }
+
+    // Chantier 23 : Bip de Verrouillage Cible Radar Tourelle UA 571-C (Aliens 1986)
+    playTurretLock(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this._calcSpatialPan(x, z, 20);
+      if (panNode === false) return;
+      [0, 0.08].forEach((delay) => {
+        const osc = ctx.createOscillator();
+        osc.type = 'square';
+        osc.frequency.setValueAtTime(1760, now + delay);
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.18, now + delay);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + delay + 0.06);
+        osc.connect(gain);
+        if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain); }
+        else { gain.connect(this.sfxGain); }
+        osc.start(now + delay);
+        osc.stop(now + delay + 0.06);
+      });
+    }
+
+    // Chantier 40 : Claquement Mécanique Clavier Terminal Seegson CRT (Alien: Isolation)
+    playTerminalKeyboardClick(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this._calcSpatialPan(x, z, 10);
+      if (panNode === false) return;
+      const buffer = ctx.createBuffer(1, Math.floor(ctx.sampleRate * 0.035), ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (data.length * 0.3));
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(2200, now);
+      filter.Q.setValueAtTime(2.8, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.16, now);
+      src.connect(filter);
+      filter.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain); }
+      else { gain.connect(this.sfxGain); }
+      src.start(now);
+    }
+
+    // Chantier 41 : Ronronnement Électrique Haute Tension Transformateur Industriel (Alien 1979)
+    playHighVoltageHum(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this._calcSpatialPan(x, z, 16);
+      if (panNode === false) return;
+      const osc1 = ctx.createOscillator();
+      const osc2 = ctx.createOscillator();
+      osc1.type = 'sawtooth';
+      osc2.type = 'sine';
+      osc1.frequency.setValueAtTime(60, now);
+      osc2.frequency.setValueAtTime(120, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+      osc1.connect(gain);
+      osc2.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain); }
+      else { gain.connect(this.sfxGain); }
+      osc1.start(now); osc2.start(now);
+      osc1.stop(now + 0.45); osc2.stop(now + 0.45);
+    }
+
+    // Chantier 42 : Vérin Hydraulique Sous Pression & Actionneur Industriel (Aliens 1986)
+    playHydraulicServo(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this._calcSpatialPan(x, z, 15);
+      if (panNode === false) return;
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(260, now);
+      osc.frequency.exponentialRampToValueAtTime(110, now + 0.32);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'lowpass';
+      filter.frequency.setValueAtTime(800, now);
+      filter.frequency.exponentialRampToValueAtTime(350, now + 0.32);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.18, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+      osc.connect(filter);
+      filter.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain); }
+      else { gain.connect(this.sfxGain); }
+      osc.start(now);
+      osc.stop(now + 0.32);
+    }
+
+    // Chantier 43 : Pas Mécanique Lourd d'Automate / Working Joe Seegson (Alien: Isolation)
+    playAutomatonFootstep(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this._calcSpatialPan(x, z, 16);
+      if (panNode === false) return;
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(135, now);
+      osc.frequency.exponentialRampToValueAtTime(45, now + 0.16);
+      const oscRing = ctx.createOscillator();
+      oscRing.type = 'triangle';
+      oscRing.frequency.setValueAtTime(560, now);
+      oscRing.frequency.exponentialRampToValueAtTime(220, now + 0.12);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.22, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.16);
+      const ringGain = ctx.createGain();
+      ringGain.gain.setValueAtTime(0.07, now);
+      ringGain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+      osc.connect(gain);
+      oscRing.connect(ringGain);
+      ringGain.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain); }
+      else { gain.connect(this.sfxGain); }
+      osc.start(now); oscRing.start(now);
+      osc.stop(now + 0.16); oscRing.stop(now + 0.16);
+    }
+
+    // Chantier 44 : Fuite Pressurisée de Fluide Blanc Synthétique Weyland / Seegson (Alien 1979 / Isolation)
+    playSyntheticFluidLeak(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this._calcSpatialPan(x, z, 14);
+      if (panNode === false) return;
+      const buffer = ctx.createBuffer(1, Math.floor(ctx.sampleRate * 0.32), ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (data.length * 0.5));
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(1600, now);
+      filter.frequency.exponentialRampToValueAtTime(780, now + 0.32);
+      filter.Q.setValueAtTime(2.2, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.26, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.32);
+      src.connect(filter);
+      filter.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain); }
+      else { gain.connect(this.sfxGain); }
+      src.start(now);
+    }
+
+    // Mission Wave 3 : Grésillement Radio Transceiver VHF/UHF avec CTCSS Mic-Clicks (M41A / AP-Comms)
+    playRadioCommsStatic(duration = 1.2) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const dur = Math.max(0.4, Number(duration) || 1.2);
+      const bufferSize = Math.floor(ctx.sampleRate * dur);
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const data = buffer.getChannelData(0);
+      let b0 = 0, b1 = 0, b2 = 0;
+      for (let i = 0; i < bufferSize; i++) {
+        const white = Math.random() * 2 - 1;
+        b0 = 0.99886 * b0 + white * 0.0555179;
+        b1 = 0.99332 * b1 + white * 0.0750759;
+        b2 = 0.96900 * b2 + white * 0.1538520;
+        data[i] = (b0 + b1 + b2 + white * 0.5362) * 0.18;
+      }
+      const noiseSource = ctx.createBufferSource();
+      noiseSource.buffer = buffer;
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(1750, now);
+      bpf.Q.setValueAtTime(1.8, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.24, now + 0.03);
+      gain.gain.setValueAtTime(0.24, now + dur - 0.05);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      noiseSource.connect(bpf);
+      bpf.connect(gain);
+      gain.connect(this.sfxGain || this.masterGain);
+      noiseSource.start(now);
+      noiseSource.stop(now + dur);
+
+      const clickOsc = ctx.createOscillator();
+      const clickGain = ctx.createGain();
+      clickOsc.type = 'square';
+      clickOsc.frequency.setValueAtTime(2400, now);
+      clickOsc.frequency.setValueAtTime(1200, now + dur - 0.04);
+      clickGain.gain.setValueAtTime(0.18, now);
+      clickGain.gain.exponentialRampToValueAtTime(0.001, now + 0.025);
+      clickGain.gain.setValueAtTime(0.15, now + dur - 0.04);
+      clickGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      clickOsc.connect(clickGain);
+      clickGain.connect(this.sfxGain || this.masterGain);
+      clickOsc.start(now);
+      clickOsc.stop(now + dur);
+    }
+
+    playRadioChatter(duration = 1.2) {
+      this.playRadioCommsStatic(duration);
+    }
+
+    // Mission Wave 3 : Double Pulsation Sub-bass Gestation Terminale & Arythmie Thoracique (55Hz / 45Hz)
+    playHostHeartbeatArrhythmia(rate = 1.0, intensity = 1.0) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const r = Math.max(0.5, Math.min(3.0, Number(rate) || 1.0));
+      const inten = Math.max(0.2, Math.min(2.5, Number(intensity) || 1.0));
+      const lubDuration = 0.09 / r;
+      const dubOffset = 0.14 / r;
+      const dubDuration = 0.08 / r;
+      const osc1 = ctx.createOscillator();
+      const gain1 = ctx.createGain();
+      osc1.type = 'sine';
+      osc1.frequency.setValueAtTime(55 * (1.0 + (Math.random() - 0.5) * 0.06), now);
+      osc1.frequency.exponentialRampToValueAtTime(32, now + lubDuration);
+      gain1.gain.setValueAtTime(0.65 * inten, now);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + lubDuration);
+      osc1.connect(gain1);
+      gain1.connect(this.sfxGain || this.masterGain);
+      osc1.start(now);
+      osc1.stop(now + lubDuration);
+
+      const jitter = (Math.random() - 0.45) * (0.035 / r);
+      const tDub = now + Math.max(0.06, dubOffset + jitter);
+      const osc2 = ctx.createOscillator();
+      const gain2 = ctx.createGain();
+      osc2.type = 'sine';
+      osc2.frequency.setValueAtTime(45 * (1.0 + (Math.random() - 0.5) * 0.08), tDub);
+      osc2.frequency.exponentialRampToValueAtTime(26, tDub + dubDuration);
+      gain2.gain.setValueAtTime(0.85 * inten, tDub);
+      gain2.gain.exponentialRampToValueAtTime(0.001, tDub + dubDuration);
+      osc2.connect(gain2);
+      gain2.connect(this.sfxGain || this.masterGain);
+      osc2.start(tDub);
+      osc2.stop(tDub + dubDuration);
+    }
+
+    // Mission Wave 3 : Craquement Organique Viscéral du Cartilage Costal & Micro-fractures du Sternum
+    playSternumBoneCreak() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const dur = 0.48;
+      const osc = ctx.createOscillator();
+      const modOsc = ctx.createOscillator();
+      const modGain = ctx.createGain();
+      const mainGain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(75, now);
+      osc.frequency.linearRampToValueAtTime(195, now + dur * 0.7);
+      osc.frequency.exponentialRampToValueAtTime(50, now + dur);
+      modOsc.type = 'triangle';
+      modOsc.frequency.setValueAtTime(38, now);
+      modOsc.frequency.linearRampToValueAtTime(92, now + dur);
+      modGain.gain.setValueAtTime(65, now);
+      modGain.gain.exponentialRampToValueAtTime(5, now + dur);
+      modOsc.connect(modGain);
+      modGain.connect(osc.frequency);
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'bandpass';
+      filter.frequency.setValueAtTime(820, now);
+      filter.frequency.exponentialRampToValueAtTime(1450, now + dur * 0.5);
+      filter.frequency.exponentialRampToValueAtTime(400, now + dur);
+      filter.Q.setValueAtTime(3.8, now);
+      mainGain.gain.setValueAtTime(0.55, now);
+      mainGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(filter);
+      filter.connect(mainGain);
+      mainGain.connect(this.sfxGain || this.masterGain);
+      osc.start(now);
+      modOsc.start(now);
+      osc.stop(now + dur);
+      modOsc.stop(now + dur);
+
+      const bufSize = Math.floor(ctx.sampleRate * dur);
+      const buf = ctx.createBuffer(1, bufSize, ctx.sampleRate);
+      const d = buf.getChannelData(0);
+      for (let i = 0; i < bufSize; i++) {
+        const t = i / ctx.sampleRate;
+        d[i] = (Math.random() > 0.94 ? (Math.random() * 2 - 1) * Math.sin(t * 800) : 0);
+      }
+      const crackSource = ctx.createBufferSource();
+      crackSource.buffer = buf;
+      const crackFilter = ctx.createBiquadFilter();
+      crackFilter.type = 'highpass';
+      crackFilter.frequency.setValueAtTime(950, now);
+      const crackGain = ctx.createGain();
+      crackGain.gain.setValueAtTime(0.42, now);
+      crackGain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      crackSource.connect(crackFilter);
+      crackFilter.connect(crackGain);
+      crackGain.connect(this.sfxGain || this.masterGain);
+      crackSource.start(now);
+      crackSource.stop(now + dur);
+    }
+
+    // Mission Wave 3 : Dépressurisation Pneumatique Explosive Sas EVA et Vannes Cryo (2.5s decay)
+    playAirlockDecompressionHiss(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const dur = 2.5;
+      const panNode = this._calcSpatialPan(x, z, 35);
+      if (panNode === false) return;
+      const bufLen = Math.floor(ctx.sampleRate * dur);
+      const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < bufLen; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.95));
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buf;
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(2800, now);
+      bpf.frequency.exponentialRampToValueAtTime(420, now + dur);
+      bpf.Q.setValueAtTime(2.2, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.72, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      noise.connect(bpf);
+      bpf.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain || this.masterGain); }
+      else { gain.connect(this.sfxGain || this.masterGain); }
+      noise.start(now);
+      noise.stop(now + dur);
+
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(68, now);
+      osc.frequency.exponentialRampToValueAtTime(28, now + 1.2);
+      const boomGain = ctx.createGain();
+      boomGain.gain.setValueAtTime(0.48, now);
+      boomGain.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
+      osc.connect(boomGain);
+      if (panNode) { boomGain.connect(panNode); panNode.connect(this.sfxGain || this.masterGain); }
+      else { boomGain.connect(this.sfxGain || this.masterGain); }
+      osc.start(now);
+      osc.stop(now + 1.2);
+    }
+
+    // Mission Wave 4 : Impact Sismique Tellurique Castes Lourdes (Reine, Crusher, Titan, Predalien, Newborn)
+    playGroundSlamImpact(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this._calcSpatialPan(x, z, 40);
+      if (panNode === false) return;
+
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(52, now);
+      osc.frequency.exponentialRampToValueAtTime(16, now + 0.85);
+      const bassGain = ctx.createGain();
+      bassGain.gain.setValueAtTime(0.85, now);
+      bassGain.gain.exponentialRampToValueAtTime(0.001, now + 0.85);
+      osc.connect(bassGain);
+      if (panNode) { bassGain.connect(panNode); panNode.connect(this.sfxGain || this.masterGain); }
+      else { bassGain.connect(this.sfxGain || this.masterGain); }
+      osc.start(now);
+      osc.stop(now + 0.85);
+
+      const clatterDur = 0.45;
+      const clatterBuf = ctx.createBuffer(1, Math.floor(ctx.sampleRate * clatterDur), ctx.sampleRate);
+      const clatterData = clatterBuf.getChannelData(0);
+      for (let i = 0; i < clatterData.length; i++) {
+        clatterData[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.08));
+      }
+      const clatterSource = ctx.createBufferSource();
+      clatterSource.buffer = clatterBuf;
+      const clatterFilter = ctx.createBiquadFilter();
+      clatterFilter.type = 'bandpass';
+      clatterFilter.frequency.setValueAtTime(850, now);
+      clatterFilter.Q.setValueAtTime(4.0, now);
+      const clatterGain = ctx.createGain();
+      clatterGain.gain.setValueAtTime(0.5, now);
+      clatterGain.gain.exponentialRampToValueAtTime(0.001, now + clatterDur);
+      clatterSource.connect(clatterFilter);
+      clatterFilter.connect(clatterGain);
+      if (panNode) { clatterGain.connect(panNode); }
+      else { clatterGain.connect(this.sfxGain || this.masterGain); }
+      clatterSource.start(now);
+      clatterSource.stop(now + clatterDur);
+    }
+
+    // Mission Wave 4 : Rupture de Flexibles Hydrauliques Haute Pression (MANTIS-4 & Caterpillar P-5000 Exosuit)
+    playHydraulicHoseRupture(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const dur = 1.1;
+      const panNode = this._calcSpatialPan(x, z, 30);
+      if (panNode === false) return;
+
+      const bufLen = Math.floor(ctx.sampleRate * dur);
+      const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < bufLen; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.35));
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buf;
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(2200, now);
+      bpf.frequency.exponentialRampToValueAtTime(380, now + dur);
+      bpf.Q.setValueAtTime(3.5, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.68, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      noise.connect(bpf);
+      bpf.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain || this.masterGain); }
+      else { gain.connect(this.sfxGain || this.masterGain); }
+      noise.start(now);
+      noise.stop(now + dur);
+    }
+
+    // Mission Wave 4 : Sifflement Thermique & Vaporisation Surchauffe Canon UA 571-C
+    playTurretOverheatHiss(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const dur = 0.8;
+      const panNode = this._calcSpatialPan(x, z, 26);
+      if (panNode === false) return;
+
+      const bufLen = Math.floor(ctx.sampleRate * dur);
+      const buf = ctx.createBuffer(1, bufLen, ctx.sampleRate);
+      const data = buf.getChannelData(0);
+      for (let i = 0; i < bufLen; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.28));
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buf;
+      const hpf = ctx.createBiquadFilter();
+      hpf.type = 'highpass';
+      hpf.frequency.setValueAtTime(3200, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.32, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      noise.connect(hpf);
+      hpf.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain || this.masterGain); }
+      else { gain.connect(this.sfxGain || this.masterGain); }
+      noise.start(now);
+      noise.stop(now + dur);
+    }
+
+    // Mission Wave 4 : Servomoteur de Pivotement et Traque Tourelle UA 571-C
+    playTurretServoSwivel(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const dur = 0.14;
+      const panNode = this._calcSpatialPan(x, z, 24);
+      if (panNode === false) return;
+
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(540, now);
+      osc.frequency.linearRampToValueAtTime(680, now + dur * 0.6);
+      osc.frequency.linearRampToValueAtTime(480, now + dur);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain || this.masterGain); }
+      else { gain.connect(this.sfxGain || this.masterGain); }
+      osc.start(now);
+      osc.stop(now + dur);
+    }
+
+    // Mission Wave 4 : Avertisseur Klaxon d'Urgence Rotatif Bi-Tonal de Blackout
+    playEmergencyKlaxonPulse() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      [440, 554].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(freq, now + idx * 0.08);
+        const lpf = ctx.createBiquadFilter();
+        lpf.type = 'lowpass';
+        lpf.frequency.setValueAtTime(950, now);
+        const gain = ctx.createGain();
+        gain.gain.setValueAtTime(0.18, now + idx * 0.08);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.08 + 0.45);
+        osc.connect(lpf);
+        lpf.connect(gain);
+        gain.connect(this.masterGain);
+        osc.start(now + idx * 0.08);
+        osc.stop(now + idx * 0.08 + 0.45);
+      });
+    }
+
+    // Mission Wave 5 : Signal de Détresse Acoustique Derelict / Space Jockey LV-426
+    playDerelictAcousticDistress() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const dur = 2.4;
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(36, now);
+      osc.frequency.exponentialRampToValueAtTime(72, now + dur * 0.5);
+      osc.frequency.exponentialRampToValueAtTime(32, now + dur);
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(180, now);
+      bpf.Q.setValueAtTime(4.5, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.22, now + 0.6);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(bpf);
+      bpf.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + dur);
+    }
+
+    // Mission Wave 5 : Résonance et Pulsation Organique de la Ruche de Résine
+    playBioResinHum() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const dur = 1.8;
+      const osc = ctx.createOscillator();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(64, now);
+      osc.frequency.linearRampToValueAtTime(78, now + 0.9);
+      osc.frequency.linearRampToValueAtTime(58, now + dur);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.18, now + 0.4);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + dur);
+    }
+
+    // Mission Wave 5 : Bourdonnement de Tube Fluorescent et Décharges Hadley's Hope
+    playIndustrialFluorescentBuzz(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const dur = 1.2;
+      const panNode = this.computePanner(x, z);
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(100, now);
+      const lpf = ctx.createBiquadFilter();
+      lpf.type = 'lowpass';
+      lpf.frequency.setValueAtTime(320, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.12, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
+      osc.connect(lpf);
+      lpf.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain || this.masterGain); }
+      else { gain.connect(this.sfxGain || this.masterGain); }
+      osc.start(now);
+      osc.stop(now + dur);
+    }
+
+    // Mission Wave 5 : Télémétrie Médicale Nostromo — Ping Cardiaque Cryogénique
+    playMedBayMonitorBeep(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const panNode = this.computePanner(x, z);
+      const osc = ctx.createOscillator();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(1760, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.08, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
+      osc.connect(gain);
+      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain || this.masterGain); }
+      else { gain.connect(this.sfxGain || this.masterGain); }
+      osc.start(now);
+      osc.stop(now + 0.22);
+    }
+
+    // Mission Wave 6 : Impulsion Télépathique / Synaptique de la Ruche RTS
+    playHiveMindSynapticPulse(command = 'HUNT') {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const baseFreq = command === 'RUSH' ? 380 : (command === 'CAPTURE' ? 220 : 160);
+      const osc = ctx.createOscillator();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(baseFreq, now);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * 2.2, now + 0.15);
+      osc.frequency.exponentialRampToValueAtTime(baseFreq * 0.7, now + 0.45);
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(baseFreq * 1.5, now);
+      bpf.Q.setValueAtTime(6.0, now);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.2, now + 0.05);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.45);
+      osc.connect(bpf);
+      bpf.connect(gain);
+      gain.connect(this.masterGain);
+      osc.start(now);
+      osc.stop(now + 0.45);
+    }
+
+    // Mission Wave 7 : Carillon de Mutation Biomorphique Inter-Actes 1:1
+    playXenoBiomorphicChime() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      [523.25, 783.99, 1046.5].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = idx === 1 ? 'sine' : 'triangle';
+        osc.frequency.setValueAtTime(freq, now);
+        osc.frequency.exponentialRampToValueAtTime(freq * 1.05, now + 0.12);
+        osc.frequency.exponentialRampToValueAtTime(freq, now + 0.9);
+
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.18 / (idx + 1), now + 0.08);
+        gain.gain.exponentialRampToValueAtTime(0.0005, now + 1.2);
+
+        osc.connect(gain);
+        gain.connect(this.masterGain);
+        osc.start(now);
+        osc.stop(now + 1.2);
+      });
+    }
+
+    // Mission Wave 7 : Craquement Cristallin de Givre Cryogénique & Azote Liquide
+    playCryoFrostCrackle(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      const bufferSize = Math.floor(ctx.sampleRate * 0.4);
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const output = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        output[i] = (Math.random() * 2 - 1) * (Math.random() > 0.88 ? 1.0 : 0.15);
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buffer;
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'highpass';
+      bpf.frequency.setValueAtTime(3200, now);
+      bpf.frequency.exponentialRampToValueAtTime(5800, now + 0.35);
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.24, now + 0.03);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.4);
+      noise.connect(bpf);
+      bpf.connect(gain);
+      this.connect(gain, x, z, 40);
+      noise.start(now);
+      noise.stop(now + 0.4);
+    }
+
+    // Mission Wave 8 : Tintement Métallique d'Éjection de Douille Laiton 10mm M41A
+    playBrassCasingPing(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      [4200, 5600].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq + (Math.random() - 0.5) * 120, now);
+        osc.frequency.exponentialRampToValueAtTime(freq * 0.7, now + 0.06);
+
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.12 / (idx + 1), now + 0.003);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.065);
+
+        osc.connect(gain);
+        this.connect(gain, x, z, 30);
+        osc.start(now);
+        osc.stop(now + 0.07);
+      });
+    }
+
+    // Mission Wave 8 : Hurlement d'Agonie Viscérale et Chute Fréquentielle de Trépas Xénomorphe
+    playXenoDeathScreech() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const bpf = ctx.createBiquadFilter();
+
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(1350, now);
+      osc.frequency.exponentialRampToValueAtTime(210, now + 0.75);
+
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(850, now);
+      bpf.frequency.exponentialRampToValueAtTime(320, now + 0.75);
+      bpf.Q.setValueAtTime(4.5, now);
+
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.42, now + 0.06);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.78);
+
+      osc.connect(bpf);
+      bpf.connect(gain);
+      gain.connect(this.masterGain);
+
+      osc.start(now);
+      osc.stop(now + 0.8);
+    }
+
+    // Mission Wave 8 : Dernier Battement Cardiaque et Ligne Plate Télémétrique EKG
+    playSpecimenFlatlineHeartbeat() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      const pulseOsc = ctx.createOscillator();
+      const pulseGain = ctx.createGain();
+      pulseOsc.type = 'sine';
+      pulseOsc.frequency.setValueAtTime(58, now);
+      pulseOsc.frequency.exponentialRampToValueAtTime(36, now + 0.22);
+
+      pulseGain.gain.setValueAtTime(0.001, now);
+      pulseGain.gain.linearRampToValueAtTime(0.35, now + 0.04);
+      pulseGain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+
+      pulseOsc.connect(pulseGain);
+      pulseGain.connect(this.masterGain);
+      pulseOsc.start(now);
+      pulseOsc.stop(now + 0.25);
+
+      const flatOsc = ctx.createOscillator();
+      const flatGain = ctx.createGain();
+      flatOsc.type = 'sine';
+      flatOsc.frequency.setValueAtTime(1000, now + 0.35);
+
+      flatGain.gain.setValueAtTime(0.001, now);
+      flatGain.gain.setValueAtTime(0.001, now + 0.35);
+      flatGain.gain.linearRampToValueAtTime(0.22, now + 0.38);
+      flatGain.gain.exponentialRampToValueAtTime(0.0005, now + 1.8);
+
+      flatOsc.connect(flatGain);
+      flatGain.connect(this.masterGain);
+      flatOsc.start(now + 0.35);
+      flatOsc.stop(now + 1.8);
+    }
+
+    // Mission Wave 8 : Fanfare Triomphale de Conquête et Résonance Télépathique de Ruche
+    playHiveVictoryFanfare() {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      const chord = [42, 293.66, 369.99, 440, 587.33, 1174.66];
+      chord.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = idx === 0 ? 'sine' : (idx > 3 ? 'triangle' : 'sawtooth');
+        osc.frequency.setValueAtTime(freq, now);
+        osc.frequency.exponentialRampToValueAtTime(freq * 1.02, now + 0.2);
+        osc.frequency.exponentialRampToValueAtTime(freq, now + 1.8);
+
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.18 / (idx + 1), now + 0.12);
+        gain.gain.exponentialRampToValueAtTime(0.0005, now + 2.2);
+
+        osc.connect(gain);
+        gain.connect(this.masterGain);
+        osc.start(now);
+        osc.stop(now + 2.2);
+      });
+    }
+
+    // Mission Wave 9 : Égouttement Sanguin Viscéral depuis les Combles du Plafond
+    playCeilingBloodDrip(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+      [680, 950].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq, now + idx * 0.08);
+        osc.frequency.exponentialRampToValueAtTime(320, now + idx * 0.08 + 0.05);
+
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.setValueAtTime(0.001, now + idx * 0.08);
+        gain.gain.linearRampToValueAtTime(0.18, now + idx * 0.08 + 0.006);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + idx * 0.08 + 0.06);
+
+        osc.connect(gain);
+        this.connect(gain, x, z, 35);
+        osc.start(now + idx * 0.08);
+        osc.stop(now + idx * 0.08 + 0.07);
+      });
+    }
+
+    // Mission Wave 9 : Éjection Brutale de Grille Métallique d'Aération
+    playVentGrateKick(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      [180, 360, 720].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = idx === 0 ? 'triangle' : 'sawtooth';
+        osc.frequency.setValueAtTime(freq, now);
+        osc.frequency.exponentialRampToValueAtTime(freq * 0.6, now + 0.22);
+
+        gain.gain.setValueAtTime(0.001, now);
+        gain.gain.linearRampToValueAtTime(0.35 / (idx + 1), now + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+
+        osc.connect(gain);
+        this.connect(gain, x, z, 45);
+        osc.start(now);
+        osc.stop(now + 0.25);
+      });
+    }
+
+    // Mission Wave 9 : Grésillement & Commutateur de Lampe Torche sous Tension
+    playFlashlightFlicker(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(840, now);
+      osc.frequency.setValueAtTime(120, now + 0.02);
+
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.12, now + 0.005);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.045);
+
+      osc.connect(gain);
+      this.connect(gain, x, z, 25);
+      osc.start(now);
+      osc.stop(now + 0.05);
+    }
+
+    // Mission Wave 9 : Souffle de Terreur Humaine à la Détection du Xénomorphe
+    playHumanSpotXenoGasp(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      const bufferSize = Math.floor(ctx.sampleRate * 0.18);
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const output = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        output[i] = (Math.random() * 2 - 1) * (i / bufferSize);
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buffer;
+
+      const bpf = ctx.createBiquadFilter();
+      bpf.type = 'bandpass';
+      bpf.frequency.setValueAtTime(950, now);
+      bpf.Q.setValueAtTime(3.5, now);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.001, now);
+      gain.gain.linearRampToValueAtTime(0.28, now + 0.12);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+
+      noise.connect(bpf);
+      bpf.connect(gain);
+      this.connect(gain, x, z, 35);
+      noise.start(now);
+      noise.stop(now + 0.18);
+    }
+
+    // Mission Wave 10 : Bouillonnement Pathogène Visqueux du Mutagène Noir Z-01 (Prometheus / Romulus)
+    playBlackGooBubble(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      [0, 0.08, 0.19].forEach((delay, idx) => {
+        const t = now + delay;
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const bpf = ctx.createBiquadFilter();
+
+        osc.type = 'sine';
+        const startFreq = 85 + idx * 35;
+        const peakFreq = 260 + idx * 55;
+        osc.frequency.setValueAtTime(startFreq, t);
+        osc.frequency.exponentialRampToValueAtTime(peakFreq, t + 0.04);
+        osc.frequency.exponentialRampToValueAtTime(45, t + 0.12);
+
+        bpf.type = 'bandpass';
+        bpf.frequency.setValueAtTime(peakFreq, t);
+        bpf.Q.setValueAtTime(4.5, t);
+
+        gain.gain.setValueAtTime(0.001, t);
+        gain.gain.linearRampToValueAtTime(0.22 - idx * 0.04, t + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.001, t + 0.12);
+
+        osc.connect(bpf);
+        bpf.connect(gain);
+        this.connect(gain, x, z, 45);
+        osc.start(t);
+        osc.stop(t + 0.13);
+      });
+    }
+
+    // Mission Wave 10 : Fracas d'Éclatement Optique, Crunch Mécanique et Décharge Capacitive Caméra Seegson (Alien: Isolation)
+    playCameraDestroyCrunch(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      // 1. Fracas de lentille optique & verre trempé brisé (bruit filtré passe-haut)
+      const noiseDur = 0.22;
+      const bufferSize = Math.floor(ctx.sampleRate * noiseDur);
+      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
+      const output = buffer.getChannelData(0);
+      for (let i = 0; i < bufferSize; i++) {
+        output[i] = (Math.random() * 2 - 1) * Math.exp(-i / (ctx.sampleRate * 0.05));
+      }
+      const noise = ctx.createBufferSource();
+      noise.buffer = buffer;
+
+      const filter = ctx.createBiquadFilter();
+      filter.type = 'highpass';
+      filter.frequency.setValueAtTime(2600, now);
+
+      const gain = ctx.createGain();
+      gain.gain.setValueAtTime(0.45, now);
+      gain.gain.exponentialRampToValueAtTime(0.001, now + noiseDur);
+
+      noise.connect(filter);
+      filter.connect(gain);
+      this.connect(gain, x, z, 65);
+      noise.start(now);
+      noise.stop(now + noiseDur);
+
+      // 2. Crunch mécanique et broyage de servomoteur (sawtooth 380Hz -> 65Hz)
+      const osc = ctx.createOscillator();
+      const oscGain = ctx.createGain();
+      osc.type = 'sawtooth';
+      osc.frequency.setValueAtTime(380, now);
+      osc.frequency.exponentialRampToValueAtTime(65, now + 0.18);
+
+      oscGain.gain.setValueAtTime(0.35, now);
+      oscGain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+
+      osc.connect(oscGain);
+      this.connect(oscGain, x, z, 60);
+      osc.start(now);
+      osc.stop(now + 0.18);
+
+      // 3. Décharge capacitive haute tension en rampe exponentielle (1850Hz -> 55Hz)
+      const zapOsc = ctx.createOscillator();
+      const zapGain = ctx.createGain();
+      const zapFilter = ctx.createBiquadFilter();
+      zapOsc.type = 'square';
+      zapOsc.frequency.setValueAtTime(1850, now);
+      zapOsc.frequency.exponentialRampToValueAtTime(55, now + 0.25);
+      zapFilter.type = 'bandpass';
+      zapFilter.frequency.setValueAtTime(1150, now);
+      zapFilter.Q.setValueAtTime(3.8, now);
+      zapGain.gain.setValueAtTime(0.28, now);
+      zapGain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
+      zapOsc.connect(zapFilter);
+      zapFilter.connect(zapGain);
+      this.connect(zapGain, x, z, 55);
+      zapOsc.start(now);
+      zapOsc.stop(now + 0.25);
+    }
+
+    // Mission Wave 10 : Clic Mécanique Rétro Tactile à Deux Impulsions Console MUTHUR / Seegson (1420Hz -> 880Hz)
+    playTerminalKeystroke(x = null, z = null) {
+      if (!this.initialized || this.isMuted) return;
+      this.resume();
+      const ctx = this.ctx;
+      const now = ctx.currentTime;
+
+      // Impulsion 1 : Enfoncement de la touche (1420Hz)
+      const osc1 = ctx.createOscillator();
+      const gain1 = ctx.createGain();
+      osc1.type = 'triangle';
+      osc1.frequency.setValueAtTime(1420, now);
+      osc1.frequency.exponentialRampToValueAtTime(1180, now + 0.022);
+      gain1.gain.setValueAtTime(0.22, now);
+      gain1.gain.exponentialRampToValueAtTime(0.001, now + 0.022);
+      osc1.connect(gain1);
+      this.connect(gain1, x, z, 30);
+      osc1.start(now);
+      osc1.stop(now + 0.022);
+
+      // Impulsion 2 : Butée mécanique et rebond du ressort (880Hz)
+      const tRelease = now + 0.034;
+      const osc2 = ctx.createOscillator();
+      const gain2 = ctx.createGain();
+      osc2.type = 'square';
+      osc2.frequency.setValueAtTime(880, tRelease);
+      osc2.frequency.exponentialRampToValueAtTime(640, tRelease + 0.028);
+      gain2.gain.setValueAtTime(0.18, tRelease);
+      gain2.gain.exponentialRampToValueAtTime(0.001, tRelease + 0.028);
+      osc2.connect(gain2);
+      this.connect(gain2, x, z, 30);
+      osc2.start(tRelease);
+      osc2.stop(tRelease + 0.028);
+    }
   }
 
   const audioManager = new AudioManager();
@@ -7510,6 +9793,7 @@
       this.rangeValEl = document.getElementById('tracker-range-val');
       this.contactsValEl = document.getElementById('tracker-contacts-val');
       this.statusEl = document.getElementById('tracker-status');
+      this.sectorEl = document.getElementById('tracker-sector');
       this.toggleBtn = document.getElementById('btn-toggle-tracker');
       this.modeBtn = document.getElementById('btn-tracker-mode');
       this.blueprintBtn = document.getElementById('btn-toggle-blueprint');
@@ -7577,29 +9861,39 @@
     toggleFocusedMode() {
       this.focusedMode = !this.focusedMode;
       if (this.modeBtn) {
-        this.modeBtn.textContent = this.focusedMode ? '[T] FOCAL' : '[T] 360°';
+        const label = this.modeBtn.querySelector('span');
+        if (label) label.textContent = this.focusedMode ? '[T] FOCAL' : '[T] 360°';
+        else this.modeBtn.textContent = this.focusedMode ? '[T] FOCAL' : '[T] 360°';
       }
       showToast(this.focusedMode ? 'M314 : Mode Balayage Focalisé 45° Longue Portée 35m [T]' : 'M314 : Mode Balayage Omni 360° Standard 22m [T]');
     }
 
-    // Audit QA #100 : Télémétrie Angulaire 360° du Gyro-Compas de la Station sur le HUD
+    // Audit QA #100 & Wave 28 : Télémétrie Angulaire 360° du Gyro-Compas & Indicateur Sectoriel MNEMOSYNE
     updateGyroCompass(player) {
       if (!player) return;
       if (!this.gyroEl) {
         const el = document.createElement('div');
         el.id = 'hud-gyro-compass';
         el.setAttribute('aria-hidden', 'true');
-        el.style.cssText = 'position:fixed;top:64px;left:50%;transform:translateX(-50%);z-index:40;padding:2px 12px;font:700 11px monospace;letter-spacing:2px;color:#39ff14;background:rgba(2,26,8,0.62);border:1px solid rgba(57,255,20,0.45);border-radius:3px;pointer-events:none;text-shadow:0 0 6px #39ff14;';
-        document.body.appendChild(el);
+        el.style.cssText = 'position:fixed;top:68px;left:50%;transform:translateX(-50%);z-index:40;padding:2px 12px;font:700 11px var(--font-mono, monospace);letter-spacing:1.6px;color:#39ff14;background:rgba(2,26,8,0.68);border:1px solid rgba(57,255,20,0.45);border-radius:3px;pointer-events:none;text-shadow:0 0 6px #39ff14;white-space:nowrap;';
+        (document.getElementById('app-container') || document.body).appendChild(el);
         this.gyroEl = el;
       }
+      const isRts = window.gameInstance?.currentStageIndex === 5;
+      const focusPt = isRts ? (window.gameInstance?.currentStage?.getCameraTarget?.() || player) : player;
+      const fx = Number(focusPt?.x) || 0;
+      const fz = Number(focusPt?.z) || 0;
       const yaw = player.mesh ? player.mesh.rotation.y : 0;
-      let heading = Math.round(((yaw * 180 / Math.PI) % 360 + 360) % 360);
-      if (heading === this.lastGyroHeading) return;
-      this.lastGyroHeading = heading;
+      const heading = Math.round(((yaw * 180 / Math.PI) % 360 + 360) % 360);
+      const rx = Math.round(fx);
+      const rz = Math.round(fz);
+      const key = `${heading}|${rx}|${rz}`;
+      if (key === this.lastGyroKey) return;
+      this.lastGyroKey = key;
       const cardinals = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
       const card = cardinals[Math.round(heading / 45) % 8];
-      this.gyroEl.textContent = `◄ ${String(heading).padStart(3, '0')}° ${card} ► | X${Math.round(player.x)} Z${Math.round(player.z)}`;
+      const sector = stationMap?.getSectorInfo?.(fx, fz) || { code: 'SEC-00', name: 'NOYAU PALIMPSESTE', color: '#39ff14' };
+      this.gyroEl.innerHTML = `◄ ${String(heading).padStart(3, '0')}° ${card} ► · X${rx} Z${rz}<span id="hud-sector-badge" class="hud-sector-pill" style="color:${sector.color}">${sector.code} · ${sector.name}</span>`;
     }
 
     update(deltaSeconds, player, humans) {
@@ -7642,7 +9936,7 @@
       const maxRange = (this.focusedMode ? 35.0 : 22.0) + casteRangeMod;
       const radius = (w / 2) - 6;
 
-      ctx.fillStyle = 'rgba(2, 26, 8, 0.42)';
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.22)';
       ctx.fillRect(0, 0, w, h);
 
       this.sweepAngle = (this.sweepAngle + deltaSeconds * 2.8) % (Math.PI * 2);
@@ -7726,6 +10020,19 @@
       ctx.fillStyle = 'rgba(57, 255, 20, 0.45)';
       ctx.fillText(`${Math.round(maxRange * 0.5)}m`, cx + radius * 0.5, cy - 4);
       ctx.fillText(`${Math.round(maxRange)}m`, cx + radius * 0.92, cy - 4);
+      const liveSector = stationMap.getSectorInfo?.(player.x, player.z);
+      if (liveSector) {
+        if (this.sectorEl && this.sectorEl.textContent !== liveSector.code) {
+          this.sectorEl.textContent = liveSector.code;
+          this.sectorEl.style.color = liveSector.color || '#7dd3fc';
+          this.sectorEl.style.borderColor = liveSector.color || 'rgba(56, 189, 248, 0.45)';
+        }
+        ctx.font = 'bold 7.5px monospace';
+        ctx.textAlign = 'left';
+        ctx.textBaseline = 'top';
+        ctx.fillStyle = liveSector.color || '#7dd3fc';
+        ctx.fillText(liveSector.code, 5, 5);
+      }
       ctx.restore();
 
       if (this.focusedMode) {
@@ -7753,18 +10060,25 @@
         ctx.fill();
       }
 
-      // Chantier 29 : Interférences magnétiques du secteur réacteur Mantis
+      // Chantier 29 & Wave 20 : Interférences magnétiques du secteur réacteur Mantis, choc acoustique & Blackout EMP
       const nearReactor = Math.hypot(player.x - (-45), player.z - 45) < 32;
-      if (nearReactor && !this.focusedMode) {
-        this.staticInterferenceTimer -= deltaSeconds;
-        if (this.staticInterferenceTimer <= 0) {
-          this.staticInterferenceTimer = 2.4 + Math.random() * 2.6;
-          audioManager.playStaticInterference?.(player.x, player.z);
+      const isBlackoutScramble = (window.rendererEngine?.powerSabotagedTimer || 0) > 0;
+      const hasStaticNoise = (nearReactor && !this.focusedMode) || (this.staticInterferenceTimer || 0) > 0 || isBlackoutScramble;
+      if (hasStaticNoise) {
+        if ((this.staticInterferenceTimer || 0) > 0) {
+          this.staticInterferenceTimer = Math.max(0, this.staticInterferenceTimer - deltaSeconds);
+        } else if (nearReactor && !this.focusedMode) {
+          this.reactorStaticCooldown = (this.reactorStaticCooldown || 0) - deltaSeconds;
+          if (this.reactorStaticCooldown <= 0) {
+            this.reactorStaticCooldown = 2.4 + Math.random() * 2.6;
+            audioManager.playStaticInterference?.(player.x, player.z);
+          }
         }
-        for (let s = 0; s < 40; s++) {
+        const snowCount = isBlackoutScramble ? 75 : 42;
+        for (let s = 0; s < snowCount; s++) {
           const sx = Math.random() * w;
           const sy = Math.random() * h;
-          ctx.fillStyle = Math.random() > 0.4 ? 'rgba(57, 255, 20, 0.4)' : 'rgba(255, 255, 255, 0.3)';
+          ctx.fillStyle = Math.random() > 0.4 ? 'rgba(57, 255, 20, 0.42)' : 'rgba(255, 255, 255, 0.32)';
           ctx.fillRect(sx, sy, 1.5, 1.5);
         }
       }
@@ -7772,9 +10086,12 @@
       const activeHumans = (humans || []).filter((human) => !human.isIncapacitated && !human.isCocooned);
       let closestDistance = Infinity;
       let closestDy = 0;
+      let closestRelAngle = null;
       let contactCount = 0;
 
       const playerFacing = player.mesh ? player.mesh.rotation.y : 0;
+      // Wave 20 : Alignement de phase 0=Nord (sin/-cos) avec l'angle du balayage canvas (0=Est)
+      const sweepNorthAngle = this.sweepAngle + Math.PI / 2;
 
       for (const human of activeHumans) {
         const dx = human.x - player.x;
@@ -7790,7 +10107,7 @@
         if (this.focusedMode && Math.abs(normalizedRel) > 0.44) continue;
 
         // Chantier 8 & Audit QA #71 : Différentiel altimétrique M314 (▲ +Xm, ▼ -Xm, ● 0m)
-        const playerY = player.isCeilingProwling ? 5.85 : (player.isInVent ? 3.2 : (player.mesh?.position?.y || 0));
+        const playerY = player.isCeilingProwling ? 4.2 : (player.isInVent ? 4.0 : (player.isSubfloorProwling ? -0.3 : (player.mesh?.position?.y || 0)));
         const humanY = human.mesh?.position?.y || 0;
         const dy = humanY - playerY;
 
@@ -7798,6 +10115,7 @@
         if (dist < closestDistance) {
           closestDistance = dist;
           closestDy = dy;
+          closestRelAngle = relAngle;
         }
 
         const normDist = (dist / maxRange) * radius;
@@ -7805,17 +10123,46 @@
         const by = cy - Math.cos(relAngle) * normDist;
 
         const elevMarker = Math.abs(dy) < 0.8 ? '● 0m' : (dy > 0 ? `▲ +${dy.toFixed(1)}m` : `▼ ${dy.toFixed(1)}m`);
-        const angleDiff = Math.abs((((relAngle - this.sweepAngle) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
+        const angleDiff = Math.abs((((relAngle - sweepNorthAngle) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
         const isHit = this.focusedMode || angleDiff < 0.35;
 
-        ctx.fillStyle = isHit ? '#ffffff' : '#39ff14';
+        // Mission Wave 3 : Glyphes Altimétriques Triangulaires M314 (▲ conduit/plafond > 2.5m, ▼ sous-plancher < -0.1m, ● sol standard)
+        const contactY = human.mesh?.position?.y ?? 0;
+        const markerSize = isHit ? 5.2 : 4.0;
         ctx.shadowColor = '#39ff14';
         ctx.shadowBlur = isHit ? 12 : 6;
-        ctx.beginPath();
-        ctx.arc(bx, by, isHit ? 4.2 : 3.0, 0, Math.PI * 2);
-        ctx.fill();
+
+        if (contactY > 2.5) {
+          // Conduit supérieur ou plafond à 4.0m/4.2m : triangle creux pointant vers le haut ▲
+          ctx.strokeStyle = isHit ? '#ffffff' : '#39ff14';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(bx, by - markerSize);
+          ctx.lineTo(bx + markerSize, by + markerSize);
+          ctx.lineTo(bx - markerSize, by + markerSize);
+          ctx.closePath();
+          ctx.stroke();
+        } else if (contactY < -0.1) {
+          // Sous-plancher / cale technique à -0.3m : triangle creux pointant vers le bas ▼
+          ctx.strokeStyle = isHit ? '#ffffff' : '#39ff14';
+          ctx.lineWidth = 1.8;
+          ctx.beginPath();
+          ctx.moveTo(bx, by + markerSize);
+          ctx.lineTo(bx + markerSize, by - markerSize);
+          ctx.lineTo(bx - markerSize, by - markerSize);
+          ctx.closePath();
+          ctx.stroke();
+        } else {
+          // Niveau du sol standard : point circulaire plein ●
+          ctx.fillStyle = isHit ? '#ffffff' : '#39ff14';
+          ctx.beginPath();
+          ctx.arc(bx, by, isHit ? 4.2 : 3.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.fillStyle = isHit ? '#ffffff' : '#39ff14';
         ctx.font = '700 8px monospace';
-        ctx.fillText(elevMarker, bx + 5, by + 3);
+        ctx.fillText(elevMarker, bx + 6, by + 3);
         ctx.shadowBlur = 0;
       }
 
@@ -7835,7 +10182,7 @@
             const normDist = (cdist / maxRange) * radius;
             const bx = cx + Math.sin(relAngle) * normDist;
             const by = cy - Math.cos(relAngle) * normDist;
-            const angleDiff = Math.abs((((relAngle - this.sweepAngle) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
+            const angleDiff = Math.abs((((relAngle - sweepNorthAngle) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
             const isHit = this.focusedMode || angleDiff < 0.35;
             ctx.fillStyle = isHit ? '#ffffff' : '#f59e0b';
             ctx.shadowColor = '#f59e0b';
@@ -7932,6 +10279,38 @@
         }
       }
 
+      // Mission Wave 17 : Marqueurs tactiques Phase 5 RTS (Relais PALIMPSESTE & Reine sur M314)
+      if (window.gameInstance?.currentStageIndex === 5 && window.gameInstance.currentStage) {
+        const rtsStage = window.gameInstance.currentStage;
+        (rtsStage.relayMeshes || []).forEach((relay, idx) => {
+          const rDist = Math.hypot(relay.position.x - player.x, relay.position.z - player.z);
+          const worldAngle = Math.atan2(relay.position.x - player.x, relay.position.z - player.z);
+          const relAngle = worldAngle - playerFacing;
+          const clampedDist = Math.min(1.0, rDist / maxRange) * (radius - 6);
+          const rx = cx + Math.sin(relAngle) * clampedDist;
+          const ry = cy - Math.cos(relAngle) * clampedDist;
+          const isolated = Boolean(relay.userData?.isolated);
+          ctx.fillStyle = isolated ? '#39ff14' : '#ef4444';
+          ctx.fillRect(rx - 3, ry - 3, 6, 6);
+          ctx.font = '700 8px monospace';
+          ctx.fillText(`R${idx + 1}`, rx + 5, ry + 3);
+        });
+        if (rtsStage.queen && !rtsStage.queen.isDestroyed) {
+          const qDist = Math.hypot(rtsStage.queen.x - player.x, rtsStage.queen.z - player.z);
+          const worldAngle = Math.atan2(rtsStage.queen.x - player.x, rtsStage.queen.z - player.z);
+          const relAngle = worldAngle - playerFacing;
+          const clampedDist = Math.min(1.0, qDist / maxRange) * (radius - 6);
+          const qx = cx + Math.sin(relAngle) * clampedDist;
+          const qy = cy - Math.cos(relAngle) * clampedDist;
+          ctx.fillStyle = '#a855f7';
+          ctx.beginPath();
+          ctx.arc(qx, qy, 4.2, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.font = '700 8px monospace';
+          ctx.fillText(rtsStage.queen.attachedToOvipositor ? 'OVI' : 'QUEEN', qx + 6, qy + 3);
+        }
+      }
+
       // Audit QA #66 : Traçage 3D Holographique des Conduits Verticaux & Splitters
       const allVents = [...(stationMap.vents || []), ...(stationMap.sevastopolDuctSplitters || [])];
       for (const v of allVents) {
@@ -7997,9 +10376,10 @@
 
         const curDeck = stationMap.blueprintCurrentDeck || 'A';
         const deckCol = curDeck === 'A' ? '#38bdf8' : (curDeck === 'B' ? '#fbbf24' : '#f87171');
+        const bpSector = stationMap.getSectorInfo?.(player.x, player.z);
         ctx.fillStyle = deckCol;
         ctx.font = '700 9px monospace';
-        ctx.fillText(`WY-APOLLO [PONT ${curDeck}]`, 12, 18);
+        ctx.fillText(`WY-APOLLO [PONT ${curDeck}]${bpSector ? ' · ' + bpSector.code : ''}`, 12, 18);
 
         // Onglets Multi-Ponts commutables
         const tabs = [
@@ -8084,6 +10464,56 @@
               ctx.fillRect(toMapX(p.x) - 1.5, toMapY(p.z) - 1.5, 3, 3);
             }
           }
+          // Télémétrie diégétique des caméras (vert = active, rouge sombre = détruite)
+          for (const cam of (stationMap.securityCameras || [])) {
+            ctx.fillStyle = cam.isDestroyed ? 'rgba(239, 68, 68, 0.45)' : 'rgba(34, 197, 94, 0.9)';
+            ctx.fillRect(toMapX(cam.x) - 1.5, toMapY(cam.z) - 1.5, 3, 3);
+          }
+          // Canisters Mutagène Noir Z-01
+          for (const goo of (stationMap.blackGooCanisters || [])) {
+            if (!goo.isBroken) {
+              ctx.fillStyle = '#a855f7';
+              ctx.fillRect(toMapX(goo.x) - 1.5, toMapY(goo.z) - 1.5, 3, 3);
+            }
+          }
+          // Barils de Napalm USCM
+          for (const b of (stationMap.napalmBarrels || [])) {
+            if (!b.isDetonated) {
+              ctx.fillStyle = '#f97316';
+              ctx.fillRect(toMapX(b.x) - 1.5, toMapY(b.z) - 1.5, 3, 3);
+            }
+          }
+          // Consoles M.U.T.H.U.R. 6000
+          for (const mt of (stationMap.muthurTerminals || [])) {
+            ctx.fillStyle = (mt.cooldown || 0) > 0 ? '#ef4444' : '#fbbf24';
+            ctx.fillRect(toMapX(mt.x) - 1.5, toMapY(mt.z) - 1.5, 3, 3);
+          }
+          // Sas de Dépressurisation d'Urgence M314 Holo-Blueprint Telemetry (Wave 11)
+          const airlock = stationMap.depressurizationAirlock;
+          if (airlock) {
+            const alX = toMapX(airlock.x);
+            const alY = toMapY(airlock.z);
+            const isDecompressing = airlock.activeTimer > 0;
+            if (isDecompressing) {
+              const pulse = Math.abs(Math.sin(Date.now() * 0.008));
+              ctx.strokeStyle = `rgba(239, 68, 68, ${0.4 + pulse * 0.5})`;
+              ctx.lineWidth = 1.5;
+              ctx.beginPath();
+              ctx.arc(alX, alY, 4 + pulse * 6, 0, Math.PI * 2);
+              ctx.stroke();
+
+              ctx.fillStyle = '#ef4444';
+              ctx.fillRect(alX - 2.5, alY - 2.5, 5, 5);
+              ctx.font = 'bold 6px monospace';
+              ctx.fillText('BRÈCHE SAS [VIDE]', alX - 22, alY - 7);
+            } else {
+              ctx.fillStyle = '#38bdf8';
+              ctx.fillRect(alX - 2, alY - 2, 4, 4);
+              ctx.fillStyle = 'rgba(56, 189, 248, 0.7)';
+              ctx.font = '6px monospace';
+              ctx.fillText('SAS [Y]', alX - 10, alY - 4);
+            }
+          }
           ctx.fillStyle = '#ef4444';
           ctx.beginPath();
           ctx.arc(toMapX(player.x), toMapY(player.z), 3, 0, Math.PI * 2);
@@ -8094,26 +10524,35 @@
         }
       }
 
-      // Rendu des lignes de balayage cathodique CRT & lueur phosphorescente (Aliens 1986 / Isolation)
-      ctx.strokeStyle = 'rgba(0, 20, 5, 0.35)';
-      ctx.lineWidth = 1;
-      for (let y = 0; y < h; y += 3) {
+      // Wave 20 : Arc directionnel périphérique Alien: Isolation vers la menace la plus proche
+      if (closestRelAngle !== null && closestDistance < maxRange) {
+        const rimAngle = closestRelAngle - Math.PI / 2;
+        ctx.save();
+        ctx.strokeStyle = closestDistance < 7.5 ? 'rgba(239, 68, 68, 0.92)' : 'rgba(57, 255, 20, 0.82)';
+        ctx.lineWidth = 3.2;
         ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(w, y);
+        ctx.arc(cx, cy, radius - 2, rimAngle - 0.28, rimAngle + 0.28);
         ctx.stroke();
+        ctx.restore();
       }
 
-      // Vignette circulaire d'écran cathodique bombé
-      const crtVignette = ctx.createRadialGradient(cx, cy, radius * 0.7, cx, cy, radius);
-      crtVignette.addColorStop(0, 'rgba(0, 0, 0, 0)');
-      crtVignette.addColorStop(1, 'rgba(0, 15, 3, 0.55)');
-      ctx.fillStyle = crtVignette;
-      ctx.fillRect(0, 0, w, h);
+      // Rendu unique des lignes de balayage cathodique CRT & vignetage phosphore (Aliens 1986 / Isolation)
+      ctx.save();
+      ctx.fillStyle = 'rgba(0, 18, 4, 0.22)';
+      for (let sy = 0; sy < h; sy += 3) {
+        ctx.fillRect(0, sy, w, 1);
+      }
+      const crtCathodeVignette = ctx.createRadialGradient(cx, cy, radius * 0.72, cx, cy, radius + 4);
+      crtCathodeVignette.addColorStop(0, 'rgba(0, 0, 0, 0)');
+      crtCathodeVignette.addColorStop(1, 'rgba(0, 15, 3, 0.52)');
+      ctx.fillStyle = crtCathodeVignette;
+      ctx.beginPath();
+      ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
 
       if (this.rangeValEl) {
         if (closestDistance < Infinity) {
-          const elevSign = closestDy >= 0 ? '+' : '';
           const elevStr = Math.abs(closestDy) < 0.8 ? '●0m' : (closestDy > 0 ? `▲+${closestDy.toFixed(1)}m` : `▼${closestDy.toFixed(1)}m`);
           this.rangeValEl.textContent = `${closestDistance.toFixed(1)}M ${elevStr}`;
         } else {
@@ -8125,9 +10564,42 @@
       }
       if (this.statusEl) {
         const isZeroG = (stationMap.zeroGGenerators || []).some((g) => (g.activeTimer || 0) > 0);
-        const modeTag = isZeroG ? 'ZERO-G' : (this.focusedMode ? 'FOCAL' : (nearReactor ? 'PARASITE' : sensoryProfileLabel));
+        const modeTag = isBlackoutScramble ? 'EMP/BLACKOUT' : (isZeroG ? 'ZERO-G' : (this.focusedMode ? 'FOCAL' : (nearReactor ? 'PARASITE' : sensoryProfileLabel)));
         this.statusEl.textContent = contactCount > 0 ? (closestDistance < 6 ? `CRITIQUE [${modeTag}]` : `TRACKING [${modeTag}]`) : `STANDBY [${modeTag}]`;
-        this.statusEl.style.color = closestDistance < 6 ? '#ef4444' : (isZeroG ? '#a855f7' : (nearReactor && !this.focusedMode ? '#f59e0b' : '#39ff14'));
+        this.statusEl.style.color = closestDistance < 6 ? '#ef4444' : (isBlackoutScramble ? '#f59e0b' : (isZeroG ? '#a855f7' : (nearReactor && !this.focusedMode ? '#f59e0b' : '#39ff14')));
+      }
+
+      // Mission Wave 7 : Balayage Doppler sonore à chaque révolution complète de l'aiguille radar
+      if (!this.focusedMode) {
+        const prevAngle = this.lastSweepAngle || 0;
+        if (prevAngle > 5.4 && this.sweepAngle < 1.0) {
+          if (contactCount > 0) {
+            audioManager.playMotionTrackerSweep?.();
+          }
+        }
+        this.lastSweepAngle = this.sweepAngle;
+      }
+
+      // Mission Wave 3 & Wave 20 : Modulation Doppler Audio M314 & Trahison Acoustique (Alien: Isolation)
+      this.pingTimer = (this.pingTimer || 0) - deltaSeconds;
+      this.pingBetrayalCooldown = Math.max(0, (this.pingBetrayalCooldown || 0) - deltaSeconds);
+      if (contactCount > 0 && closestDistance < maxRange) {
+        if (this.pingTimer <= 0) {
+          const pingInterval = Math.max(0.24, Math.min(1.8, 0.22 + (closestDistance / 30.0) * 1.58));
+          this.pingTimer = pingInterval;
+          audioManager.playMotionTrackerPing(closestDistance);
+          if (closestDistance <= 7.5 && !player.isInVent && !player.isWallMimic && this.pingBetrayalCooldown <= 0) {
+            this.pingBetrayalCooldown = 4.5;
+            const alertListener = activeHumans.find((h) => Math.hypot(h.x - player.x, h.z - player.z) <= 7.5 && h.aiState === 'PATROL');
+            if (alertListener) {
+              alertListener.aiState = 'CHASE';
+              alertListener.targetPos = { x: player.x, z: player.z };
+              window.HiveSystems?.vfx?.floatingText?.(alertListener.x, 3.0, alertListener.z, 'J\'AI ENTENDU UN BIP ! PAR LÀ !', '#f59e0b', false);
+            }
+          }
+        }
+      } else {
+        this.pingTimer = 0.35;
       }
     }
   }
@@ -8439,47 +10911,118 @@
     }
 
     setCameraTarget(x, z, heightOffset = 0, isRTS = false, deltaSeconds = 1 / 60) {
+      const alarmLevel = window.alarmSystem?.level || 0;
+      const stgRef = window.gameInstance?.currentStage;
+      const isPurgeActive = Boolean(
+        (stgRef && typeof stgRef.purgeRemaining === 'number' && stgRef.purgeRemaining < 180 && (stgRef.relayCount || 0) < 3) ||
+        stationMap?.selfDestructSystem?.active
+      );
       if (this.beaconPivot && this.beaconSpot) {
-        const isAlarmActive = (window.alarmSystem?.level || 0) >= 2;
-        this.beaconSpot.intensity = isAlarmActive ? 4.5 : 0;
+        const isAlarmActive = alarmLevel >= 2 || isPurgeActive;
+        this.beaconSpot.intensity = isAlarmActive ? 85 : 0;
         if (isAlarmActive) {
-          this.beaconPivot.rotation.y += Math.max(0, deltaSeconds) * 4.2;
+          if (isPurgeActive || alarmLevel >= 4) this.beaconSpot.intensity = 105;
+          this.beaconPivot.position.x += (x - this.beaconPivot.position.x) * 0.08;
+          this.beaconPivot.position.z += (z - this.beaconPivot.position.z) * 0.08;
+          this.beaconSpot.color?.setHex((isPurgeActive || alarmLevel >= 4) ? 0xef4444 : 0xf59e0b);
+          this.beaconPivot.rotation.y += Math.max(0, deltaSeconds) * (isPurgeActive ? 5.6 : 4.2);
         }
+      }
+      const appEl = document.getElementById('app-container');
+      if (appEl) {
+        appEl.classList.toggle('alarm-purge', isPurgeActive || alarmLevel >= 5);
+        appEl.classList.toggle('cryo-freeze', (stationMap?.ambientTemp ?? 18) < -18);
+        const vitalRatio = isRTS && stgRef?.queen ? (stgRef.queen.hp / (stgRef.queen.maxHp || 1000)) : ((window.playerCreature?.health || 100) / (window.playerCreature?.maxHealth || 100));
+        appEl.classList.toggle('low-hp', vitalRatio > 0 && vitalRatio < 0.25);
       }
 
       if (this.powerSabotagedTimer > 0) {
         this.powerSabotagedTimer -= Math.max(0, deltaSeconds);
-        if (this.lights.dirLight) this.lights.dirLight.intensity = 0.08;
-        if (this.lights.ambient) this.lights.ambient.intensity = 0.12;
+        const emergencyOsc = Math.sin(performance.now() * 0.0055);
+        if (this.lights.dirLight) this.lights.dirLight.intensity = 0.06;
+        if (this.lights.ambient) {
+          this.lights.ambient.intensity = 0.12 + Math.max(0, emergencyOsc) * 0.22;
+          if (this.lights.ambient.color) {
+            this.lights.ambient.color.setHex(emergencyOsc > 0.1 ? 0xef4444 : 0x0f172a);
+          }
+        }
         if (this.lights.hemisphere) this.lights.hemisphere.intensity = 0.08;
         if (this.renderer) this.renderer.toneMappingExposure = 0.72;
+
+        this.emergencyKlaxonTimer = (this.emergencyKlaxonTimer || 0) - Math.max(0, deltaSeconds);
+        if (this.emergencyKlaxonTimer <= 0) {
+          this.emergencyKlaxonTimer = 3.6;
+          audioManager.playEmergencyKlaxonPulse?.();
+        }
+
         if (this.powerSabotagedTimer <= 0) {
+          if (this.lights.ambient?.color) this.lights.ambient.color.setHex(0xffffff);
           audioManager.playGeneratorRestart?.();
-          if (this.lights.dirLight) this.lights.dirLight.intensity = 1.2;
-          if (this.lights.ambient) this.lights.ambient.intensity = 1.05;
-          if (this.lights.hemisphere) this.lights.hemisphere.intensity = 0.75;
-          if (this.renderer) this.renderer.toneMappingExposure = isRTS ? 1.34 : 1.05;
+          if (this.lights.dirLight) this.lights.dirLight.intensity = 2.6;
+          if (this.lights.ambient) this.lights.ambient.intensity = 0.28;
+          if (this.lights.hemisphere) this.lights.hemisphere.intensity = 0.7;
+          if (this.renderer) this.renderer.toneMappingExposure = isRTS ? 1.22 : 1.12;
           showToast('RÉSEAU ÉLECTRIQUE RÉTABLI : Les générateurs de secours ont redémarré.');
           appendSensorLog('[ÉLECTRICITÉ] Turbines de secours opérationnelles. Éclairage rétabli.', 'system');
         }
       }
 
-      const desiredFov = isRTS ? 54 : 40;
-      if (this.camera.fov !== desiredFov) {
-        this.camera.fov = desiredFov;
+      const desiredFov = isRTS ? 54 : (40 - (this._stalkFovOffset || 0));
+      if (Math.abs(this.camera.fov - desiredFov) > 0.05) {
+        this.camera.fov += (desiredFov - this.camera.fov) * Math.min(1, Math.max(0.08, deltaSeconds * 6));
         this.camera.updateProjectionMatrix();
       }
       if (this.camera.near !== 0.1) {
         this.camera.near = 0.1;
         this.camera.updateProjectionMatrix();
       }
-      if (this.scene?.fog) this.scene.fog.density = isRTS ? 0.0045 : 0.012;
-      if (this.renderer) this.renderer.toneMappingExposure = isRTS ? 1.22 : 1.12;
-      // La vue de commandement cadre toute la station afin que les trois relais
-      // restent réellement ciblables sans caméra libre ni mini-carte.
-      // Audit QA #84 : Lissage Cinématique Dynamique lors des Transitions de Rôdeur (Prowl / Crawl)
+      const isInVent = Boolean(window.playerCreature?.isInVent);
       const isProwl = Boolean(window.playerCreature?.isProwling);
       const isCeiling = Boolean(window.playerCreature?.isCeilingProwling);
+      // Wave 21 & Wave 28 : Rendu 3D réel Vision Thermique (FLIR), Acoustique & Brouillard adaptatif par secteur MNEMOSYNE
+      const visionMode = window.visionSystem?.currentMode || 'normal';
+      if (this.scene?.fog) {
+        this.scene.fog.density = isRTS ? 0.0045 : ((isInVent || isCeiling) ? 0.022 : 0.012);
+        if (this.scene.fog.color) {
+          let targetFogHex = 0x0a0f18;
+          if (visionMode === 'thermal') targetFogHex = 0x07142e;
+          else if (visionMode === 'acoustic') targetFogHex = 0x03110c;
+          else if (isPurgeActive) targetFogHex = 0x1a080b;
+          else targetFogHex = stationMap?.getSectorInfo?.(x, z)?.fogHex || 0x0a0f18;
+          if (!this._tmpFogColor) this._tmpFogColor = new THREE.Color(targetFogHex);
+          else this._tmpFogColor.setHex(targetFogHex);
+          this.scene.fog.color.lerp(this._tmpFogColor, Math.min(1, Math.max(0.05, deltaSeconds * 3.5)));
+        }
+      }
+      if (this._lastVisionRenderMode !== visionMode || visionMode !== 'normal') {
+        this._lastVisionRenderMode = visionMode;
+        const allHumans = window.gameInstance?.humans || [];
+        for (const h of allHumans) {
+          if (!h?.mesh) continue;
+          const isColdSynth = h.isSynthetic?.() || h.isIncapacitated;
+          h.mesh.traverse((child) => {
+            if (!child.isMesh || !child.material || Array.isArray(child.material) || !child.material.emissive) return;
+            if (child.userData._baseEmissiveHex === undefined) {
+              child.userData._baseEmissiveHex = child.material.emissive.getHex();
+              child.userData._baseEmissiveInt = child.material.emissiveIntensity ?? 1.0;
+            }
+            if (visionMode === 'thermal') {
+              child.material.emissive.setHex(isColdSynth ? 0x06b6d4 : 0xff4500);
+              child.material.emissiveIntensity = isColdSynth ? 0.55 : 1.35;
+            } else if (visionMode === 'acoustic') {
+              const isNoisy = !h.isIncapacitated && (h.aiState === 'ATTACK' || h.aiState === 'CHASE' || (h.attackAnimation || 0) > 0.1);
+              child.material.emissive.setHex(isNoisy ? 0x22d3ee : 0x064e3b);
+              child.material.emissiveIntensity = isNoisy ? 1.25 : 0.3;
+            } else {
+              child.material.emissive.setHex(child.userData._baseEmissiveHex);
+              child.material.emissiveIntensity = child.userData._baseEmissiveInt;
+            }
+          });
+        }
+      }
+      if (this.renderer && this.powerSabotagedTimer <= 0) {
+        this.renderer.toneMappingExposure = isRTS ? 1.22 : ((isInVent || isCeiling) ? 0.90 : 1.12);
+      }
       const prowlOffsetY = isProwl ? -5.5 : (isCeiling ? 3.5 : 0);
       const prowlOffsetZ = isProwl ? -3.0 : 0;
       const targetY = isRTS ? 120 : ((31 + heightOffset) * this.cameraDistance + prowlOffsetY);
@@ -8535,11 +11078,81 @@
       this.cameraFovPunch = Math.min(12, (this.cameraFovPunch || 0) + punchAmount);
     }
 
+    triggerScreenFlash(colorHex = '#ef4444', duration = 0.25) {
+      if (this.reduceMotion || window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches || window.HiveSystems?.settings?.reducedMotion) return;
+      const overlay = document.getElementById('vision-overlay');
+      if (!overlay) return;
+      overlay.style.boxShadow = `inset 0 0 110px ${colorHex}, inset 0 0 40px ${colorHex}`;
+      clearTimeout(this._flashTimer);
+      this._flashTimer = setTimeout(() => {
+        if (overlay) overlay.style.boxShadow = '';
+      }, Math.max(80, duration * 1000));
+    }
+
     addScreenShake(intensity = 0.22, duration = 0.3) {
       // Audit QA #24 : Respect strict des réglages d'accessibilité prefers-reduced-motion
       if (this.reduceMotion || window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches || window.HiveSystems?.settings?.reducedMotion) return;
       this.screenShake = Math.min(1.4, (this.screenShake || 0) + intensity);
       this.shakeDuration = Math.max(this.shakeDuration || 0, duration);
+    }
+
+    // Mission Wave 4 : Décal de Cratère Tellurique d'Impact au Sol pour Castes Lourdes
+    addFloorCraterDecal(x, z, radius = 2.4) {
+      if (typeof THREE === 'undefined' || !this.scene) return;
+      const decalGeo = new THREE.RingGeometry(radius * 0.15, radius, 16);
+      const decalMat = new THREE.MeshBasicMaterial({
+        color: 0x05070c,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.75,
+        depthWrite: false
+      });
+      const decalMesh = new THREE.Mesh(decalGeo, decalMat);
+      decalMesh.rotation.x = -Math.PI / 2;
+      decalMesh.position.set(x, 0.02, z);
+      this.scene.add(decalMesh);
+      const startTime = performance.now();
+      const fadeInterval = setInterval(() => {
+        const elapsed = (performance.now() - startTime) / 1000;
+        if (elapsed >= 10) {
+          clearInterval(fadeInterval);
+          decalGeo.dispose();
+          decalMat.dispose();
+          if (decalMesh.parent) decalMesh.parent.remove(decalMesh);
+        } else {
+          decalMat.opacity = Math.max(0, 0.75 * (1 - elapsed / 10));
+        }
+      }, 500);
+    }
+
+    // Mission Wave 5 : Décal de Fluide Persistant au Sol (Sang Humain Viscéral & Lait Bionique Synthétique)
+    addFloorFluidDecal(x, z, radius = 1.2, color = 0x7f1d1d, duration = 15) {
+      if (typeof THREE === 'undefined' || !this.scene) return;
+      const puddleGeo = new THREE.CircleGeometry(radius, 16);
+      const isMilk = color === 0xf8fafc || color === 0xffffff;
+      const puddleMat = new THREE.MeshBasicMaterial({
+        color,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: isMilk ? 0.85 : 0.78,
+        depthWrite: false
+      });
+      const puddleMesh = new THREE.Mesh(puddleGeo, puddleMat);
+      puddleMesh.rotation.x = -Math.PI / 2;
+      puddleMesh.position.set(x, 0.021, z);
+      this.scene.add(puddleMesh);
+      const startTime = performance.now();
+      const fadeInterval = setInterval(() => {
+        const elapsed = (performance.now() - startTime) / 1000;
+        if (elapsed >= duration) {
+          clearInterval(fadeInterval);
+          puddleGeo.dispose();
+          puddleMat.dispose();
+          if (puddleMesh.parent) puddleMesh.parent.remove(puddleMesh);
+        } else {
+          puddleMat.opacity = Math.max(0, (isMilk ? 0.85 : 0.78) * (1 - elapsed / duration));
+        }
+      }, 500);
     }
 
     // Audit QA #114 : Impulsion de Secousse Directionnelle Alignée sur l'Onde de Choc
@@ -8659,6 +11272,101 @@
         : null;
     }
 
+    applyOriginAtmosphere(origin) {
+      if (!origin) return;
+      if (this.scene?.fog) {
+        this.scene.fog.color.setHex(origin.fogColor);
+        this.scene.fog.density = origin.fogDensity;
+      }
+      if (this.renderer?.setClearColor) {
+        this.renderer.setClearColor(origin.fogColor);
+      }
+      if (this.lights) {
+        if (this.lights.ambient) this.lights.ambient.color.setHex(origin.ambientColor);
+        if (this.lights.dirLight) this.lights.dirLight.color.setHex(origin.dirLightColor);
+        if (this.lights.hemisphere) {
+          if (origin.hemisphereSkyColor) this.lights.hemisphere.color.setHex(origin.hemisphereSkyColor);
+          if (origin.hemisphereGroundColor) this.lights.hemisphere.groundColor.setHex(origin.hemisphereGroundColor);
+        }
+      }
+
+      // Mission Wave 5 : Décoration Procédurale & Props d'Immersion selon les 4 Origines
+      if (this.originPropsGroup) {
+        this.removeObject(this.originPropsGroup);
+        this.originPropsGroup = null;
+      }
+      if (typeof THREE !== 'undefined' && this.scene && origin.eggPos) {
+        const propsGroup = new THREE.Group();
+        propsGroup.name = 'origin_biomechanic_props';
+
+        if (origin.id === 'juggernaut') {
+          // Arches fossilisées de cage thoracique biomécanique Giger (Space Jockey LV-426)
+          const boneMat = new THREE.MeshStandardMaterial({
+            color: 0x1e293b,
+            roughness: 0.85,
+            metalness: 0.25
+          });
+          for (let i = -3; i <= 3; i++) {
+            const archGeo = new THREE.TorusGeometry(3.6, 0.22, 8, 16, Math.PI);
+            const arch = new THREE.Mesh(archGeo, boneMat);
+            arch.position.set(origin.eggPos.x, 0, origin.eggPos.z + i * 2.8);
+            arch.rotation.z = Math.PI;
+            propsGroup.add(arch);
+          }
+          window.HiveSystems?.vfx?.derelictMist?.(origin.eggPos.x, origin.eggPos.z, 16);
+          audioManager.playDerelictAcousticDistress?.();
+        } else if (origin.id === 'hive') {
+          // Piliers stalactitiques de résine chitineuse (Ruche Primaire Acheron)
+          const resinMat = new THREE.MeshStandardMaterial({
+            color: 0x2e1065,
+            roughness: 0.45,
+            metalness: 0.65
+          });
+          for (let i = 0; i < 6; i++) {
+            const colGeo = new THREE.CylinderGeometry(0.18, 0.45, 4.2, 8);
+            const col = new THREE.Mesh(colGeo, resinMat);
+            const angle = (i / 6) * Math.PI * 2;
+            col.position.set(
+              origin.eggPos.x + Math.cos(angle) * 4.2,
+              2.1,
+              origin.eggPos.z + Math.sin(angle) * 4.2
+            );
+            propsGroup.add(col);
+          }
+          window.HiveSystems?.vfx?.sporeDrip?.(origin.eggPos.x, origin.eggPos.z, 10);
+          audioManager.playBioResinHum?.();
+        } else if (origin.id === 'colony') {
+          // Boîtier de jonction électrique sinistré et gaines industrielles (Hadley's Hope)
+          const boxMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.7 });
+          const boxGeo = new THREE.BoxGeometry(0.7, 1.2, 0.4);
+          const box = new THREE.Mesh(boxGeo, boxMat);
+          box.position.set(origin.eggPos.x + 1.2, 1.4, origin.eggPos.z - 1.2);
+          propsGroup.add(box);
+          window.HiveSystems?.vfx?.electricalJunctionSpark?.(origin.eggPos.x + 1.2, 1.6, origin.eggPos.z - 1.2, 14);
+          audioManager.playIndustrialFluorescentBuzz?.(origin.eggPos.x, origin.eggPos.z);
+        } else if (origin.id === 'starship') {
+          // Caissons cryogéniques et moniteurs stase Nostromo
+          const podMat = new THREE.MeshStandardMaterial({ color: 0x0284c7, transparent: true, opacity: 0.75, roughness: 0.2 });
+          for (let i = -1; i <= 1; i += 2) {
+            const podGeo = new THREE.CylinderGeometry(0.55, 0.55, 2.2, 12);
+            const pod = new THREE.Mesh(podGeo, podMat);
+            pod.position.set(origin.eggPos.x + i * 2.8, 1.1, origin.eggPos.z);
+            propsGroup.add(pod);
+          }
+          window.HiveSystems?.vfx?.cryoVaporPlume?.(origin.eggPos.x, 1.0, origin.eggPos.z, 12);
+          audioManager.playMedBayMonitorBeep?.(origin.eggPos.x, origin.eggPos.z);
+        }
+
+        this.scene.add(propsGroup);
+        this.originPropsGroup = propsGroup;
+      }
+
+      if (origin.bgVfx && window.HiveSystems?.vfx?.burst) {
+        const burstColor = origin.id === 'juggernaut' ? 0x38bdf8 : (origin.id === 'hive' ? 0xa855f7 : (origin.id === 'colony' ? 0xf59e0b : 0x0284c7));
+        window.HiveSystems.vfx.burst(origin.eggPos.x, origin.eggPos.z, burstColor, 14, 0.1, 1.8);
+      }
+    }
+
     removeObject(object) {
       if (!object) return;
       if (object.parent) object.parent.remove(object);
@@ -8703,20 +11411,41 @@
       }
       if (this.lights.bioGreen && !this.reduceMotion) {
         this.lights.bioGreen.intensity = 48 + Math.sin(Date.now() * 0.0014) * 7;
-      }
-      if (this.strobeFlashTimer && this.strobeFlashTimer > 0) {
-        this.strobeFlashTimer = Math.max(0, this.strobeFlashTimer - 1 / 60);
-        if (this.lights.ambient) {
-          this.lights.ambient.intensity = Math.min(2.5, (this.lights.ambient.intensity || 0.8) + (this.strobeFlashTimer > 0 ? 0.75 : 0));
+        const nodes = typeof resinGrid !== 'undefined' ? resinGrid?.nodes : null;
+        if (nodes && nodes.length > 0 && window.playerCreature) {
+          let best = nodes[0];
+          let bestD = Infinity;
+          for (const n of nodes) {
+            const d = Math.hypot(n.x - window.playerCreature.x, n.z - window.playerCreature.z);
+            if (d < bestD) { bestD = d; best = n; }
+          }
+          this.lights.bioGreen.position.x += (best.x - this.lights.bioGreen.position.x) * 0.06;
+          this.lights.bioGreen.position.z += (best.z - this.lights.bioGreen.position.z) * 0.06;
         }
       }
-      this.stationDetail?.update(Date.now() / 1000);
+      if (this.strobeFlashTimer && this.strobeFlashTimer > 0) {
+        if (this._baseAmbientIntensity === undefined && this.lights.ambient) {
+          this._baseAmbientIntensity = this.lights.ambient.intensity;
+        }
+        this.strobeFlashTimer = Math.max(0, this.strobeFlashTimer - 1 / 60);
+        if (this.lights.ambient) {
+          const base = this._baseAmbientIntensity ?? 0.28;
+          this.lights.ambient.intensity = this.strobeFlashTimer > 0 ? Math.min(2.2, base + 0.85) : base;
+        }
+        if (this.strobeFlashTimer <= 0) {
+          this._baseAmbientIntensity = undefined;
+        }
+      }
+      const nowSec = Date.now() / 1000;
+      this.stationDetail?.update(nowSec);
+      if (typeof resinGrid !== 'undefined') resinGrid.update?.(nowSec);
       if (this.renderQuality) this.renderQuality.render();
       else this.renderer.render(this.scene, this.camera);
     }
   }
 
   const rendererEngine = new Renderer2D3D();
+  window.rendererEngine = rendererEngine;
 
   // -------------------------------------------------------------
   // 4. VISION SYSTEM
@@ -8759,6 +11488,10 @@
         btn.classList.toggle('active', isActive);
         btn.setAttribute('aria-pressed', String(isActive));
       });
+    }
+
+    toggleThermal() {
+      this.setMode(this.currentMode === 'thermal' ? 'normal' : 'thermal');
     }
 
     update(deltaSeconds) {
@@ -8804,17 +11537,21 @@
           const humans = window.gameInstance?.humans || [];
           humans.forEach((h) => {
             if (!h.isIncapacitated && h.hp > 0) {
-              const isSynth = h.type === 'synthetic' || h.type === 'android';
-              // Audit QA #82 : Silhouette Thermique Infrarouge Pulsante pour Cibles Blessées (Hémorragie/Trauma)
+              const isSynth = h.isSynthetic ? h.isSynthetic() : (h.type === 'synthetic' || h.type === 'android');
+              const actualTemp = h.getTemperature ? h.getTemperature() : (isSynth ? 18.5 : 37.0);
+              const isCold = actualTemp < 22.0;
+              const isHot = actualTemp > 38.5;
               const isWounded = (h.hp < (h.maxHp || 100) * 0.5) || (h.staggerTimer > 0);
               const tempLabel = isSynth
-                ? (isWounded ? '18.2°C [SYNTH-FUITE LIQUIDE]' : '21.5°C [SYNTH]')
-                : (isWounded ? '39.8°C [TRAUMA VASCULAIRE]' : '37.2°C [ENDO]');
-              const tempColor = isSynth ? '#38bdf8' : (isWounded ? '#ef4444' : '#f97316');
+                ? `${actualTemp}°C [SYNTHÉTIQUE INERTE]`
+                : (isCold
+                  ? `${actualTemp}°C [CRYO-RÉGULATION / FROID]`
+                  : (isHot ? `${actualTemp}°C [TACHYCARDIE / SURCHAUFFE]` : `${actualTemp}°C [HOMÉOSTASIE]`));
+              const tempColor = isSynth ? '#38bdf8' : (isCold ? '#06b6d4' : (isHot ? '#ef4444' : '#f97316'));
               window.HiveSystems?.vfx?.floatingText?.(h.x, 3.2, h.z, tempLabel, tempColor, false);
-              window.HiveSystems?.vfx?.ring?.(h.x, h.z, isSynth ? 0x38bdf8 : (isWounded ? 0xef4444 : 0xf97316), isWounded ? 2.6 : 1.8);
-              if (isWounded) {
-                window.HiveSystems?.vfx?.burst?.(h.x, h.z, 0xef4444, 8, 0.2, 1.2);
+              window.HiveSystems?.vfx?.ring?.(h.x, h.z, isSynth ? 0x38bdf8 : (isCold ? 0x06b6d4 : (isHot ? 0xef4444 : 0xf97316)), isHot ? 2.6 : 1.8);
+              if (isWounded || isHot) {
+                window.HiveSystems?.vfx?.burst?.(h.x, h.z, isHot ? 0xef4444 : 0xf97316, 8, 0.2, 1.2);
               }
             }
           });
@@ -8897,18 +11634,29 @@
       const scentBtn = document.getElementById('btn-scent-trail');
       if (scentBtn) {
         scentBtn.addEventListener('click', () => {
-          const x = playerCreature?.x || 0;
-          const z = playerCreature?.z || 0;
-          this.dropManualScent(x, z);
+          const origin = this.getActiveOriginPoint();
+          this.dropManualScent(origin.x, origin.z);
         });
       }
       this.updateUI();
     }
+    getActiveOriginPoint() {
+      if (window.gameInstance?.currentStageIndex === 5 && window.gameInstance?.currentStage) {
+        const stg = window.gameInstance.currentStage;
+        const focus = stg.possessedUnit || stg.selectedUnit || stg.cameraFocus || stg.queen;
+        if (focus) return { x: focus.x || 0, z: focus.z || 0 };
+      }
+      return { x: playerCreature?.x || 0, z: playerCreature?.z || 0 };
+    }
     setCommand(cmd) {
-      if (!['HUNT', 'CAPTURE', 'DEFEND', 'INFEST', 'RUSH'].includes(cmd)) return;
+      if (!['HUNT', 'CAPTURE', 'DEFEND', 'INFEST', 'RUSH', 'ROYAL_GUARD'].includes(cmd)) return;
       this.activeCommand = cmd;
       this.possessionMode = false;
       this.updateUI();
+      audioManager.playHiveMindSynapticPulse?.(cmd);
+      const rippleColor = cmd === 'RUSH' ? 0xef4444 : ((cmd === 'CAPTURE' || cmd === 'ROYAL_GUARD') ? 0xd946ef : (cmd === 'DEFEND' ? 0x38bdf8 : 0x39ff14));
+      const origin = this.getActiveOriginPoint();
+      window.HiveSystems?.vfx?.hiveSynapticRipple?.(origin.x, origin.z, rippleColor, 14);
       if (cmd === 'RUSH') {
         audioManager.playXenoHiss();
         audioManager.playHeartbeat(1.4);
@@ -8934,10 +11682,33 @@
         btn.classList.toggle('active', isActive);
         btn.setAttribute('aria-pressed', String(isActive));
       });
+      const guardBtn = document.getElementById('btn-royal-guard');
+      if (guardBtn) {
+        guardBtn.classList.toggle('active', !this.possessionMode && this.activeCommand === 'ROYAL_GUARD');
+      }
+      const orderEl = document.getElementById('rts-active-order');
+      if (orderEl) {
+        const labels = {
+          HUNT: 'ORDRE: CHASSER [1]',
+          CAPTURE: 'ORDRE: CAPTURER [2]',
+          DEFEND: 'ORDRE: DÉFENDRE [3]',
+          INFEST: 'ORDRE: INFESTER [4]',
+          RUSH: 'ORDRE: RUSH [5]',
+          ROYAL_GUARD: 'ORDRE: GARDE ROYALE [G]'
+        };
+        orderEl.textContent = this.possessionMode ? 'SYNAPSE DIRECTE [P]' : (labels[this.activeCommand] || `ORDRE: ${this.activeCommand}`);
+      }
     }
     addZone(zone) {
+      // Wave 23 : Évite l'empilement de 12 anneaux obsolètes en estompant et limitant les zones actives à 3
+      this.commandZones.forEach((old) => {
+        if (old.mesh?.material) old.mesh.material.opacity = Math.min(old.mesh.material.opacity || 0.8, 0.25);
+        old.timer = Math.min(old.timer ?? 25, 4.0);
+      });
+      zone.timer = zone.timer ?? 35.0;
+      zone.maxTimer = zone.timer;
       this.commandZones.push(zone);
-      while (this.commandZones.length > 12) {
+      while (this.commandZones.length > 3) {
         const expiredZone = this.commandZones.shift();
         if (expiredZone && expiredZone.mesh) rendererEngine.removeObject(expiredZone.mesh);
       }
@@ -8996,6 +11767,25 @@
         if (st.timer <= 0) {
           if (st.mesh) rendererEngine.removeObject(st.mesh);
           this.scentTrails.splice(i, 1);
+        }
+      }
+      // Wave 23 : Animation pulsante et expiration propre des anneaux phéromonaux RTS
+      const nowSec = performance.now() * 0.001;
+      for (let i = this.commandZones.length - 1; i >= 0; i--) {
+        const z = this.commandZones[i];
+        if (typeof z.timer === 'number') {
+          z.timer -= safeDelta;
+          if (z.timer <= 0) {
+            if (z.mesh) rendererEngine.removeObject(z.mesh);
+            this.commandZones.splice(i, 1);
+            continue;
+          }
+        }
+        if (z.mesh) {
+          const isLatest = i === this.commandZones.length - 1;
+          const pulse = isLatest ? (1 + Math.sin(nowSec * 4.2) * 0.12) : 0.85;
+          z.mesh.scale.set(pulse, pulse, 1);
+          z.mesh.rotation.z += safeDelta * (isLatest ? 0.9 : 0.3);
         }
       }
     }
@@ -9302,7 +12092,7 @@
       addWall(-15, -48, 2, 10, 44); // Mur Est Cryo
       // Entrée Cryo : ouverture à X = -32, Z = -25
       addProp(-50, -50, 5, 3.5, 4, 0x0284c7, 0x0369a1, 'console'); // Sas stase
-      addProp(-32, -58, 6, 2.5, 3, 0x10b981, 0x047857, 'console'); // Caissons cryogéniques
+      addProp(-24, -58, 6, 2.5, 3, 0x10b981, 0x047857, 'console'); // Caissons cryogéniques (dégagé de cryo_3)
       addProp(-60, -38, 4, 3, 4, 0x38bdf8, 0x0284c7, 'crate');
 
       // 3. SECTEUR ARMURERIE & SÉCURITÉ WEYLAND-YUTANI (Nord-Est : X 15 à 70, Z -70 à -25)
@@ -9349,8 +12139,8 @@
         addLightStrip(offset, -6, 5, false, offset % 30 === 0 ? 0xef4444 : 0x38bdf8);
       }
       for (let offset = -55; offset <= 55; offset += 22) {
-        addPipe(offset, -66, 118, false, 6.5);
-        addPipe(offset + 2.2, 66, 118, false, 7.1);
+        addPipe(offset, 0, 140, false, 6.5);
+        addPipe(offset + 2.2, 0, 140, false, 7.1);
       }
 
       addProp(-60, -58, 4, 4, 4, 0x334155, 0x000000, 'crate');
@@ -9364,12 +12154,20 @@
       addProp(-18, -48, 3, 7, 3, 0x334155, 0x000000, 'vent');
       addProp(22, 48, 3, 7, 3, 0x334155, 0x000000, 'vent');
 
+      addProp(-42, 42, 3, 7, 3, 0x334155, 0x000000, 'vent');
+      addProp(42, -42, 3, 7, 3, 0x334155, 0x000000, 'vent');
+      addProp(0, 0, 3, 7, 3, 0x334155, 0x000000, 'vent');
+
+      // Wave 25 : Réseau complet de 8 conduits (couvre désormais Réacteur SO, Armurerie NE et Couloir Central)
       this.vents = [
         { id: 'vent_nord', name: 'Conduit Cryo-Nord', x: -18, z: -48 },
         { id: 'vent_ouest', name: 'Conduit Ouest (Fret)', x: -61, z: -12 },
         { id: 'vent_est', name: 'Conduit Est (Sécurité)', x: 61, z: 12 },
-        { id: 'vent_sud', name: 'Conduit Sud (Raffinerie)', x: 22, z: 48 },
-        { id: 'vent_sas', name: 'Conduit Sas & Dépressurisation', x: 58, z: 0 }
+        { id: 'vent_sud', name: 'Conduit Sud (Nurserie)', x: 22, z: 48 },
+        { id: 'vent_sas', name: 'Conduit Sas & Dépressurisation', x: 58, z: 0 },
+        { id: 'vent_reacteur', name: 'Conduit Réacteur Sud-Ouest', x: -42, z: 42 },
+        { id: 'vent_armurerie', name: 'Conduit Armurerie Nord-Est', x: 42, z: -42 },
+        { id: 'vent_central', name: 'Conduit Jonction Centrale', x: 0, z: 0 }
       ];
 
       this.steamVents = [
@@ -9387,7 +12185,8 @@
         { id: 'door_cryo', name: 'Porte étanche Cryo-Stase', x: -18, z: -25, width: 5.6, height: 8, depth: 1.6, isWelded: false, weldHp: 100 },
         { id: 'door_armory', name: 'Blindage Armurerie KAPPA', x: 18, z: -25, width: 5.6, height: 8, depth: 1.6, isWelded: false, weldHp: 100 },
         { id: 'door_reactor', name: 'Écluse Réacteur', x: -18, z: 25, width: 5.6, height: 8, depth: 1.6, isWelded: false, weldHp: 100 },
-        { id: 'door_nursery', name: 'Porte Hangar Sud-Est', x: 18, z: 25, width: 5.6, height: 8, depth: 1.6, isWelded: false, weldHp: 100 }
+        { id: 'door_nursery', name: 'Porte Hangar Sud-Est', x: 18, z: 25, width: 5.6, height: 8, depth: 1.6, isWelded: false, weldHp: 100 },
+        { id: 'door_airlock_est', name: 'Cloison Étanche Sas EVA (Deck Est)', x: 56, z: 0, width: 2.0, height: 8, depth: 6.4, isWelded: false, weldHp: 100 }
       ];
       this.blastDoors.forEach((door) => {
         const doorMat = new THREE.MeshStandardMaterial({
@@ -9526,8 +12325,8 @@
           turret.mesh = mesh;
         }
         this.colliders.push({
-          minX: turret.x - 1.0, maxX: turret.x + 1.0,
-          minZ: turret.z - 1.0, maxZ: turret.z + 1.0
+          minX: turret.x - 0.65, maxX: turret.x + 0.65,
+          minZ: turret.z - 0.65, maxZ: turret.z + 0.65
         });
       });
 
@@ -9562,16 +12361,17 @@
         }
       });
 
-      // Chantier 28 : Stations Médicales Murales Medikit Weyland-Yutani
+      // Chantier 28 : Stations Médicales Murales Medikit Weyland-Yutani (Ancrage mural flush)
       this.medikits = [
-        { id: 'med_cryo', name: 'Station Médicale Cryo', x: -42, z: -26, uses: 3, isSabotaged: false, mesh: null },
-        { id: 'med_armory', name: 'Station Médicale Armurerie', x: 38, z: -26, uses: 3, isSabotaged: false, mesh: null },
-        { id: 'med_corridor', name: 'Station Médicale Couloir Central', x: -16, z: 2, uses: 3, isSabotaged: false, mesh: null }
+        { id: 'med_cryo', name: 'Station Médicale Cryo', x: -42, z: -24.1, rotY: Math.PI, uses: 3, isSabotaged: false, mesh: null },
+        { id: 'med_armory', name: 'Station Médicale Armurerie', x: 38, z: -24.1, rotY: Math.PI, uses: 3, isSabotaged: false, mesh: null },
+        { id: 'med_corridor', name: 'Station Médicale Couloir Central', x: -14.1, z: 2, rotY: Math.PI / 2, uses: 3, isSabotaged: false, mesh: null }
       ];
       this.medikits.forEach((med) => {
         const mesh = window.HiveModelFactory?.createIndustrialProp?.('medikit');
         if (mesh) {
           mesh.position.set(med.x, 0, med.z);
+          if (med.rotY) mesh.rotation.y = med.rotY;
           rendererEngine.propsGroup.add(mesh);
           med.mesh = mesh;
         }
@@ -9632,18 +12432,24 @@
       };
       this.floatingAcidOrbs = [];
 
-      // Chantier 33 : Caméras de Sécurité Motorisées CRT Seegson / Weyland-Yutani (Alien: Isolation)
+      // Chantier 33 : Caméras de Sécurité Motorisées CRT Seegson / Weyland-Yutani (Alien: Isolation - Ancrage mural 1:1)
       this.securityCameras = [
-        { id: 'cam_nord', name: 'Caméra Couloir Nord', x: 0, z: -22, baseAngle: Math.PI / 2, sweep: 0, state: 'idle', alertTimer: 0, mesh: null, isDestroyed: false },
-        { id: 'cam_airlock', name: 'Caméra Sas Est EVA', x: 52, z: 0, baseAngle: 0, sweep: 0, state: 'idle', alertTimer: 0, mesh: null, isDestroyed: false },
-        { id: 'cam_armory', name: 'Caméra Armurerie', x: 28, z: -45, baseAngle: Math.PI, sweep: 0, state: 'idle', alertTimer: 0, mesh: null, isDestroyed: false }
+        { id: 'cam_nord', name: 'Caméra Couloir Nord', x: -14.1, z: -22, wallAngle: Math.PI / 2, sweep: 0, state: 'idle', alertTimer: 0, mesh: null, isDestroyed: false },
+        { id: 'cam_airlock', name: 'Caméra Sas Est EVA', x: 55.0, z: -17.1, wallAngle: 0, sweep: 0, state: 'idle', alertTimer: 0, mesh: null, isDestroyed: false },
+        { id: 'cam_armory', name: 'Caméra Armurerie', x: 16.1, z: -45, wallAngle: Math.PI / 2, sweep: 0, state: 'idle', alertTimer: 0, mesh: null, isDestroyed: false },
+        { id: 'cam_reactor', name: 'Caméra Réacteur Mantis', x: -16.1, z: 35, wallAngle: -Math.PI / 2, sweep: 0, state: 'idle', alertTimer: 0, mesh: null, isDestroyed: false },
+        { id: 'cam_nursery', name: 'Caméra Ruche Nurserie', x: 16.1, z: 35, wallAngle: Math.PI / 2, sweep: 0, state: 'idle', alertTimer: 0, mesh: null, isDestroyed: false }
       ];
       this.securityCameras.forEach((cam) => {
         const mesh = window.HiveModelFactory?.createSecurityCamera?.();
         if (mesh) {
           mesh.position.set(cam.x, 3.8, cam.z);
+          mesh.rotation.y = cam.wallAngle || 0;
           rendererEngine.propsGroup.add(mesh);
           cam.mesh = mesh;
+          cam.swivelHead = mesh.getObjectByName('camera_swivel_head');
+          cam.fovCone = mesh.getObjectByName('camera_fov_cone');
+          cam.sensorMesh = mesh.getObjectByName('camera_starlight_sensor');
         }
       });
 
@@ -9748,6 +12554,134 @@
         mesh: null
       };
 
+      // Chantier 120 : Sas de Quarantaine KAPPA & Décontamination Halon/UV Automatisée
+      this.kappaQuarantineHub = {
+        x: 22,
+        z: -18,
+        radius: 8.5,
+        isActive: false,
+        activeTimer: 0,
+        isPunctured: false,
+        mesh: null
+      };
+
+      // Chantier 121 : Projecteurs Industriels Orientables & Vulnérabilité Photophobique
+      this.industrialSearchlights = [
+        { id: 'spot_1', name: 'Projecteur Halogène Passerelle Nord', x: -16, z: 24, angle: 0, speed: 0.7, sweepRange: 1.35, baseAngle: 0, range: 18.0, isBroken: false, mesh: null },
+        { id: 'spot_2', name: 'Projecteur Halogène Pont Fonderie Sud', x: 26, z: 16, angle: Math.PI, speed: -0.6, sweepRange: 1.25, baseAngle: Math.PI, range: 20.0, isBroken: false, mesh: null }
+      ];
+
+      // Chantier 122 : Ravitaillement Logistique d'Escouade & Caisses de Munitions M41A
+      this.m41aAmmoCrates = [
+        { id: 'ammo_1', name: 'Palette Munitions 10x24mm USCM Est', x: -34, z: 14, ammo: 120, isDestroyed: false, mesh: null },
+        { id: 'ammo_2', name: 'Caisse Munitions Déployée par Sapper Ouest', x: 14, z: -24, ammo: 120, isDestroyed: false, mesh: null }
+      ];
+
+      // Chantier 123 : Cuves Transgéniques Weyland-Yutani & Surtension Bio-Génétique Z-01
+      this.transgenicIncubators = [
+        { id: 'trans_1', name: 'Incubateur Transgénique Z-01 Auriga', x: -18, z: -42, isRuptured: false, mesh: null },
+        { id: 'trans_2', name: 'Cuve Hybridation Génétique Romulus', x: 36, z: 40, isRuptured: false, mesh: null }
+      ];
+
+      // Chantier 125 : Brume de Refroidissement Cryogénique LN2 & Visibilité Zéro-Infrarouge (Alien: Romulus)
+      this.cryoCoolingMistVents = [
+        { id: 'cryo_mist_1', name: 'Buse de Décharge LN2 Laboratoire', x: -24, z: 14, isPunctured: false, mistTimer: 0, mistRadius: 6.5, mesh: null },
+        { id: 'cryo_mist_2', name: 'Soupape Cryo-Coolant Baie Moteurs', x: 18, z: -32, isPunctured: false, mistTimer: 0, mistRadius: 6.5, mesh: null }
+      ];
+
+      // Chantier 126 : Surchauffe de Bobines Magnétiques Mag-Lev & Décharge IEM (Alien: Isolation)
+      this.maglevCoilStations = [
+        { id: 'maglev_1', name: 'Bobine Magnétique Transit Nord', x: -12, z: -38, isDischarged: false, cooldown: 0, mesh: null },
+        { id: 'maglev_2', name: 'Générateur Linéaire Mag-Lev Quai Sud', x: 30, z: 10, isDischarged: false, cooldown: 0, mesh: null }
+      ];
+
+      // Chantier 127 : Nappes de Napalm Persistant au Sol (Aliens 1986 — Lance-flammes M240)
+      this.napalmGroundFires = [];
+
+      // Chantier 129 & Wave 25 : Capsules de Survie EEV Type 37 avec coques 3D visibles
+      this.eevEscapePods = [
+        { id: 'eev_1', name: 'Capsule EEV Type 37 Baie Alpha', x: -36, z: 26, isSabotaged: false, isEjected: false, countdown: 0, occupant: null, mesh: null },
+        { id: 'eev_2', name: 'Capsule EEV Type 37 Passerelle Bêta', x: 34, z: -28, isSabotaged: false, isEjected: false, countdown: 0, occupant: null, mesh: null }
+      ];
+      this.eevEscapePods.forEach((pod) => {
+        const podMesh = window.HiveModelFactory?.createEEVEscapePod?.();
+        if (podMesh) {
+          podMesh.position.set(pod.x, 0, pod.z);
+          rendererEngine.propsGroup.add(podMesh);
+          pod.mesh = podMesh;
+        }
+      });
+
+      // Wave 25/26/27 : Véhicules In-Lore 1:1 stationnés dans MNEMOSYNE avec collisions AABB et sabotages tactiques
+      this.stationedVehicles = [];
+      const registerStationedVehicle = (id, name, mesh, x, z, rotY, hx, hz, codexIds, toast, log, narrator, transmission, damage, radius, color) => {
+        if (mesh) {
+          mesh.position.set(x, 0, z);
+          if (rotY) mesh.rotation.y = rotY;
+          rendererEngine.propsGroup.add(mesh);
+        }
+        const veh = { id, name, x, z, hx, hz, mesh, isSabotaged: false, codexIds, toast, log, narrator, transmission, damage, radius, color };
+        this.stationedVehicles.push(veh);
+        this.colliders.push({ minX: x - hx, maxX: x + hx, minZ: z - hz, maxZ: z + hz, isStationedVehicle: true, vehicleRef: veh });
+        return veh;
+      };
+      this.cheyenneDropship = registerStationedVehicle(
+        'cheyenne_dropship', 'Navette Tactique UD-4L Cheyenne USCM', window.HiveModelFactory?.createUD4LCheyenne?.(),
+        54, -52, -Math.PI * 0.25, 2.4, 2.4, ['codex_ud4l_cheyenne', 'codex_f44aa_storm_rifle'],
+        'UD-4L CHEYENNE SABOTÉE : Explosion des pods roquettes VTOL (-140 Zone) !',
+        '[UD-4L CHEYENNE] Rupture des nacelles lance-missiles et court-circuit avionique.',
+        'PILOTE FERRO // UD-4L', '« Spécimen dans la soute avionique ! Perte des pods roquettes de la Cheyenne ! »',
+        140, 7.5, 0xf97316
+      );
+      this.sevastopolTransitCar = registerStationedVehicle(
+        'sevastopol_transit_car', 'Rame Mag-Lev de Transit Seegson', window.HiveModelFactory?.createSevastopolTransitCar?.(),
+        -56, 5, 0, 1.6, 3.2, ['codex_echo12_tug'],
+        'RAME TRANSIT SEEGSON COURT-CIRCUITÉE : Arc 750V sur le rail magnétique (-95 & Choc) !',
+        '[TRANSIT SEEGSON] Court-circuit haute tension sur le rail Mag-Lev de la rame.',
+        'TERMINAL TRANSIT SEEGSON', '« Alerte réseau : perte de confinement électrique sur la ligne de transit principale. »',
+        95, 6.5, 0x38bdf8
+      );
+      this.parkedPowerLoader = registerStationedVehicle(
+        'parked_power_loader', 'Exosquelette Caterpillar P-5000 en Maintenance', window.HiveModelFactory?.createPowerLoader?.(),
+        48, -14, Math.PI * 0.5, 1.3, 1.3, ['journal_dockyard_p5000'],
+        'CATERPILLAR P-5000 ÉVENTRÉ : Rupture hydraulique haute pression & chute du mât (-110) !',
+        '[P-5000 LOADER] Flexibles hydrauliques sectionnés ; effondrement des pinces de levage.',
+        'PALIMPSESTE', '« Exosquelette de manutention P-5000 hors service en baie cargo. »',
+        110, 5.5, 0xf59e0b
+      );
+      this.daihotaiTractor = registerStationedVehicle(
+        'daihotai_tractor', 'Tracteur Orbital 6x6 Daihotai (Hadley)', window.HiveModelFactory?.createDaihotaiTractor?.(),
+        -46, -12, Math.PI * 0.15, 1.5, 2.5, ['codex_daihotai_tractor'],
+        'TRACTEUR DAIHOTAI EN SURPRESSION : Explosion de la pile hydrogène & écran de vapeur (-120) !',
+        '[TRACTEUR DAIHOTAI] Éclatement de la pile à combustible hydrogène du tracteur 6x6.',
+        'CAPITAINE VANCE // KAPPA', '« Le tracteur Daihotai vient d’exploser dans la coursive Ouest ! Visibilité nulle ! »',
+        120, 6.8, 0xf97316
+      );
+      this.weylandCargoLoader = registerStationedVehicle(
+        'weyland_cargo_loader', 'Chargeur Logistique Lourd Weyland-Yutani', window.HiveModelFactory?.createWeylandCargoLoader?.(),
+        36, 14, -Math.PI * 0.35, 1.4, 2.0, ['codex_upp_factions'],
+        'CHARGEUR WEYLAND DÉSENGAGÉ : Largage magnétique du conteneur de fret (-115) !',
+        '[CARGO LOADER] Déverrouillage brutal du mât magnétique Weyland.',
+        'PALIMPSESTE', '« Chute de charge lourde détectée dans l’entrepôt logistique Sud-Est. »',
+        115, 5.8, 0xeab308
+      );
+      this.echo12SalvageTug = registerStationedVehicle(
+        'echo12_salvage_tug', 'Remorqueur Orbital de Récupération ÉCHO-12', window.HiveModelFactory?.createEcho12SalvageTug?.(),
+        -62, -32, Math.PI * 0.2, 1.8, 3.0, ['codex_echo12_tug', 'codex_seegson_cargo_tug'],
+        'REMORQUEUR ÉCHO-12 PURGÉ : Décharge plasma des tuyères ombilicales (-135) !',
+        '[ÉCHO-12 TUG] Purge violente du collecteur plasma du remorqueur orbital.',
+        'DR IMANI KADE // ARCHIVE', '« Les conduites plasma d’ÉCHO-12 cèdent… c’est de cette soute que tout est parti. »',
+        135, 7.0, 0x38bdf8
+      );
+      this.seegsonCargoTug = registerStationedVehicle(
+        'seegson_cargo_tug', 'Chariot Autonome de Manutention Seegson', window.HiveModelFactory?.createSeegsonCargoTug?.(),
+        -28, 22, -Math.PI * 0.15, 1.1, 1.7, ['codex_seegson_cargo_tug'],
+        'CHARIOT AUTONOME SEEGSON SURCHARGÉ : Emballement de la batterie plasma (-100 & Choc) !',
+        '[SEEGSON TUG] Explosion de l’accumulateur lithium-plasma du chariot autonome.',
+        'TERMINAL APOLLO // SEEGSON', '« Anomalie matérielle : unité de manutention autonome détruite en secteur Sud. »',
+        100, 6.0, 0xfacc15
+      );
+
       // Chantier 49 : Éventration de Planchers & Grilles de Sol (Aliens 1986 / Alien 3)
       this.subfloorGrates = [
         { id: 'grate_1', x: -12, z: 8, mesh: null },
@@ -9793,14 +12727,14 @@
       // Chantier 52 : Faux Échos Acoustiques sur le Radar M314 (Aliens 1986 / Isolation)
       this.falseEchoes = [];
 
-      // Chantier 54 : Conduits de Vapeur & Vannes de Décharge Thermique (Alien 1979 / Aliens 1986)
-      this.steamVents = [
-        { id: 'steam_1', x: -16, z: -10, mesh: null, isRuptured: false, timer: 0 },
-        { id: 'steam_2', x: 22, z: 12, mesh: null, isRuptured: false, timer: 0 },
-        { id: 'steam_3', x: 8, z: -28, mesh: null, isRuptured: false, timer: 0 },
-        { id: 'steam_4', x: 34, z: 28, mesh: null, isRuptured: false, timer: 0 }
+      // Chantier 54 & Wave 25 : Fusion des conduits de vapeur (ne plus écraser les 6 bouches initiales)
+      const extraSteamVents = [
+        { id: 'steam_1', x: -16, z: -10, mesh: null, isRuptured: false, timer: 2.0 },
+        { id: 'steam_2', x: 22, z: 12, mesh: null, isRuptured: false, timer: 3.5 },
+        { id: 'steam_3', x: 8, z: -28, mesh: null, isRuptured: false, timer: 4.5 },
+        { id: 'steam_4', x: 34, z: 28, mesh: null, isRuptured: false, timer: 5.5 }
       ];
-      this.steamVents.forEach((vent) => {
+      extraSteamVents.forEach((vent) => {
         const mesh = window.HiveModelFactory?.createSteamPipeSystem?.();
         if (mesh) {
           mesh.position.set(vent.x, 0, vent.z);
@@ -9808,6 +12742,7 @@
           vent.mesh = mesh;
         }
       });
+      this.steamVents = [...(this.steamVents || []), ...extraSteamVents];
 
       // Chantier 55 : Navette de Sauvetage Narcissus Weyland-Yutani amarrée au quai (Alien 1979)
       this.narcissusDocked = {
@@ -10003,8 +12938,8 @@
           fs.mesh = mesh;
         }
         this.colliders.push({
-          minX: fs.x - 1.2, maxX: fs.x + 1.2,
-          minZ: fs.z - 1.2, maxZ: fs.z + 1.2,
+          minX: fs.x - 0.75, maxX: fs.x + 0.75,
+          minZ: fs.z - 0.75, maxZ: fs.z + 0.75,
           isFlamerSentry: true,
           sentryRef: fs
         });
@@ -10131,7 +13066,7 @@
 
       // Chantier 100 : Système M.U.T.H.U.R. 6000 & Interface Terminaux Rétro-Futuriste CRT Orale (Alien 1979 / Romulus)
       this.muthurTerminals = [
-        { id: 'muthur_1', name: 'Terminal Sécurisé M.U.T.H.U.R. 6000', x: -20, z: -25, isAccessed: false, cooldown: 0, mesh: null }
+        { id: 'muthur_1', name: 'Terminal Sécurisé PALIMPSESTE / M.U.T.H.U.R. 6000', x: -10, z: -20, isAccessed: false, cooldown: 0, mesh: null }
       ];
       this.muthurTerminals.forEach((mt) => {
         const mesh = window.HiveModelFactory?.createMuthurTerminal?.();
@@ -10463,9 +13398,10 @@
           rendererEngine.propsGroup.add(mesh);
           apc.mesh = mesh;
         }
+        // Canon M577 APC 1:1 collider parity: 8.5m long (Z), 3.4m wide (X)
         this.colliders.push({
-          minX: apc.x - 3.2, maxX: apc.x + 3.2,
-          minZ: apc.z - 2.0, maxZ: apc.z + 2.0,
+          minX: apc.x - 1.7, maxX: apc.x + 1.7,
+          minZ: apc.z - 4.25, maxZ: apc.z + 4.25,
           isM577APC: true,
           apcRef: apc
         });
@@ -11627,7 +14563,7 @@
 
       // Chantier 236 : USCM Armory & Fortified Munitions Bunker (Aliens: Dark Descent)
       this.uscmMunitionsBunkers = [
-        { id: 'uscm_bunker_1', name: "Bunker Fortifié de Munitions USCM", x: -15, z: -60, isBreached: false, ammoStock: 10, mesh: null }
+        { id: 'uscm_bunker_1', name: "Bunker Fortifié de Munitions USCM", x: -22, z: -60, isBreached: false, ammoStock: 10, mesh: null }
       ];
       this.uscmMunitionsBunkers.forEach((b) => {
         const mesh = window.HiveModelFactory?.createUscmMunitionsBunker?.();
@@ -11655,7 +14591,7 @@
 
       // Chantier 238 : Hive Central Bio-Spire Catwalk Anchor (Aliens 1986 / AvP)
       this.hiveBioSpires = [
-        { id: 'bio_spire_1', name: "Flèche Centrale de Bio-Résine Organique", x: 0, z: -35, mesh: null }
+        { id: 'bio_spire_1', name: "Flèche Centrale de Bio-Résine Organique", x: 38, z: 42, mesh: null }
       ];
       this.hiveBioSpires.forEach((sp) => {
         const mesh = window.HiveModelFactory?.createHiveBioSpire?.();
@@ -11695,11 +14631,15 @@
         this.colliders.push({ minX: lc.x - 2.9, maxX: lc.x + 2.9, minZ: lc.z - 1.2, maxZ: lc.z + 1.2, isLeadChannel: true, channelRef: lc });
       });
 
-      // Audit QA #69 : Grilles de Sol Destructibles & Embuscade Verticale
+      // Audit QA #69 & Wave 26 : Grilles de Sol Destructibles & Embuscade Verticale (7 nœuds couvrant toute la station)
       this.grateAmbushNodes = [
         { id: 'grate_ambush_1', name: 'Grille Caillebotis Sol Puisard Nord', x: -25, z: 0, isShattered: false },
         { id: 'grate_ambush_2', name: 'Grille Caillebotis Sol Couloir Sud', x: 10, z: 30, isShattered: false },
-        { id: 'grate_ambush_3', name: 'Grille Caillebotis Sol Entrée Armurerie', x: -15, z: -15, isShattered: false }
+        { id: 'grate_ambush_3', name: 'Grille Caillebotis Sol Entrée Armurerie', x: -15, z: -15, isShattered: false },
+        { id: 'grate_ambush_4', name: 'Grille Caillebotis Sol Baie Cryo-Médicale', x: -34, z: -42, isShattered: false },
+        { id: 'grate_ambush_5', name: 'Grille Caillebotis Sol Armurerie Est', x: 34, z: -42, isShattered: false },
+        { id: 'grate_ambush_6', name: 'Grille Caillebotis Sol Réacteur Sud-Ouest', x: -34, z: 42, isShattered: false },
+        { id: 'grate_ambush_7', name: 'Grille Caillebotis Sol Nurserie Sud-Est', x: 34, z: 42, isShattered: false }
       ];
 
       // Audit QA #67 : Ombres Portées Procédurales de Caillebotis
@@ -13155,6 +16095,9 @@
         { id: 'fiorina_foundry_quench_weir_1', factory: 'createFiorinaFoundryQuenchWeir', name: 'Déversoir Trop-Plein Cuve Trempe Fiorina 161', x: -18, z: 92, hx: 1.1, hz: 0.8, radius: 8.5, damage: 250, color: 0xf97316, label: 'DÉBORDEMENT DÉVERSOIR CUVE FIORINA (CAP 300 PROPS)', toast: 'SEUIL DÉVERSANT OBSTRUÉ : Vague de boues de plomb et vapeur d\'eau brûlante !', log: '[QUENCH WEIR - CAP 300 PROPS] Rupture d\'évacuation du trop-plein de trempe Fiorina.', fx: { type: 'sawtooth', f0: 460, f1: 55, dur: 1.25, cutoff: 2100, vol: 0.76 }, anim: 'quench_effluent_steam_layer', slag: true }
       ];
       [...wave31Defs, ...wave32Defs, ...wave33Defs, ...wave34Defs, ...wave35Defs, ...wave36Defs, ...wave37Defs, ...wave38Defs, ...wave39Defs, ...wave40Defs, ...wave41Defs, ...wave42Defs, ...wave43Defs, ...wave44Defs, ...wave45Defs, ...wave46Defs, ...wave47Defs, ...wave48Defs, ...wave49Defs, ...wave50Defs, ...wave51Defs, ...wave52Defs, ...wave53Defs, ...wave54Defs, ...wave55Defs, ...wave56Defs, ...wave57Defs, ...wave58Defs, ...wave59Defs, ...wave60Defs].forEach((def) => {
+        // Wave 26 : Verrouillage périmétrique (clamp ±71m) pour qu'aucun prop industriel ne soit généré hors des murs extérieurs (±75m)
+        def.x = Math.max(-71, Math.min(71, def.x));
+        def.z = Math.max(-71, Math.min(71, def.z));
         const prop = Object.assign({ isTriggered: false, resetTimer: 0, mesh: null }, def);
         const mesh = window.HiveModelFactory?.[def.factory]?.();
         if (mesh) {
@@ -13164,6 +16107,120 @@
         }
         this.colliders.push({ minX: def.x - def.hx, maxX: def.x + def.hx, minZ: def.z - def.hz, maxZ: def.z + def.hz, isWave31Prop: true, propRef: prop });
         this.wave31Props.push(prop);
+      });
+      this.syncPropsToStage(window.gameInstance?.currentStageIndex || 1);
+    }
+
+    getPropMinStage(prop, col) {
+      if (!prop) return 1;
+      if (typeof prop.minStage === 'number') return prop.minStage;
+      const id = String(prop.id || prop.name || '').toLowerCase();
+      const x = prop.x ?? col?.minX ?? 0;
+      const z = prop.z ?? col?.minZ ?? 0;
+
+      // Phase 1 : Laboratoire Médical & Cryogénique (Incubateur Ovomorphe)
+      if (
+        id.includes('cryo_sleep') || id.includes('cryopod') || id.includes('biomonitor') ||
+        id.includes('autodoc') || id.includes('stasis_pod') || id.includes('transgenic_incubator') ||
+        id.includes('specimen_decanter') || id.includes('decanter') || id.includes('centrifuge_specimen') ||
+        id.includes('specimen_rack') || id.includes('surgical') || id.includes('umbilical_reel') ||
+        (id.includes('cryo') && x < 0 && z < 0)
+      ) {
+        return 1;
+      }
+
+      // Phase 2 : Réseau de drainage, Vannes sous-pont & Conduits de ventilation (Facehugger)
+      if (
+        id.includes('subdeck') || id.includes('coolant_pipe') || id.includes('drainage') ||
+        id.includes('culvert') || id.includes('scrubber') || id.includes('vent_duct') ||
+        id.includes('duct_splitter') || id.includes('plenum') || id.includes('frost_purge') ||
+        id.includes('decon_shower') || id.includes('hepa') || id.includes('expansion_bellows') ||
+        id.includes('carbon_bed') || id.includes('filter_skid') || id.includes('airlock') ||
+        id.includes('brine_evaporator')
+      ) {
+        return 2;
+      }
+
+      // Phase 3 : Coursives de quarantaine, transit monorail, consignes de sécurité Seegson (Chestburster)
+      if (
+        id.includes('security_lockbox') || id.includes('transit_rail') || id.includes('battery_bank') ||
+        id.includes('monorail') || id.includes('hoist') || id.includes('ether_anesthesia') ||
+        id.includes('delousing') || id.includes('pager_rack') || id.includes('vocoder') ||
+        id.includes('wheel_lift') || id.includes('steam_kettle') || id.includes('shutter_winch') ||
+        id.includes('meat_hook') || id.includes('electrolyte_cart') || id.includes('hydro_dosing') ||
+        id.includes('skin_molding') || id.includes('seismic_fault')
+      ) {
+        return 3;
+      }
+
+      // Phase 4 : Armurerie USCM, Serveurs APOLLO, Baies de télécoms & Réacteur primaire (Drone / Guerrier)
+      if (
+        id.includes('uscm') || id.includes('m41a') || id.includes('m577') || id.includes('ordnance') ||
+        id.includes('ammo') || id.includes('turret') || id.includes('apollo') || id.includes('plasma') ||
+        id.includes('hyperdrive') || id.includes('field_coil') || id.includes('dt_injector') ||
+        id.includes('flux_damper') || id.includes('muthur') || id.includes('klystron') ||
+        id.includes('waveguide') || id.includes('halon') || id.includes('smoke_discharger') ||
+        id.includes('perimeter_sensor') || id.includes('barometer') || id.includes('floodlight') ||
+        id.includes('joe_recond') || id.includes('android_limb')
+      ) {
+        return 4;
+      }
+
+      // Phase 5 : Fonderie lourde Fiorina 161, Scories en fusion, Puits géothermiques, Hangar Dropship & Processeur ATP (Reine / Conquête RTS)
+      if (
+        id.includes('foundry') || id.includes('smelter') || id.includes('slag') || id.includes('ladle') ||
+        id.includes('kiln') || id.includes('baler') || id.includes('crane_cab') || id.includes('quench') ||
+        id.includes('ingot') || id.includes('pig_iron') || id.includes('windbelt') || id.includes('tuyere') ||
+        id.includes('dropship') || id.includes('ud4l') || id.includes('cheyenne') || id.includes('scaffold') ||
+        id.includes('geothermal') || id.includes('wellhead') || id.includes('atp_') || id.includes('washdown') ||
+        id.includes('preheat') || id.includes('coal_pulverizer') || id.includes('ovipositor') || id.includes('black_goo')
+      ) {
+        return 5;
+      }
+
+      return 4;
+    }
+
+    syncPropsToStage(stageIndex) {
+      this.currentStageIndex = stageIndex;
+
+      // 1. Mise à jour de tous les colliders et de leurs props associés
+      for (const col of this.colliders) {
+        const prop = col.propRef || col.hoistRef || col.batteryRef || col.basketRef || col.centrifugeRef || col.manifoldRef || col.scannerRef || col.turboRef || col.sledRef || col.trayRef || col.tuyereRef || col.dispenserRef || col.stationRef || col.tokamakRef || col.pipeRef || col.consoleRef || col.sarcophagusRef || col.chamberRef || col.furnaceRef || col.termRef || col.vaultRef || col.cartRef || col.extRef || col.mineRef || col.ventRef || col.wallRef || col.hatchRef || col.flumeRef || col.pistonRef || col.domeRef || col.gantryRef || col.boothRef || col.rackRef || col.bunkerRef || col.shutterRef || col.weirRef || col.blowerRef || col.tableRef || col.sluiceRef || col.cageRef || col.carouselRef || col.bufferRef || col.heaterRef || col.intakeRef;
+        if (prop) {
+          const minStage = this.getPropMinStage(prop, col);
+          prop.minStage = minStage;
+          const isActive = minStage <= stageIndex;
+          col.disabled = !isActive;
+          if (prop.mesh) prop.mesh.visible = isActive;
+        }
+      }
+
+      // 2. Synchronisation de la vague 31 à 60 (300 props)
+      (this.wave31Props || []).forEach((prop) => {
+        const minStage = this.getPropMinStage(prop);
+        prop.minStage = minStage;
+        const isActive = minStage <= stageIndex;
+        if (prop.mesh) prop.mesh.visible = isActive;
+      });
+
+      // 3. Synchronisation des vagues 1 à 30 (props industriels spécifiques)
+      const allPropArrays = [
+        this.overheadMonorailHoists, this.emergencyBatteryBanks, this.heavyQuenchBaskets,
+        this.surgicalCryoCentrifuges, this.fuelTransferManifolds, this.baggageInspectionScanners,
+        this.steamTurbogenerators, this.ballisticTestSleds, this.apolloCableTrays,
+        this.blastFurnaceTuyeres, this.coolingBlowers, this.tacticalHoloTables,
+        this.leadDrainageSluices, this.specimenHoldingCages, this.stasisCarousels,
+        this.monorailBufferStops, this.steamSuperheaters, this.uscmWeaponRacks,
+        this.syntheticAssemblyStations, this.furnaceAirIntakes
+      ];
+      allPropArrays.forEach((arr) => {
+        (arr || []).forEach((prop) => {
+          const minStage = this.getPropMinStage(prop);
+          prop.minStage = minStage;
+          const isActive = minStage <= stageIndex;
+          if (prop.mesh) prop.mesh.visible = isActive;
+        });
       });
     }
 
@@ -13231,10 +16288,14 @@
       if (door.weldHp <= 0) {
         door.isWelded = false;
         door.weldHp = 0;
+        const weldSeam = door.mesh?.getObjectByName?.('door_weld_seam');
+        if (weldSeam && weldSeam.parent) weldSeam.parent.remove(weldSeam);
         showToast(`SOUDURES FONDUES PAR L'ACIDE ! ${door.name} peut être forcée avec [J] !`);
         appendSensorLog(`[ACIDE] Soudures plasma de ${door.name} dissoutes par le sang acide.`, 'bio');
         window.HiveSystems?.vfx?.floatingText?.(door.x, 4.2, door.z, 'SOUDURE DISSOUTE !', '#84cc16', true);
       } else {
+        const weldSeam = door.mesh?.getObjectByName?.('door_weld_seam');
+        if (weldSeam?.material) weldSeam.material.opacity = Math.max(0.25, door.weldHp / 100);
         showToast(`Soudures attaquées par l'acide : ${door.weldHp}% restant.`);
       }
       return true;
@@ -13242,9 +16303,18 @@
 
     weldDoor(door, marineName = 'Marine') {
       if (!door || door.isWelded) return false;
-      this.setBlastDoorState(door, false);
+      if (this.setBlastDoorState(door, false) === false) return false;
       door.isWelded = true;
       door.weldHp = 100;
+      if (door.mesh && !door.mesh.getObjectByName?.('door_weld_seam')) {
+        const seam = new THREE.Mesh(
+          new THREE.BoxGeometry(0.18, 3.6, 0.24),
+          new THREE.MeshBasicMaterial({ color: 0xff6b1a, transparent: true, opacity: 0.92 })
+        );
+        seam.name = 'door_weld_seam';
+        seam.position.set(0, 1.8, 0.26);
+        door.mesh.add(seam);
+      }
       audioManager.playWelderSparks?.(door.x, door.z);
       window.HiveSystems?.vfx?.burst?.(door.x, door.z, 0x38bdf8, 20, 0.16, 1.4);
       showToast(`${marineName} A SOUDÉ ${door.name.toUpperCase()} AU CHALUMEAU PLASMA !`);
@@ -13252,12 +16322,55 @@
       return true;
     }
 
-    // Chantier 5 : Le sang acide perce le pont (Alien 1979 — Kane / Ash percent trois ponts).
+    // Chantier 5 & 106 : Le sang acide perce les ponts successifs et ouvre une brèche d'évasion (Alien 1979 / Alien: Resurrection).
     addAcidCorrosion(x, z, radius = 1.8, duration = 12.0) {
-      // Fusionne les impacts rapprochés pour éviter l'accumulation de maillages.
-      const existing = this.acidCorrosions.find((corr) => Math.hypot(corr.x - x, corr.z - z) < corr.radius);
+      // Fusionne les impacts rapprochés et approfondit la perforation des ponts (acidDepth).
+      const existing = this.acidCorrosions.find((corr) => Math.hypot(corr.x - x, corr.z - z) < corr.radius + 0.6);
       if (existing) {
-        existing.timer = Math.max(existing.timer, duration);
+        existing.timer = Math.max(existing.timer, duration + 6.0);
+        existing.acidDepth = (existing.acidDepth || 1) + 1;
+        if (existing.acidDepth >= 2 && !existing.isDeckBreached) {
+          existing.isDeckBreached = true;
+          existing.radius = Math.max(existing.radius, 2.3);
+          existing.timer = Math.max(existing.timer, 45.0);
+          if (existing.mesh) rendererEngine.removeObject(existing.mesh);
+          const breachGroup = new THREE.Group();
+          breachGroup.name = 'acid_breach_hole';
+          const holeDisc = new THREE.Mesh(
+            new THREE.CircleGeometry(existing.radius * 0.78, 22),
+            new THREE.MeshBasicMaterial({ color: 0x020305, side: THREE.DoubleSide })
+          );
+          holeDisc.rotation.x = -Math.PI / 2;
+          holeDisc.position.y = 0.04;
+          const rimRing = new THREE.Mesh(
+            new THREE.RingGeometry(existing.radius * 0.76, existing.radius, 24),
+            new THREE.MeshBasicMaterial({ color: 0x39ff14, transparent: true, opacity: 0.9, side: THREE.DoubleSide })
+          );
+          rimRing.rotation.x = -Math.PI / 2;
+          rimRing.position.y = 0.045;
+          breachGroup.add(holeDisc, rimRing);
+          breachGroup.position.set(existing.x, 0, existing.z);
+          rendererEngine.propsGroup.add(breachGroup);
+          existing.mesh = breachGroup;
+          audioManager.playAcidDeckBurnThrough?.(existing.x, existing.z);
+          audioManager.playAcidSizzle?.();
+          audioManager.playMetalImpact?.(existing.x, existing.z);
+          rendererEngine.addScreenShake?.(0.32, 0.22);
+          window.HiveSystems?.vfx?.burst?.(existing.x, existing.z, 0x39ff14, 32, 0.24, 2.2);
+          window.HiveSystems?.vfx?.ring?.(existing.x, existing.z, 0x84cc16, 3.2);
+          window.HiveSystems?.vfx?.floatingText?.(existing.x, 2.6, existing.z, 'BRÈCHE ACIDE MULTI-PONTS [C : CONDUIT] !', '#39ff14', true);
+          showToast('PERCÉE ACIDE MULTI-PONTS (Alien 1979 / Resurrection) : Le plancher cède ! Brèche ouverte vers les conduits inférieurs [C] !');
+          appendSensorLog(`[ACIDE MOLÉCULAIRE] Blindage de pont dissous en (${Math.round(existing.x)}, ${Math.round(existing.z)}). Accès direct au réseau sous-plancher ouvert.`, 'bio');
+          if (this.vents && !this.vents.some((v) => Math.hypot(v.x - existing.x, v.z - existing.z) < 3.0)) {
+            this.vents.push({
+              id: `acid_breach_${Date.now()}`,
+              name: 'Brèche de Pont Acide (Sous-Pont)',
+              x: existing.x,
+              z: existing.z,
+              isAcidBreach: true
+            });
+          }
+        }
         return;
       }
       if (this.acidCorrosions.length >= 14) {
@@ -13271,7 +16384,7 @@
       mesh.rotation.x = -Math.PI / 2;
       mesh.position.set(x, 0.035, z);
       rendererEngine.propsGroup.add(mesh);
-      this.acidCorrosions.push({ x, z, radius, timer: duration, maxTimer: duration, tick: 0, mesh });
+      this.acidCorrosions.push({ x, z, radius, timer: duration, maxTimer: duration, tick: 0, acidDepth: 1, isDeckBreached: false, mesh });
 
       // Audit QA #64 : Éclaboussures d'Acide Murales Caustiques avec Fumée Persistante
       const nearCollider = (this.colliders || []).find((c) => (
@@ -13280,13 +16393,35 @@
         z >= c.minZ - 2.2 && z <= c.maxZ + 2.2
       ));
       if (nearCollider) {
-        const wallX = (nearCollider.minX + nearCollider.maxX) / 2;
-        const wallZ = (nearCollider.minZ + nearCollider.maxZ) / 2;
+        const clampedX = Math.max(nearCollider.minX, Math.min(nearCollider.maxX, x));
+        const clampedZ = Math.max(nearCollider.minZ, Math.min(nearCollider.maxZ, z));
+        const dMinX = Math.abs(x - nearCollider.minX);
+        const dMaxX = Math.abs(x - nearCollider.maxX);
+        const dMinZ = Math.abs(z - nearCollider.minZ);
+        const dMaxZ = Math.abs(z - nearCollider.maxZ);
+        const minFace = Math.min(dMinX, dMaxX, dMinZ, dMaxZ);
+        let wallX = clampedX;
+        let wallZ = clampedZ;
+        let wallRotY = 0;
+        if (minFace === dMinX) {
+          wallX = nearCollider.minX - 0.06;
+          wallRotY = Math.PI / 2;
+        } else if (minFace === dMaxX) {
+          wallX = nearCollider.maxX + 0.06;
+          wallRotY = Math.PI / 2;
+        } else if (minFace === dMinZ) {
+          wallZ = nearCollider.minZ - 0.06;
+          wallRotY = 0;
+        } else {
+          wallZ = nearCollider.maxZ + 0.06;
+          wallRotY = 0;
+        }
         const wallMesh = new THREE.Mesh(
           new THREE.PlaneGeometry(0.75, 1.8),
           new THREE.MeshBasicMaterial({ color: 0x39ff14, transparent: true, opacity: 0.85, side: THREE.DoubleSide })
         );
         wallMesh.position.set(wallX, 1.2, wallZ);
+        wallMesh.rotation.y = wallRotY;
         rendererEngine.propsGroup.add(wallMesh);
         audioManager.playAcidSizzle?.();
         window.HiveSystems?.vfx?.burst?.(wallX, wallZ, 0x39ff14, 18, 0.2, 1.5);
@@ -13294,18 +16429,47 @@
       }
     }
 
-    // Chantier 15 : Dépressurisation et bris du caisson d'hypersommeil cryogénique
+    // Chantier 15 : Dépressurisation et bris du caisson d'hypersommeil cryogénique (Alien 1979 / Aliens 1986)
     shatterCryoPod(pod, instigator = null) {
       if (!pod || pod.isBroken) return false;
       pod.isBroken = true;
-      audioManager.playGlassShatter(pod.x, pod.z);
-      audioManager.playCryoVent(pod.x, pod.z);
-      rendererEngine.addScreenShake?.(0.32, 0.2);
+
+      // 1. Audio procédural 1:1 de bris et réveil cryogénique
+      audioManager.playCryoPodGlassCrack?.(pod.x, pod.z);
+      audioManager.playCryoVentHiss?.(pod.x, pod.z);
+      audioManager.playStasisAwakeningGasp?.(pod.x, pod.z);
+      audioManager.playGlassShatter?.(pod.x, pod.z);
+      audioManager.playCryoFrostCrackle?.(pod.x, pod.z);
+
+      // 2. Feedback VFX : dispersion d'éclats de verre, fumée d'azote blanc-bleuté et flaque cryogénique
+      rendererEngine.addScreenShake?.(0.36, 0.22);
+      rendererEngine.addFloorFluidDecal?.(pod.x, pod.z, 3.2, 0x93c5fd, 35);
+      window.HiveSystems?.vfx?.cryoVaporPlume?.(pod.x, 1.2, pod.z, 16);
+      window.HiveSystems?.vfx?.cryoFrostFlash?.(pod.x, pod.z, 3.8);
       window.HiveSystems?.vfx?.spawnSteamCloud?.(pod.x, 1.2, pod.z, 4.5);
-      window.HiveSystems?.vfx?.burst?.(pod.x, pod.z, 0x38bdf8, 22, 0.16, 1.8);
-      window.HiveSystems?.vfx?.floatingText?.(pod.x, 3.2, pod.z, 'GEL CRYOGÉNIQUE (-180°C)', '#38bdf8', true);
+      window.HiveSystems?.vfx?.burst?.(pod.x, pod.z, 0xe0f2fe, 32, 0.18, 2.0);
+      window.HiveSystems?.vfx?.burst?.(pod.x, pod.z, 0x38bdf8, 26, 0.16, 1.8);
+      window.HiveSystems?.vfx?.floatingText?.(pod.x, 3.2, pod.z, 'CHOC CRYOGÉNIQUE (-180°C)', '#93c5fd', true);
       showToast(`CAISSON DÉPRESSURISÉ ! ${pod.name} fracturé ! Vapeurs d'azote liquide libérées.`);
       appendSensorLog(`[CRYO-STASE] Rupture d'étanchéité sur ${pod.name}. Décharge d'azote liquide sous pression.`, 'alert');
+
+      // 3. Modification géométrique 3D du mesh
+      if (pod.mesh) {
+        const lid = pod.mesh.getObjectByName?.('cryo_glass_lid');
+        if (lid) {
+          lid.rotation.x = -0.65;
+          lid.position.y += 0.35;
+        }
+        const pLeft = pod.mesh.getObjectByName?.('cryo_piston_left');
+        if (pLeft) pLeft.rotation.x = -0.45;
+        const pRight = pod.mesh.getObjectByName?.('cryo_piston_right');
+        if (pRight) pRight.rotation.x = -0.45;
+        const led = pod.mesh.getObjectByName?.('cryo_status_led');
+        if (led && led.material) {
+          led.material.color?.setHex?.(0xef4444);
+          led.material.emissive?.setHex?.(0xdc2626);
+        }
+      }
 
       // Risque d'hypothermie pour toute entité dans un rayon de 4.2m
       const entities = [playerCreature, ...(window.gameInstance?.humans || []), ...(window.gameInstance?.currentStage?.rtsUnits || [])];
@@ -13314,22 +16478,26 @@
         const dist = Math.hypot(ent.x - pod.x, ent.z - pod.z);
         if (dist <= 4.2) {
           ent.takeDamage?.(14);
-          if (ent.staggerTimer !== undefined) ent.staggerTimer = 1.2;
+          if (ent.staggerTimer !== undefined) ent.staggerTimer = 3.5;
+          if (ent.speedMultiplier !== undefined) ent.speedMultiplier = 0.5;
           window.HiveSystems?.vfx?.floatingText?.(ent.x, 2.5, ent.z, '-14 HYPOTHERMIE', '#38bdf8', false);
         }
       });
 
-      // Libération de l'occupant en stase comme hôte viable
+      // Libération de l'occupant en stase comme hôte viable avec état d'hypothermie
       if (window.gameInstance && window.gameInstance.humans) {
         const hostId = 300 + Math.floor(Math.random() * 50);
         const host = new HumanAI(hostId, 'scientist', pod.x, pod.z + 1.2, pod.sleeper);
         host.hp = 65;
         host.maxHp = 65;
-        host.staggerTimer = 2.5;
+        host.stress = 100;
+        host.staggerTimer = 3.5;
+        host.speedMultiplier = 0.5;
+        host.isHypothermic = true;
         host.createMesh();
         window.gameInstance.humans.push(host);
-        showToast(`HÔTE VIABLE LIBÉRÉ : ${pod.sleeper} titube hors du caisson !`);
-        appendSensorLog(`[HÔTE] ${pod.sleeper} extrait de cryo-stase. Métabolisme chaud rétabli.`, 'bio');
+        showToast(`HÔTE VIABLE LIBÉRÉ : ${pod.sleeper} titube en état de choc cryogénique !`);
+        appendSensorLog(`[HÔTE] ${pod.sleeper} extrait de cryo-stase. Hypothermie sévère et métabolisme léthargique.`, 'bio');
       }
       return true;
     }
@@ -13338,9 +16506,16 @@
     shatterBlackGoo(canister, instigator = null) {
       if (!canister || canister.isBroken) return false;
       canister.isBroken = true;
+      if (canister.mesh) {
+        canister.mesh.rotation.z = 1.35;
+        canister.mesh.position.y = -0.15;
+      }
       audioManager.playGlassShatter(canister.x, canister.z);
+      audioManager.playBlackGooBubble?.(canister.x, canister.z);
       rendererEngine.addScreenShake?.(0.3, 0.18);
+      rendererEngine.addFloorFluidDecal?.(canister.x, canister.z, 2.8, 0x0f051d, 35);
       window.HiveSystems?.vfx?.burst?.(canister.x, canister.z, 0x020617, 34, 0.2, 2.5);
+      window.HiveSystems?.vfx?.burst?.(canister.x, canister.z, 0x581c87, 18, 0.15, 1.8);
       window.HiveSystems?.vfx?.floatingText?.(canister.x, 3.2, canister.z, 'MUTAGÈNE NOIR Z-01 (+25 BIOMASSE)', '#a855f7', true);
       showToast('MUTAGÈNE Z-01 LIBÉRÉ : Nanoparticules pathogènes noires absorbées par la ruche (+25 Biomasse) !');
       appendSensorLog('[PATHOGÈNE Z-01] Fiole de mutagène noir brisée. Hybridation génétique et poussée de biomasse.', 'bio');
@@ -13378,6 +16553,7 @@
     triggerDecompression(duration = 9.0) {
       this.depressurizationTimer = duration;
       audioManager.playBlastDoorHydraulics?.(this.evaAirlock.x, this.evaAirlock.z);
+      audioManager.playAirlockDecompressionHiss?.(this.evaAirlock.x, this.evaAirlock.z);
       showToast('DÉCOMPRESSION DU SAS EVA : l’atmosphère est aspirée vers le vide spatial !');
       appendSensorLog('[SÉCURITÉ ORBITALE] Sas EVA ouvert sur le vide. Dégazage atmosphérique à haute vélocité.', 'alert');
     }
@@ -13437,7 +16613,7 @@
         if (Math.random() < 0.2) window.HiveSystems?.vfx?.spawnSteamCloud?.(sas.x - 4, 1.8, sas.z, 3.2);
       }
 
-      // Corrosion acide : brûlure par impulsions (0,5 s) sans figer les victimes.
+      // Corrosion acide : brûlure par impulsions (0,5 s) et effondrement de pont si percé (Chantier 106).
       for (let i = this.acidCorrosions.length - 1; i >= 0; i--) {
         const corr = this.acidCorrosions[i];
         corr.timer -= safeDelta;
@@ -13448,8 +16624,14 @@
           (window.gameInstance?.humans || []).forEach((h) => {
             if (h.isIncapacitated || h.isCocooned || h.type === 'labrodent') return;
             if (Math.hypot(h.x - corr.x, h.z - corr.z) > corr.radius) return;
-            h.takeDamage?.(8);
-            window.HiveSystems?.vfx?.floatingText?.(h.x, 2.2, h.z, '-8 ACIDE AU SOL', '#39ff14', false);
+            const dmg = corr.isDeckBreached ? 28 : 8;
+            h.takeDamage?.(dmg);
+            if (corr.isDeckBreached) {
+              h.staggerTimer = Math.max(h.staggerTimer || 0, 1.4);
+              window.HiveSystems?.vfx?.floatingText?.(h.x, 2.4, h.z, '-28 BRÈCHE DE PONT ACIDE !', '#39ff14', true);
+            } else {
+              window.HiveSystems?.vfx?.floatingText?.(h.x, 2.2, h.z, '-8 ACIDE AU SOL', '#39ff14', false);
+            }
           });
         }
         if (corr.timer <= 0) {
@@ -13591,13 +16773,14 @@
       this.updateTripwireTraps(safeDelta);
       this.updateCeilingCocoons(safeDelta);
       this.updateDepressurizationAirlock(safeDelta);
+      this.updateAmbientTemperatureSensor(safeDelta);
+      this.updateAtmoCompositionSensor(safeDelta);
       this.updateDeconShower(safeDelta);
       this.updateBisectedAndroid(safeDelta);
       this.updateHalonSystem(safeDelta);
       this.updateEmergencyKlaxons(safeDelta);
       this.updateSelfDestructSystem(safeDelta);
       this.updateSporePods(safeDelta);
-      this.updateSteamVents(safeDelta);
       this.updateFalseEchoes(safeDelta);
       this.updateEMPGrenades(safeDelta);
       this.updateCryoMistZones(safeDelta);
@@ -13740,6 +16923,14 @@
       this.updateProcessingSumpSiphons(safeDelta);
       this.updateMunitionsHeavyPallets(safeDelta);
       this.updateSyntheticRechargeBays(safeDelta);
+      this.updateKappaQuarantineHub(safeDelta);
+      this.updateIndustrialSearchlights(safeDelta);
+      this.updateAmmoCrates(safeDelta);
+      this.updateTransgenicIncubators(safeDelta);
+      this.updateCryoCoolingMist(safeDelta);
+      this.updateMaglevCoilStations(safeDelta);
+      this.updateNapalmGroundFires(safeDelta);
+      this.updateEEVPods(safeDelta);
       this.updateFoundryGantryHoists(safeDelta);
       this.updateWaterPuddleSplashes(safeDelta);
       this.updateNostromoCoolantHatches(safeDelta);
@@ -13953,48 +17144,173 @@
             sj.loreDiscovered = true;
             showToast("RELIQUE DU SPACE JOCKEY : La carcasse de l'Ingénieur résonne du signal Derelict (+Régénération).");
             appendSensorLog("[RELIC 1979] Siège de navigation stellaire fossilisé. Cage thoracique explosée de l'intérieur.", 'bio');
+            window.HiveSystems?.unlockCodex?.(['journal_01', 'palimpseste']);
           }
         }
       }
     }
 
-    // Chantier 23 : Tourelles Automatiques UA 571-C Sentry Guns (Aliens 1986)
+    // Chantier 23 & 96 : Tourelles Automatiques UA 571-C Sentry Guns (Aliens 1986)
     updateSentryTurrets(safeDelta) {
       if (!this.sentryTurrets) return;
       for (const turret of this.sentryTurrets) {
-        if (turret.isDestroyed || turret.ammo <= 0) continue;
+        if (turret.isDestroyed) continue;
         turret.burstCooldown = Math.max(0, turret.burstCooldown - safeDelta);
+        turret.recoil = Math.max(0, (turret.recoil || 0) - safeDelta * 4.8);
+        turret.heat = Math.max(0, (turret.heat || 0) - safeDelta * 18);
+        turret.overheatTimer = Math.max(0, (turret.overheatTimer || 0) - safeDelta);
+        const laserCone = turret.mesh?.getObjectByName('sentry_laser_cone');
 
-        if (playerCreature.isInVent || playerCreature.isCeilingProwling) continue;
-
-        const dist = Math.hypot(playerCreature.x - turret.x, playerCreature.z - turret.z);
-        if (dist > 16.5) continue;
-
-        const targetAngle = Math.atan2(playerCreature.x - turret.x, playerCreature.z - turret.z);
-        const diff = Math.abs((((targetAngle - turret.angle) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
-
-        if (diff <= Math.PI * 0.35 && this.hasLineOfSight(turret.x, turret.z, playerCreature.x, playerCreature.z)) {
-          if (turret.mesh) {
-            const head = turret.mesh.getObjectByName('turret_swivel_head');
-            if (head) head.rotation.y = targetAngle - turret.angle;
-          }
-          if (turret.burstCooldown <= 0) {
-            turret.burstCooldown = 0.22;
-            const rounds = Math.min(turret.ammo, 6);
-            turret.ammo -= rounds;
-            audioManager.playSentryBurst?.(turret.x, turret.z);
-            rendererEngine.addScreenShake?.(0.12, 0.08);
-            window.HiveSystems?.vfx?.burst?.(turret.x, turret.z, 0xf59e0b, 12, 0.1, 0.8);
-            window.HiveSystems?.vfx?.beam?.(turret.x, 0.95, turret.z, playerCreature.x, 1.2, playerCreature.z, 0xef4444);
-
-            playerCreature.takeDamage?.(12, turret);
-            window.HiveSystems?.vfx?.floatingText?.(playerCreature.x, 2.2, playerCreature.z, `-12 MITRAILLEUSE UA 571-C (${turret.ammo})`, '#ef4444', true);
-
-            if (turret.ammo <= 0) {
-              showToast(`${turret.name} : MUNITIONS ÉPUISÉES (000 CART.) ! Clac d'enrayement.`);
-              audioManager.playSyntheticGlitchedVoice?.(turret.x, turret.z);
-              window.HiveSystems?.vfx?.floatingText?.(turret.x, 1.8, turret.z, '000 RDS - EMPTY', '#ef4444', true);
+        // Chantier 96 : Aveuglement optique des tourelles UA 571-C par aspersion d'acide (Aliens 1986)
+        if (turret.isOpticsBlinded) {
+          turret.blindTimer = Math.max(0, (turret.blindTimer || 0) - safeDelta);
+          if (turret.blindTimer <= 0) {
+            turret.isOpticsBlinded = false;
+            window.HiveSystems?.vfx?.floatingText?.(turret.x, 2.0, turret.z, 'RÉALIGNEMENT OPTIQUE UA 571-C !', '#38bdf8', false);
+          } else {
+            if (Math.random() < 0.22) {
+              window.HiveSystems?.vfx?.burst?.(turret.x, turret.z, 0x84cc16, 5, 0.08, 0.5);
             }
+            turret.angle = (turret.angle || 0) + safeDelta * 4.5;
+            const head = turret.swivelHead || turret.mesh?.getObjectByName('turret_swivel_head');
+            if (head) head.rotation.y = turret.angle;
+            if (turret.burstCooldown <= 0 && turret.ammo > 0) {
+              turret.burstCooldown = 0.32;
+              turret.ammo = Math.max(0, turret.ammo - 4);
+              audioManager.playSentryBurst?.(turret.x, turret.z);
+              rendererEngine.addScreenShake?.(0.08, 0.05);
+              window.HiveSystems?.vfx?.burst?.(turret.x, turret.z, 0xf59e0b, 8, 0.08, 0.6);
+              const blindAngle = turret.angle;
+              const blindEndX = turret.x + Math.sin(blindAngle) * 14;
+              const blindEndZ = turret.z + Math.cos(blindAngle) * 14;
+              window.HiveSystems?.vfx?.beam?.(turret.x, 0.95, turret.z, blindEndX, 0.95, blindEndZ, 0xf59e0b);
+              const allTargets = [playerCreature, ...(window.gameInstance?.humans || [])];
+              allTargets.forEach((t) => {
+                if (!t || t.isIncapacitated) return;
+                const distT = Math.hypot(t.x - turret.x, t.z - turret.z);
+                if (distT <= 14) {
+                  const toT = Math.atan2(t.x - turret.x, t.z - turret.z);
+                  const diffT = Math.abs((((toT - blindAngle) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
+                  if (diffT < 0.24) {
+                    t.takeDamage?.(10, turret);
+                    window.HiveSystems?.vfx?.floatingText?.(t.x, 2.2, t.z, '-10 BALLE PERDUE TOURELLE', '#ef4444', true);
+                  }
+                }
+              });
+            }
+            continue;
+          }
+        } else {
+          const acidNearby = (this.acidPools || []).some((p) => Math.hypot(p.x - turret.x, p.z - turret.z) <= 3.2);
+          if (acidNearby) {
+            turret.isOpticsBlinded = true;
+            turret.blindTimer = 12.0;
+            audioManager.playAcidBurn?.(turret.x, turret.z);
+            window.HiveSystems?.vfx?.burst?.(turret.x, turret.z, 0x84cc16, 20, 0.18, 1.4);
+            window.HiveSystems?.vfx?.floatingText?.(turret.x, 2.4, turret.z, 'OPTIQUES CORRODÉES PAR L\'ACIDE !', '#84cc16', true);
+            showToast('TOURELLE AVEUGLÉE : Lentilles UA 571-C aspergées d\'acide ! Tirs erratiques.');
+          }
+        }
+
+        // Recul amorti des canons jumelés
+        const b1 = turret.barrel1 || turret.mesh?.getObjectByName('pulse_barrel_-1') || turret.mesh?.getObjectByName('turret_barrel_1');
+        const b2 = turret.barrel2 || turret.mesh?.getObjectByName('pulse_barrel_1') || turret.mesh?.getObjectByName('turret_barrel_2');
+        if (b1) b1.position.z = -turret.recoil * 0.16;
+        if (b2) b2.position.z = -(turret.recoilAlt || turret.recoil) * 0.16;
+        turret.recoilAlt = Math.max(0, (turret.recoilAlt || 0) - safeDelta * 4.8);
+
+        // Afficheur digital LED dynamique des munitions (Aliens 1986 canon 500 cartouches)
+        const ammoDisplay = turret.mesh?.getObjectByName('digital_ammo_display');
+        if (ammoDisplay && ammoDisplay.material) {
+          if (turret.ammo <= 0) {
+            ammoDisplay.material.color?.setHex?.(0x020617);
+            if (ammoDisplay.material.emissive) ammoDisplay.material.emissive.setHex(Math.sin(performance.now() * 0.015) > 0 ? 0xef4444 : 0x020617);
+          } else if (turret.ammo <= 50) {
+            ammoDisplay.material.color?.setHex?.(0xef4444);
+            if (ammoDisplay.material.emissive) ammoDisplay.material.emissive.setHex(0xef4444);
+          } else if (turret.ammo <= 200) {
+            ammoDisplay.material.color?.setHex?.(0xf59e0b);
+            if (ammoDisplay.material.emissive) ammoDisplay.material.emissive.setHex(0xf59e0b);
+          } else {
+            ammoDisplay.material.color?.setHex?.(0x22c55e);
+            if (ammoDisplay.material.emissive) ammoDisplay.material.emissive.setHex(0x22c55e);
+          }
+        }
+
+        const head = turret.swivelHead || turret.mesh?.getObjectByName('turret_swivel_head');
+        const canTarget = !playerCreature.isInVent && !playerCreature.isCeilingProwling;
+        const dist = Math.hypot(playerCreature.x - turret.x, playerCreature.z - turret.z);
+
+        let isLocked = false;
+        if (canTarget && dist <= 16.5) {
+          const targetAngle = Math.atan2(playerCreature.x - turret.x, playerCreature.z - turret.z);
+          const diff = Math.abs((((targetAngle - turret.angle) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
+          // Cône d'acquisition radar 70 degrés
+          if (diff <= Math.PI * 0.38 && this.hasLineOfSight(turret.x, turret.z, playerCreature.x, playerCreature.z)) {
+            isLocked = true;
+            if (head) head.rotation.y = targetAngle - turret.angle;
+            if (!turret.wasLocked) {
+              turret.wasLocked = true;
+              audioManager.playTurretLock?.(turret.x, turret.z);
+              audioManager.playTurretServoSwivel?.(turret.x, turret.z);
+            }
+            if (turret.burstCooldown <= 0) {
+              if (turret.ammo <= 0) {
+                turret.burstCooldown = 0.65;
+                audioManager.playDryFireClick?.(turret.x, turret.z);
+                window.HiveSystems?.vfx?.floatingText?.(turret.x, 1.85, turret.z, 'CLAC ! 000 RDS', '#ef4444', false);
+              } else if (turret.overheatTimer > 0) {
+                turret.burstCooldown = 0.55;
+                audioManager.playTurretOverheatHiss?.(turret.x, turret.z);
+                window.HiveSystems?.vfx?.barrelHeatSmoke?.(turret.x, 1.05, turret.z, 8);
+                window.HiveSystems?.vfx?.floatingText?.(turret.x, 1.95, turret.z, 'SURCHAUFFE CANONS UA 571-C !', '#f59e0b', false);
+              } else {
+                turret.burstCooldown = 0.22;
+                turret.recoil = 1.0;
+                turret.recoilAlt = 0.8;
+                const rounds = Math.min(turret.ammo, 6);
+                turret.ammo -= rounds;
+                turret.heat = Math.min(100, (turret.heat || 0) + 14);
+                audioManager.playSentryBurst?.(turret.x, turret.z);
+                rendererEngine.addScreenShake?.(0.12, 0.08);
+                window.HiveSystems?.vfx?.burst?.(turret.x, turret.z, 0xf59e0b, 12, 0.1, 0.8);
+                window.HiveSystems?.vfx?.barrelHeatSmoke?.(turret.x, 1.05, turret.z, 6);
+                window.HiveSystems?.vfx?.beam?.(turret.x, 0.95, turret.z, playerCreature.x, 1.2, playerCreature.z, 0xef4444);
+
+                if (turret.heat >= 100) {
+                  turret.overheatTimer = 2.6;
+                  audioManager.playTurretOverheatHiss?.(turret.x, turret.z);
+                  window.HiveSystems?.vfx?.floatingText?.(turret.x, 2.0, turret.z, 'VENTILATION THERMIQUE UA 571-C', '#f59e0b', true);
+                }
+
+                playerCreature.takeDamage?.(12, turret);
+                window.HiveSystems?.vfx?.floatingText?.(playerCreature.x, 2.2, playerCreature.z, `-12 MITRAILLEUSE UA 571-C (${turret.ammo})`, '#ef4444', true);
+
+                if (turret.ammo <= 0) {
+                  showToast(`${turret.name} : MUNITIONS ÉPUISÉES (000 CART.) ! Clac d'enrayement.`);
+                  audioManager.playDryFireClick?.(turret.x, turret.z);
+                  window.HiveSystems?.vfx?.floatingText?.(turret.x, 1.8, turret.z, '000 RDS - EMPTY', '#ef4444', true);
+                }
+              }
+            }
+          }
+        }
+
+        if (laserCone && laserCone.material) {
+          laserCone.visible = !turret.isOpticsBlinded && turret.ammo > 0;
+          if (laserCone.visible) {
+            const coneColor = turret.overheatTimer > 0 ? 0xf59e0b : (isLocked ? 0xef4444 : 0x22c55e);
+            laserCone.material.color?.setHex?.(coneColor);
+            laserCone.material.opacity = isLocked ? 0.22 : 0.11;
+          }
+        }
+
+        if (!isLocked) {
+          turret.wasLocked = false;
+          turret.idleTimer = (turret.idleTimer || 0) + safeDelta * 1.15;
+          if (head) head.rotation.y = Math.sin(turret.idleTimer) * 0.44;
+          if (Math.abs(Math.sin(turret.idleTimer)) < 0.038) {
+            audioManager.playTurretSwivel?.(turret.x, turret.z);
           }
         }
       }
@@ -14096,7 +17412,7 @@
              z >= this.zeroGZone.minZ && z <= this.zeroGZone.maxZ;
     }
 
-    // Chantier 31 : Mise à jour de la zone inondée Sub-Level 3 (Aliens 1986 / Resurrection)
+    // Chantier 31 & 100 : Mise à jour de la zone inondée Sub-Level 3 & Choc Thermique Plomb / Eau Froide (Aliens 1986 / Alien 3)
     updateFloodedZone(safeDelta) {
       if (!this.floodedZone) return;
       const entities = [playerCreature, ...(window.gameInstance?.humans || [])];
@@ -14104,6 +17420,22 @@
         if (!ent || ent.isIncapacitated || ent.isCocooned) return;
         if (this.isInFloodedZone(ent.x, ent.z)) {
           ent.isInWater = true;
+          // Chantier 100 : Choc Thermique Exothermique (Plomb en Fusion + Immersion Eau Froide — Alien 3 Fiorina 161)
+          if (ent.isMoltenLeadCoated) {
+            ent.isMoltenLeadCoated = false;
+            ent.moltenLeadTimer = 0;
+            const shockDmg = ent === playerCreature ? 85 : 240;
+            audioManager.playSteamVentHiss?.(ent.x, ent.z);
+            audioManager.playCryoFreezeShatter?.(ent.x, ent.z);
+            rendererEngine.addScreenShake?.(0.65, 0.45);
+            window.HiveSystems?.vfx?.spawnSteamCloud?.(ent.x, 1.8, ent.z, 5.5);
+            window.HiveSystems?.vfx?.burst?.(ent.x, ent.z, 0xf97316, 45, 0.35, 2.8);
+            window.HiveSystems?.vfx?.burst?.(ent.x, ent.z, 0x38bdf8, 45, 0.35, 2.8);
+            window.HiveSystems?.vfx?.floatingText?.(ent.x, 3.2, ent.z, `CHOC THERMIQUE PLOMB / EAU FROIDE (-${shockDmg}) !`, '#38bdf8', true);
+            showToast('CHOC THERMIQUE EXOTHERMIQUE (ALIEN 3) : Le plomb en fusion refroidi brutalement fait éclater la carapace !');
+            appendSensorLog('[CHOC THERMIQUE] Rupture mécanique par trempe brutale du plomb en fusion dans l\'eau froide.', 'alert');
+            ent.takeDamage?.(shockDmg, null);
+          }
           ent.waterSplashTimer = (ent.waterSplashTimer || 0) - safeDelta;
           if (ent.waterSplashTimer <= 0) {
             ent.waterSplashTimer = 0.55;
@@ -14116,9 +17448,19 @@
       });
     }
 
-    // Chantier 32 : Mise à jour de la gravité zéro & orbes d'acide flottantes (Alien: Romulus)
+    // Chantier 32 & 99 : Mise à jour de la gravité zéro & orbes d'acide flottantes (Alien: Romulus)
+    isZeroGActive(x = null, z = null) {
+      if (this.zeroGZone && this.zeroGZone.active) {
+        if (x !== null && z !== null) return this.isInZeroGZone(x, z);
+        return true;
+      }
+      if ((this.zeroGGenerators || []).some((g) => (g.activeTimer || 0) > 0)) return true;
+      if ((this.gravityInversionChambers || []).some((gc) => gc.isZeroG && (gc.zeroGTimer || 0) > 0)) return true;
+      return false;
+    }
+
     spawnFloatingAcidOrb(x, y, z) {
-      if (!this.zeroGZone || !this.zeroGZone.active) return;
+      if (!this.isZeroGActive(x, z)) return;
       const orbMat = new THREE.MeshStandardMaterial({
         color: 0x39ff14,
         emissive: 0x22c55e,
@@ -14141,12 +17483,13 @@
     }
 
     updateZeroGZone(safeDelta) {
-      if (!this.zeroGZone || !this.zeroGZone.active) return;
-      this.zeroGZone.humTimer -= safeDelta;
-      if (this.zeroGZone.humTimer <= 0) {
-        this.zeroGZone.humTimer = 5.0;
-        if (this.isInZeroGZone(playerCreature.x, playerCreature.z)) {
-          audioManager.playZeroGHum?.(playerCreature.x, playerCreature.z);
+      if (this.zeroGZone && this.zeroGZone.active) {
+        this.zeroGZone.humTimer -= safeDelta;
+        if (this.zeroGZone.humTimer <= 0) {
+          this.zeroGZone.humTimer = 5.0;
+          if (this.isInZeroGZone(playerCreature.x, playerCreature.z)) {
+            audioManager.playZeroGHum?.(playerCreature.x, playerCreature.z);
+          }
         }
       }
 
@@ -14187,30 +17530,50 @@
     updateSecurityCameras(safeDelta) {
       if (!this.securityCameras) return;
       this.securityCameras.forEach((cam) => {
-        if (cam.isDestroyed || !cam.mesh) return;
+        if (!cam.mesh) return;
+        if (cam.isDestroyed) {
+          cam.sparkTimer = (cam.sparkTimer ?? (2 + Math.random() * 3)) - safeDelta;
+          if (cam.sparkTimer <= 0) {
+            cam.sparkTimer = 2.8 + Math.random() * 4.2;
+            window.HiveSystems?.vfx?.electricalJunctionSpark?.(cam.x, 3.5, cam.z, 6);
+          }
+          return;
+        }
         cam.sweep += safeDelta * 0.65;
-        const currentAngle = cam.baseAngle + Math.sin(cam.sweep) * 0.75;
-        cam.mesh.rotation.y = currentAngle;
+        const localPan = Math.sin(cam.sweep) * 0.72;
+        const currentAngle = (cam.wallAngle || 0) + localPan;
 
-        // Cône de vision de 11 mètres, ouverture 45 degrés
+        // Rotation motorisée découplée de la tête pivotante et inclinaison tilt réactive
+        const head = cam.swivelHead || cam.mesh.getObjectByName('camera_swivel_head');
+        if (head) {
+          head.rotation.y = localPan;
+          head.rotation.x = -0.12 + (cam.alertTimer > 0 ? 0.22 : 0.0);
+        }
+
+        // Bruitage subtil de servomoteur pas-à-pas aux inversions de balayage
+        if (Math.abs(Math.cos(cam.sweep)) < 0.038) {
+          audioManager.playCameraServoPan?.(cam.x, cam.z);
+        }
+
+        // Cône de vision de 11 mètres, ouverture 48 degrés
         const dx = playerCreature.x - cam.x;
         const dz = playerCreature.z - cam.z;
         const dist = Math.hypot(dx, dz);
         if (dist <= 11 && !playerCreature.isInVent && !playerCreature.isCeilingProwling) {
           const angleToPlayer = Math.atan2(dx, dz);
           const angleDiff = Math.abs((((angleToPlayer - currentAngle) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
-          if (angleDiff <= 0.45) {
+          if (angleDiff <= 0.48) {
             cam.alertTimer = (cam.alertTimer || 0) + safeDelta;
-            if (cam.alertTimer >= 0.8 && cam.state !== 'alert') {
+            if (cam.alertTimer >= 0.75 && cam.state !== 'alert') {
               cam.state = 'alert';
-              audioManager.playSecurityAlarmBeep?.(cam.x, cam.z);
+              audioManager.playCameraAlertBeep?.(cam.x, cam.z);
               window.HiveSystems?.vfx?.ring?.(cam.x, cam.z, 0xef4444, 9.0);
               showToast(`ALERTE CAMÉRA : ${cam.name} a détecté l'organisme !`);
               window.alarmSystem?.setLevel(Math.max((window.alarmSystem.level || 0), 3));
 
-              // Alerte les patrouilles les plus proches vers la caméra
+              // Convergence tactique de tous les combattants de sécurité vers la caméra
               (window.gameInstance?.humans || []).forEach((h) => {
-                if (['guard', 'marine', 'synthetic'].includes(h.type) && !h.isIncapacitated) {
+                if (h.isCombatant && !h.isIncapacitated) {
                   h.aiState = 'CHASE';
                   h.targetPos = { x: cam.x, z: cam.z };
                 }
@@ -14221,7 +17584,184 @@
             if (cam.alertTimer <= 0) cam.state = 'idle';
           }
         }
+
+        // VFX diégétique volumétrique : Cône semi-transparent vert -> ambre -> rouge clignotant
+        const cone = cam.fovCone || cam.mesh.getObjectByName('camera_fov_cone');
+        const led = cam.sensorMesh || cam.mesh.getObjectByName('camera_starlight_sensor');
+        if (cone && cone.material) {
+          if (cam.state === 'alert') {
+            cone.material.color.setHex(0xef4444);
+            cone.material.opacity = 0.22 + Math.sin(cam.sweep * 8) * 0.1;
+            if (led?.material) { led.material.color.setHex(0xef4444); led.material.emissive?.setHex(0xef4444); }
+          } else if (cam.alertTimer > 0) {
+            cone.material.color.setHex(0xf59e0b);
+            cone.material.opacity = 0.13 + (cam.alertTimer / 0.75) * 0.08;
+            if (led?.material) { led.material.color.setHex(0xf59e0b); led.material.emissive?.setHex(0xf59e0b); }
+          } else {
+            cone.material.color.setHex(0x22c55e);
+            cone.material.opacity = 0.065 + Math.sin(cam.sweep * 2) * 0.025;
+            if (led?.material) { led.material.color.setHex(0x22c55e); led.material.emissive?.setHex(0x22c55e); }
+          }
+        }
       });
+    }
+
+    // Mission Wave 10 : Sabotage Diégétique de Caméras de Surveillance (Alien: Isolation / Romulus)
+    destroySecurityCamera(cam, instigator = null, method = 'impact') {
+      if (!cam || cam.isDestroyed) return false;
+      cam.isDestroyed = true;
+      cam.state = 'destroyed';
+      cam.alertTimer = 0;
+
+      // Affaissement physique motorisé de la tête et extinction du cône
+      const head = cam.swivelHead || cam.mesh?.getObjectByName('camera_swivel_head');
+      if (head) {
+        head.rotation.x = 0.85;
+        head.rotation.z = (Math.random() - 0.5) * 0.45;
+      }
+      const fovCone = cam.fovCone || cam.mesh?.getObjectByName('camera_fov_cone');
+      if (fovCone) {
+        fovCone.visible = false;
+      }
+      const sensor = cam.sensorMesh || cam.mesh?.getObjectByName('camera_starlight_sensor');
+      if (sensor?.material) {
+        sensor.material.color?.setHex(0x18181b);
+        sensor.material.emissive?.setHex(0x000000);
+      }
+
+      // Audio, decals de projection et VFX selon le vecteur de destruction
+      if (method === 'acid') {
+        audioManager.playAcidSizzle?.(cam.x, cam.z);
+        audioManager.playGlassShatter?.(cam.x, cam.z);
+        audioManager.playCameraDestroyCrunch?.(cam.x, cam.z);
+        window.HiveSystems?.vfx?.burst?.(cam.x, cam.z, 0x84cc16, 26, 0.22, 3.8);
+        rendererEngine.addFloorFluidDecal?.(cam.x, cam.z, 2.2, 0x84cc16, 30);
+        window.HiveSystems?.vfx?.floatingText?.(cam.x, 3.8, cam.z, 'CAMÉRA DISSOUTE PAR L’ACIDE', '#84cc16', true);
+        appendSensorLog(`[SABOTAGE ACIDE] ${cam.name} liquéfiée par le jet d'acide moléculaire.`, 'combat');
+      } else if (method === 'hack') {
+        audioManager.playHighFrequencyElectricArc?.(cam.x, cam.z);
+        window.HiveSystems?.vfx?.burst?.(cam.x, cam.z, 0x38bdf8, 16, 0.15, 3.8);
+        window.HiveSystems?.vfx?.floatingText?.(cam.x, 3.8, cam.z, 'COURT-CIRCUIT CYBERNÉTIQUE', '#38bdf8', true);
+        appendSensorLog(`[HACK SYSTÈME] ${cam.name} neutralisée via dérivation Seegson.`, 'stealth');
+      } else {
+        // Impact mêlée, queue barbelée ou souffle de détonation
+        audioManager.playCameraDestroyCrunch?.(cam.x, cam.z);
+        audioManager.playGlassShatter?.(cam.x, cam.z);
+        audioManager.playHighFrequencyElectricArc?.(cam.x, cam.z);
+        // Étincelles bleutées et dorées (Alien: Isolation / Romulus)
+        window.HiveSystems?.vfx?.burst?.(cam.x, cam.z, 0xfbbf24, 26, 0.25, 3.8);
+        window.HiveSystems?.vfx?.burst?.(cam.x, cam.z, 0x38bdf8, 22, 0.22, 3.8);
+        window.HiveSystems?.vfx?.ring?.(cam.x, cam.z, 0x38bdf8, 2.8);
+        window.HiveSystems?.vfx?.floatingText?.(cam.x, 3.8, cam.z, 'CAMÉRA PULVÉRISÉE [ANGLE MORT CRÉÉ]', '#38bdf8', true);
+        appendSensorLog(`[SABOTAGE OPTIQUE] ${cam.name} pulvérisée. Flux vidéo Seegson neutralisé. Angle mort créé.`, 'stealth');
+      }
+
+      rendererEngine.addScreenShake?.(0.38, 0.25);
+      showToast(`CAMÉRA PULVÉRISÉE : ${cam.name} détruite ! Zone sécurisée.`);
+      return true;
+    }
+
+    // Mission Wave 10 : Déclenchement de destruction environnementale systémique
+    triggerEnvironmentalDestruction(originX, originZ, range = 5.5, method = 'melee') {
+      let hitAny = false;
+      let targetX = null;
+      let targetZ = null;
+      // 1. Caméras de sécurité
+      (this.securityCameras || []).forEach((cam) => {
+        if (!cam.isDestroyed && Math.hypot(cam.x - originX, cam.z - originZ) <= range) {
+          this.destroySecurityCamera(cam, window.playerCreature, method);
+          targetX = cam.x;
+          targetZ = cam.z;
+          hitAny = true;
+        }
+      });
+      // 2. Postes de surveillance thermique
+      (this.thermalSurveillancePosts || []).forEach((post) => {
+        if (!post.isDestroyed && Math.hypot(post.x - originX, post.z - originZ) <= range) {
+          this.destroyThermalSurveillancePost(post, 60);
+          targetX = post.x;
+          targetZ = post.z;
+          hitAny = true;
+        }
+      });
+      // 3. Caissons cryogéniques & stase d'hyper-sommeil
+      (this.cryoPods || []).forEach((p) => {
+        if (!p.isBroken && Math.hypot(p.x - originX, p.z - originZ) <= range) {
+          this.shatterCryoPod(p, window.playerCreature);
+          targetX = p.x;
+          targetZ = p.z;
+          hitAny = true;
+        }
+      });
+      (this.cryoStasisPods || []).forEach((p) => {
+        if (!p.isShattered && Math.hypot(p.x - originX, p.z - originZ) <= range) {
+          this.shatterCryoStasisPod(p);
+          targetX = p.x;
+          targetZ = p.z;
+          hitAny = true;
+        }
+      });
+      // 4. Canisters de Black Goo Z-01
+      const closeGoo = (this.blackGooCanisters || []).find((g) => !g.isBroken && Math.hypot(g.x - originX, g.z - originZ) <= range);
+      if (closeGoo) {
+        this.shatterBlackGoo(closeGoo, window.playerCreature);
+        targetX = closeGoo.x;
+        targetZ = closeGoo.z;
+        hitAny = true;
+      }
+      // 5. Barils de Napalm USCM
+      const closeNapalm = (this.napalmBarrels || []).find((b) => !b.isDetonated && Math.hypot(b.x - originX, b.z - originZ) <= range);
+      if (closeNapalm) {
+        this.detonateNapalmBarrel(closeNapalm, window.playerCreature);
+        targetX = closeNapalm.x;
+        targetZ = closeNapalm.z;
+        hitAny = true;
+      }
+      // 6. Portes hydrauliques scellées
+      const closeDoor = (this.sealedHydraulicDoors || []).find((d) => !d.isPried && Math.hypot(d.x - originX, d.z - originZ) <= range);
+      if (closeDoor) {
+        this.pryHydraulicDoor(closeDoor, window.playerCreature);
+        targetX = closeDoor.x;
+        targetZ = closeDoor.z;
+        hitAny = true;
+      }
+      // 7. Vents de vapeur
+      const closeVent = (this.steamVents || []).find((v) => !v.isRuptured && Math.hypot(v.x - originX, v.z - originZ) <= range);
+      if (closeVent) {
+        this.ruptureSteamVent(closeVent, window.playerCreature);
+        targetX = closeVent.x;
+        targetZ = closeVent.z;
+        hitAny = true;
+      }
+      // 8. Réservoirs d'azote liquide LN2
+      const closeNitrogen = (this.nitrogenTanks || []).find((nt) => !nt.isRuptured && Math.hypot(nt.x - originX, nt.z - originZ) <= range);
+      if (closeNitrogen) {
+        this.shatterNitrogenTank(closeNitrogen, window.playerCreature);
+        targetX = closeNitrogen.x;
+        targetZ = closeNitrogen.z;
+        hitAny = true;
+      }
+      // 9. Générateurs et extincteurs d'asphyxie Halon 1301
+      (this.halonGasGenerators || []).forEach((hgg) => {
+        if (!hgg.isSuppressed && Math.hypot(hgg.x - originX, hgg.z - originZ) <= range) {
+          this.triggerHalonGasSuppression(hgg);
+          targetX = hgg.x;
+          targetZ = hgg.z;
+          hitAny = true;
+        }
+      });
+      (this.halonExtinguishers || []).forEach((he) => {
+        if (!he.isDischarged && Math.hypot(he.x - originX, he.z - originZ) <= range) {
+          this.triggerHalonExtinguisher(he);
+          targetX = he.x;
+          targetZ = he.z;
+          hitAny = true;
+        }
+      });
+      if (hitAny && targetX !== null && targetZ !== null && window.playerCreature?.mesh) {
+        window.playerCreature.mesh.rotation.y = Math.atan2(targetX - originX, targetZ - originZ);
+      }
+      return hitAny;
     }
 
     // Chantier 35 : Pièges au Sol à Harpons Pneumatiques & Filet Électrifié (Alien 3 / Isolation)
@@ -14289,47 +17829,106 @@
     hackSeegsonTerminal(term) {
       if (!term || term.isHacked) return;
       term.isHacked = true;
+      audioManager.playTerminalKeystroke?.(term.x, term.z);
       audioManager.playTunerHackBeep?.(term.x, term.z);
       window.HiveSystems?.vfx?.burst?.(term.x, term.z, 0xf59e0b, 16, 0.1, 1.2);
       window.HiveSystems?.vfx?.floatingText?.(term.x, 2.5, term.z, 'TERMINAL SEEGSON PIRATÉ !', '#f59e0b', true);
 
-      // Désactive toutes les caméras de sécurité pendant 45 secondes
+      // Désactive proprement toutes les caméras de sécurité
       this.securityCameras.forEach((c) => {
-        c.isDestroyed = true;
-        if (c.mesh) rendererEngine.removeObject(c.mesh);
+        this.destroySecurityCamera(c, null, 'hack');
       });
+      window.HiveSystems?.unlockCodex?.(['journal_vasquez_halon_vent', 'journal_seegson_log_ap7']);
+      window.HiveSystems?.narrative?.('SEEGSON AP-7 // ARCHIVE EXTRAITE', 'Journaux système récupérés : Anomalie Halon 1301 et verrouillage sas médical.');
       showToast('HACK DECODEUR RÉUSSI : Réseau de caméras Seegson neutralisé sur tout le secteur !');
-      appendSensorLog(`[HACK] Protocoles de sécurité Seegson bypassés. Caméras hors service.`, 'alert');
+      appendSensorLog(`[HACK] Protocoles de sécurité Seegson bypassés. Caméras hors service. Archives extraites.`, 'alert');
     }
 
-    // Chantier 42 : Dépressurisation d'Urgence du Sas (Alien 1979 / Romulus)
+    // Mission Wave 11 : Dépressurisation d'Urgence du Sas & Rupture de Joint Atmosphérique (Alien 1979 / Romulus)
     triggerDepressurizationAirlock() {
       if (!this.depressurizationAirlock) return;
-      this.depressurizationAirlock.isOpen = true;
-      this.depressurizationAirlock.activeTimer = 10.0;
-      this.depressurizationAirlock.sirenTimer = 0;
-      audioManager.playDecompressionSiren?.(this.depressurizationAirlock.x, this.depressurizationAirlock.z);
-      audioManager.playVacuumWhoosh?.(this.depressurizationAirlock.x, this.depressurizationAirlock.z);
-      rendererEngine.addScreenShake?.(0.38, 0.3);
-      window.HiveSystems?.vfx?.burst?.(this.depressurizationAirlock.x, this.depressurizationAirlock.z, 0x0284c7, 35, 0.3, 2.5);
-      showToast("DÉPRESSURISATION D'URGENCE DU SAS [Y] : Décompression brutale vers le vide spatial !");
-      appendSensorLog("[SAS DECOMPRESSION] Aspiration sous vide en cours. Ancrez-vous aux caillebotis !", "alert");
+      const airlock = this.depressurizationAirlock;
+      airlock.isOpen = true;
+      airlock.activeTimer = 10.0;
+      airlock.sirenTimer = 0;
+
+      // 1. Audio procédural diégétique : Rupture du joint extérieur atmosphérique & sifflement violent vers le vide
+      audioManager.playAirlockOuterSealRupture?.(airlock.x, airlock.z);
+      audioManager.playVacuumWhoosh?.(airlock.x, airlock.z);
+      audioManager.playDecompressionSiren?.(airlock.x, airlock.z);
+
+      // 2. Secousse d'écran concussive sous différentiel de pression
+      rendererEngine.addScreenShake?.(0.65, 0.45);
+
+      // 3. Nuage de condensation sous décompression brutale (expansion adiabatique instantanée)
+      window.HiveSystems?.vfx?.ring?.(airlock.x, airlock.z, 0xf8fafc, 16.0);
+      window.HiveSystems?.vfx?.ring?.(airlock.x, airlock.z, 0xbae6fd, 24.0);
+      window.HiveSystems?.vfx?.burst?.(airlock.x, 1.8, airlock.z, 0xffffff, 48, 0.45, 3.2);
+      window.HiveSystems?.vfx?.burst?.(airlock.x, 1.2, airlock.z, 0xe0f2fe, 36, 0.35, 2.6);
+      window.HiveSystems?.vfx?.burst?.(airlock.x - 6, 1.4, airlock.z - 4, 0xf1f5f9, 28, 0.3, 2.2);
+
+      // 4. Traînées blanches d'air et vortex vers l'extérieur du sas
+      window.HiveSystems?.vfx?.airlockVortex?.(airlock.x - 18, airlock.z - 14, airlock.x, airlock.z, 30);
+      window.HiveSystems?.vfx?.airlockVortex?.(airlock.x - 12, airlock.z + 8, airlock.x, airlock.z, 26);
+      window.HiveSystems?.vfx?.floatingText?.(airlock.x, 3.6, airlock.z, 'DÉCOMPRESSION EXPLOSIVE DU SAS !', '#38bdf8', true);
+
+      showToast("DÉPRESSURISATION D'URGENCE DU SAS [Y] : Rupture du joint atmosphérique ! Décompression brutale vers le vide spatial !");
+      appendSensorLog("[SAS ATMO-BREACH] Rupture du joint extérieur sous différentiel de pression. Nuage de condensation et dépression critique.", "alert");
+
+      const decompressEl = document.getElementById('decompression-alert');
+      if (decompressEl) {
+        decompressEl.classList.remove('hidden');
+        const valEl = document.getElementById('decompress-pressure-val');
+        if (valEl) valEl.textContent = '101.3 kPa';
+        const barEl = document.getElementById('decompress-pressure-bar');
+        if (barEl) barEl.style.width = '100%';
+      }
     }
 
     updateDepressurizationAirlock(safeDelta) {
-      if (!this.depressurizationAirlock || this.depressurizationAirlock.activeTimer <= 0) return;
+      if (!this.depressurizationAirlock) return;
       const airlock = this.depressurizationAirlock;
+      const decompressEl = document.getElementById('decompression-alert');
+      if (airlock.activeTimer <= 0) {
+        if (decompressEl && !decompressEl.classList.contains('hidden')) {
+          decompressEl.classList.add('hidden');
+        }
+        return;
+      }
       airlock.activeTimer -= safeDelta;
       airlock.sirenTimer -= safeDelta;
+
+      const currentKpa = Math.max(0, (airlock.activeTimer / 10.0) * 101.3);
+      const pct = Math.max(0, Math.min(100, (currentKpa / 101.3) * 100));
+
+      if (decompressEl) {
+        if (decompressEl.classList.contains('hidden')) {
+          decompressEl.classList.remove('hidden');
+        }
+        const valEl = document.getElementById('decompress-pressure-val');
+        if (valEl) valEl.textContent = `${currentKpa.toFixed(1)} kPa`;
+        const barEl = document.getElementById('decompress-pressure-bar');
+        if (barEl) barEl.style.width = `${pct}%`;
+      }
+
       if (airlock.sirenTimer <= 0) {
         airlock.sirenTimer = 1.8;
         audioManager.playDecompressionSiren?.(airlock.x, airlock.z);
         audioManager.playVacuumWhoosh?.(airlock.x, airlock.z);
-        rendererEngine.addScreenShake?.(0.18, 0.12);
-        window.HiveSystems?.vfx?.burst?.(airlock.x, airlock.z, 0x38bdf8, 18, 0.15, 1.8);
+        rendererEngine.addScreenShake?.(0.24, 0.16);
+        // Traînées blanches d'air et condensation continue vers l'extérieur du sas
+        window.HiveSystems?.vfx?.burst?.(airlock.x, 1.5, airlock.z, 0xffffff, 22, 0.28, 2.2);
+        window.HiveSystems?.vfx?.burst?.(airlock.x, 1.0, airlock.z, 0xbae6fd, 18, 0.2, 1.8);
+        window.HiveSystems?.vfx?.airlockVortex?.(airlock.x - 16, airlock.z - 12, airlock.x, airlock.z, 26);
+        window.HiveSystems?.vfx?.airlockVortex?.(airlock.x - 10, airlock.z + 8, airlock.x, airlock.z, 22);
       }
 
-      // Aspiration physique de toutes les entités dans le secteur Sud-Est vers le sas
+      if (airlock.activeTimer <= 0) {
+        if (decompressEl) decompressEl.classList.add('hidden');
+        return;
+      }
+
+      // Forces vectorielles de succion physiques vers le sas
       const sectorEntities = [playerCreature, ...(window.gameInstance?.humans || [])];
       sectorEntities.forEach((ent) => {
         if (!ent || ent.isIncapacitated || ent.isCocooned || ent.isEscaped) return;
@@ -14337,26 +17936,292 @@
           const dist = Math.hypot(airlock.x - ent.x, airlock.z - ent.z);
           const dirX = (airlock.x - ent.x) / (dist || 1);
           const dirZ = (airlock.z - ent.z) / (dist || 1);
+          const suctionMag = Math.min(22.0, Math.max(7.5, (32.0 - dist) * 1.15));
 
           if (ent === playerCreature) {
-            // Le xénomorphe résiste en plantant ses griffes s'il est au sol ou suspendu
-            if (!playerCreature.isCeilingProwling && !playerCreature.isProwling) {
-              playerCreature.x += dirX * 6.5 * safeDelta;
-              playerCreature.z += dirZ * 6.5 * safeDelta;
+            // Chantier 119 : Ancrage des griffes au caillebotis (résistance à la décompression du vide)
+            const isAnchored = playerCreature.isClawAnchored || playerCreature.isCeilingProwling || playerCreature.isProwling || playerCreature.isWallMimic;
+            if (!isAnchored) {
+              playerCreature.x += dirX * 7.5 * safeDelta;
+              playerCreature.z += dirZ * 7.5 * safeDelta;
+              if (dist <= 3.2) {
+                playerCreature.takeDamage?.(25 * safeDelta);
+                window.HiveSystems?.vfx?.floatingText?.(playerCreature.x, 2.8, playerCreature.z, 'ASPIRATION DU VIDE (-25) !', '#0284c7', true);
+              }
+            } else {
+              if (Math.random() < 0.25) {
+                audioManager.playMagneticBootClank?.(playerCreature.x, playerCreature.z);
+                window.HiveSystems?.vfx?.burst?.(playerCreature.x, 0.1, playerCreature.z, 0xf59e0b, 5, 0.08, 0.6);
+              }
             }
           } else {
-            // Humains aspirés vers le sas
-            ent.x += dirX * 13.5 * safeDelta;
-            ent.z += dirZ * 13.5 * safeDelta;
-            ent.stress = 100;
-            if (dist <= 2.2) {
-              ent.takeDamage?.(120);
-              window.HiveSystems?.vfx?.burst?.(ent.x, ent.z, 0xef4444, 25, 0.2, 1.8);
-              window.HiveSystems?.vfx?.floatingText?.(ent.x, 2.5, ent.z, 'ÉJECTÉ DANS L\'ESPACE (VIDE 1:1) !', '#38bdf8', true);
+            // Humains et Synthétiques
+            const isSynth = ent.isSynthetic || (typeof ent.type === 'string' && (ent.type.includes('synth') || ent.type.includes('android') || ent.type.includes('joe')));
+
+            if (isSynth) {
+              // Synthétiques Seegson & Weyland : verrouillage magnétique des bottes sur plancher d'acier
+              if (!ent.isMagBootLocked) {
+                ent.isMagBootLocked = true;
+                audioManager.playMagneticBootClank?.(ent.x, ent.z);
+                window.HiveSystems?.vfx?.burst?.(ent.x, 0.1, ent.z, 0x38bdf8, 14, 0.1, 0.9);
+                window.HiveSystems?.vfx?.floatingText?.(ent.x, 2.4, ent.z, 'VERROUILLAGE BOTTES MAGNÉTIQUES', '#38bdf8', true);
+              }
+              // Résistance mécanique aux forces de succion
+              ent.x += dirX * (suctionMag * 0.12) * safeDelta;
+              ent.z += dirZ * (suctionMag * 0.12) * safeDelta;
+            } else {
+              // Humains biologiques : forces de succion violentes et gestes de panique pour s'agripper aux rambardes
+              ent.stress = 100;
+              ent.panicTimer = Math.max(ent.panicTimer || 0, 4.0);
+
+              if (ent.clingTimer === undefined) {
+                ent.clingTimer = 3.2 + Math.random() * 1.5;
+              }
+
+              if (ent.clingTimer > 0) {
+                // Tentative désespérée de s'agripper aux rambardes et structures murales
+                ent.clingTimer -= safeDelta;
+                ent.x += dirX * (suctionMag * 0.22) * safeDelta;
+                ent.z += dirZ * (suctionMag * 0.22) * safeDelta;
+
+                // Gestuelle d'agrippement et de panique
+                if (ent.mesh) {
+                  ent.mesh.rotation.y = Math.atan2(-dirX, -dirZ);
+                  ent.mesh.rotation.z = Math.sin(Date.now() * 0.015) * 0.35;
+                  ent.mesh.position.y = 0.18 + Math.abs(Math.sin(Date.now() * 0.012)) * 0.2;
+                }
+
+                // Traînées de buée et d'air blanc filant le long du corps
+                if (Math.random() < 0.25) {
+                  window.HiveSystems?.vfx?.burst?.(ent.x, 1.3, ent.z, 0xffffff, 4, 0.12, 0.8);
+                }
+
+                if (!ent.hasCriedAirlock) {
+                  ent.hasCriedAirlock = true;
+                  const cries = [
+                    'ACCROCHEZ-VOUS À LA RAMBARDE !',
+                    'JE PERDS PRISE ! LE SAS EST OUVERT !',
+                    'DÉPRESSURISATION ! TENEZ BON !'
+                  ];
+                  const cry = cries[Math.floor(Math.random() * cries.length)];
+                  window.HiveSystems?.vfx?.floatingText?.(ent.x, 2.6, ent.z, cry, '#f59e0b', true);
+                  audioManager.playRadioCommsStatic?.(0.8);
+                }
+              } else {
+                // Perte de prise ! Aspiration brutale et culbute vers le vide
+                ent.x += dirX * suctionMag * safeDelta;
+                ent.z += dirZ * suctionMag * safeDelta;
+                if (ent.mesh) {
+                  ent.mesh.rotation.x += 9.0 * safeDelta;
+                  ent.mesh.rotation.z += 6.0 * safeDelta;
+                }
+                if (Math.random() < 0.15) {
+                  window.HiveSystems?.vfx?.floatingText?.(ent.x, 2.8, ent.z, 'PRISE LÂCHÉE ! ASPIRÉ !', '#ef4444', true);
+                }
+
+                // Éjection définitive à travers le sas ouvert vers le vide spatial
+                if (dist <= 2.4) {
+                  ent.hp = 0;
+                  ent.isIncapacitated = true;
+                  ent.isEjectedSpace = true;
+                  ent.isEjectedToSpace = true;
+                  ent.isEscaped = true;
+                  audioManager.playVacuumWhoosh?.(ent.x, ent.z);
+                  window.HiveSystems?.vfx?.burst?.(ent.x, 1.4, ent.z, 0xef4444, 28, 0.22, 2.0);
+                  window.HiveSystems?.vfx?.burst?.(ent.x, 1.4, ent.z, 0x38bdf8, 22, 0.18, 1.6);
+                  window.HiveSystems?.vfx?.floatingText?.(ent.x, 2.8, ent.z, 'ÉJECTÉ DANS L\'ESPACE (VIDE 1:1) !', '#38bdf8', true);
+                  appendSensorLog(`[ÉJECTION ORBITALE] ${ent.name} aspiré hors du sas par le vide spatial.`, 'alert');
+                  if (ent.mesh) {
+                    ent.mesh.position.y = -6.0;
+                    ent.mesh.visible = false;
+                  }
+                }
+              }
             }
           }
         }
       });
+    }
+
+    // Mission Wave 12 : Capteur Cryogénique Ambiant Sevastopol / Nostromo (Alien 1979 / Aliens 1986)
+    updateAmbientTemperatureSensor(safeDelta) {
+      const tempValEl = document.getElementById('cryo-ambient-temp');
+      const tempBarEl = document.getElementById('cryo-temp-bar-fill');
+      const sensorEl = document.getElementById('cryo-ambient-sensor');
+      if (!tempValEl || !window.playerCreature) return;
+
+      const px = window.playerCreature.x;
+      const pz = window.playerCreature.z;
+      let targetTemp = 18.5;
+
+      if (this.depressurizationAirlock && this.depressurizationAirlock.activeTimer > 0) {
+        const d = Math.hypot(this.depressurizationAirlock.x - px, this.depressurizationAirlock.z - pz);
+        if (d <= 32.0) {
+          const drop = (1.0 - d / 32.0) * 288.5;
+          targetTemp = Math.min(targetTemp, 18.5 - drop);
+        }
+      }
+
+      for (const pod of (this.cryoPods || [])) {
+        const d = Math.hypot(pod.x - px, pod.z - pz);
+        if (pod.isBroken && d <= 14.0) {
+          const drop = (1.0 - d / 14.0) * 198.5;
+          targetTemp = Math.min(targetTemp, 18.5 - drop);
+        } else if (!pod.isBroken && d <= 4.5) {
+          targetTemp = Math.min(targetTemp, -12.4);
+        }
+      }
+
+      for (const pod of (this.cryoStasisPods || [])) {
+        const d = Math.hypot(pod.x - px, pod.z - pz);
+        if (pod.isShattered && d <= 14.0) {
+          const drop = (1.0 - d / 14.0) * 198.5;
+          targetTemp = Math.min(targetTemp, 18.5 - drop);
+        } else if (!pod.isShattered && d <= 4.5) {
+          targetTemp = Math.min(targetTemp, -12.4);
+        }
+      }
+
+      for (const ffg of (this.freonFogGenerators || [])) {
+        if (ffg.isActive) {
+          const d = Math.hypot(ffg.x - px, ffg.z - pz);
+          if (d <= 15.0) {
+            const drop = (1.0 - d / 15.0) * 178.5;
+            targetTemp = Math.min(targetTemp, 18.5 - drop);
+          }
+        }
+      }
+
+      for (const nt of (this.nitrogenTanks || [])) {
+        if (nt.isRuptured) {
+          const d = Math.hypot(nt.x - px, nt.z - pz);
+          if (d <= 14.0) {
+            const drop = (1.0 - d / 14.0) * 214.5;
+            targetTemp = Math.min(targetTemp, 18.5 - drop);
+          }
+        }
+      }
+
+      for (const ct of (this.cryoExpansionTanks || [])) {
+        if (!ct.isVented) {
+          const d = Math.hypot(ct.x - px, ct.z - pz);
+          if (d <= 6.5) {
+            const drop = (1.0 - d / 6.5) * 110.5;
+            targetTemp = Math.min(targetTemp, 18.5 - drop);
+          }
+        }
+      }
+
+      for (const cg of (this.subZeroCryoGelCanisters || [])) {
+        if (cg.isDischarged) {
+          const d = Math.hypot(cg.x - px, cg.z - pz);
+          if (d <= 6.0) {
+            const drop = (1.0 - d / 6.0) * 115.0;
+            targetTemp = Math.min(targetTemp, 18.5 - drop);
+          }
+        }
+      }
+
+      this.currentAmbientTemp = (this.currentAmbientTemp !== undefined)
+        ? (this.currentAmbientTemp + (targetTemp - this.currentAmbientTemp) * Math.min(1.0, safeDelta * 4.0))
+        : targetTemp;
+
+      const t = this.currentAmbientTemp;
+      this.ambientTemp = t;
+      const sign = t > 0 ? '+' : '';
+      tempValEl.textContent = `${sign}${t.toFixed(1)}°C`;
+
+      const pct = Math.max(0, Math.min(100, ((t + 200) / 240) * 100));
+      if (tempBarEl) tempBarEl.style.width = `${pct}%`;
+
+      if (sensorEl) {
+        sensorEl.classList.toggle('subzero', t < 0);
+        sensorEl.classList.toggle('deep-freeze', t < -80);
+      }
+    }
+
+    updateCryoAmbientSensor(safeDelta) {
+      return this.updateAmbientTemperatureSensor(safeDelta);
+    }
+
+    // Mission Wave 13 : Moniteur de Composition Atmosphérique O2 / Halon 1301 & Alerte Diégétique d'Asphyxie
+    updateAtmoCompositionSensor(safeDelta) {
+      const o2ValEl = document.getElementById('atmo-o2-val');
+      const o2BarEl = document.getElementById('atmo-o2-bar-fill');
+      const sensorEl = document.getElementById('atmo-composition-sensor');
+      if (!o2ValEl || !window.playerCreature) return;
+
+      const px = window.playerCreature.x;
+      const pz = window.playerCreature.z;
+      let targetO2 = 20.9; // Taux normal d'oxygène terrestre / cabine pressurisée
+
+      // 1. Dépressurisation du sas vers le vide spatial (0.0% O2)
+      if (this.depressurizationAirlock && this.depressurizationAirlock.activeTimer > 0) {
+        const d = Math.hypot(this.depressurizationAirlock.x - px, this.depressurizationAirlock.z - pz);
+        if (d <= 32.0) {
+          const drop = (1.0 - d / 32.0) * 20.9;
+          targetO2 = Math.min(targetO2, Math.max(0.0, 20.9 - drop));
+        }
+      }
+
+      // 2. Réseau central d'extinction d'urgence au gaz Halon 1301 (Chantier 46)
+      if (this.halonSystem && this.halonSystem.active) {
+        const d = Math.hypot(this.halonSystem.x - px, this.halonSystem.z - pz);
+        if (d <= this.halonSystem.radius) {
+          const drop = (1.0 - d / this.halonSystem.radius) * 16.4; // Chute vers 4.5% O2
+          targetO2 = Math.min(targetO2, 20.9 - drop);
+        }
+      }
+
+      // 3. Générateurs d'asphyxie et purge Halon (Chantier 158)
+      for (const gen of (this.halonGasGenerators || this.halonGenerators || [])) {
+        if (gen.isSuppressed && (gen.suppressionTimer || 0) > 0) {
+          const d = Math.hypot(gen.x - px, gen.z - pz);
+          if (d <= 14.0) {
+            const drop = (1.0 - d / 14.0) * 16.4;
+            targetO2 = Math.min(targetO2, 20.9 - drop);
+          }
+        }
+      }
+
+      // 4. Extincteurs muraux Halon 1301 percutés (Chantier 184)
+      for (const ext of (this.halonExtinguishers || [])) {
+        if (ext.isDischarged && (ext.gasTimer || 0) > 0) {
+          const d = Math.hypot(ext.x - px, ext.z - pz);
+          if (d <= 12.0) {
+            const drop = (1.0 - d / 12.0) * 16.4;
+            targetO2 = Math.min(targetO2, 20.9 - drop);
+          }
+        }
+      }
+
+      // Lissage temporel du capteur atmosphérique
+      this.currentO2Level = (this.currentO2Level !== undefined)
+        ? (this.currentO2Level + (targetO2 - this.currentO2Level) * Math.min(1.0, safeDelta * 4.0))
+        : targetO2;
+
+      const o2 = this.currentO2Level;
+      const pct = Math.max(0, Math.min(100, (o2 / 20.9) * 100));
+
+      if (o2BarEl) o2BarEl.style.width = `${pct}%`;
+
+      if (sensorEl) {
+        sensorEl.classList.toggle('hypoxia', o2 < 16.0 && o2 >= 8.0);
+        sensorEl.classList.toggle('asphyxia', o2 < 8.0);
+        sensorEl.classList.toggle('halon-purge', o2 <= 6.0);
+      }
+
+      if (o2 <= 6.0) {
+        o2ValEl.textContent = `O2: ${o2.toFixed(1)}% CRITIQUE [HALON 1301]`;
+      } else if (o2 < 16.0) {
+        o2ValEl.textContent = `O2: ${o2.toFixed(1)}% HYPOXIE [GAZ INERTE]`;
+      } else {
+        o2ValEl.textContent = `O2: ${o2.toFixed(1)}% NORMAL`;
+      }
+    }
+
+    updateAtmosphericCompositionSensor(safeDelta) {
+      return this.updateAtmoCompositionSensor(safeDelta);
     }
 
     // Chantier 43 : Sas Décontaminant avec Douches Chimiques (Alien 3 / Isolation)
@@ -14441,6 +18306,8 @@
       this.halonSystem.x = x;
       this.halonSystem.z = z;
       audioManager.playHalonHiss?.(x, z);
+      audioManager.playHalonKlaxonWarning?.(x, z);
+      rendererEngine.addFloorFluidDecal?.(x, z, 3.4, 0x94a3b8, 30);
       window.HiveSystems?.vfx?.burst?.(x, z, 0xe2e8f0, 48, 0.35, 3.8);
       showToast("ALERTE INCENDIE : PURGE GAZ HALON 1301 ACTIVÉE (Privation d'O2) !");
       appendSensorLog("[HALON 1301] Extinction incendie automatique. Asphyxie immédiate des tissus pulmonaires.", "alert");
@@ -14454,14 +18321,20 @@
         window.HiveSystems?.vfx?.burst?.(halon.x, halon.z, 0xe2e8f0, 16, 0.15, 2.2);
       }
 
+      if (window.playerCreature && Math.hypot(window.playerCreature.x - halon.x, window.playerCreature.z - halon.z) <= halon.radius) {
+        window.playerCreature.isInMist = true;
+      }
+
       // Asphyxie des humains dans le rayon du gaz Halon (Le xénomorphe anaérobie est immunisé)
       (window.gameInstance?.humans || []).forEach((h) => {
         if (h.isIncapacitated || h.isCocooned || h.isEscaped) return;
         if (['synthetic', 'android'].includes(h.type)) return;
         if (Math.hypot(h.x - halon.x, h.z - halon.z) <= halon.radius) {
           h.stress = 100;
+          h.staggerTimer = Math.max(h.staggerTimer || 0, 1.2);
           h.takeDamage?.(12 * safeDelta);
-          if (Math.random() < 0.05) {
+          if (Math.random() < 0.08) {
+            audioManager.playHumanChokingGasp?.(h.x, h.z);
             window.HiveSystems?.vfx?.floatingText?.(h.x, 2.4, h.z, '*SUFFOCATION O2 GAZ HALON*', '#94a3b8', false);
           }
         }
@@ -14523,8 +18396,18 @@
         window.HiveSystems?.vfx?.floatingText?.(playerCreature.x, 3.6, playerCreature.z, `M.U.T.H.U.R. T-MOINS ${Math.ceil(sd.timer)}s`, '#ef4444', true);
       }
 
+      // Wave 22 : Mise à jour en direct du bandeau d'urgence M.U.T.H.U.R. 6000
+      const purgeBanner = document.getElementById('muthur-purge-banner');
+      const purgeCountdownEl = document.getElementById('muthur-purge-countdown');
+      if (purgeBanner && purgeCountdownEl) {
+        purgeBanner.classList.remove('hidden');
+        const rem = Math.max(0, Math.ceil(sd.timer));
+        purgeCountdownEl.textContent = `T-${String(Math.floor(rem / 60)).padStart(2, '0')}:${String(rem % 60).padStart(2, '0')}`;
+      }
+
       if (sd.timer <= 0 && !sd.triggered) {
         sd.triggered = true;
+        if (purgeBanner) purgeBanner.classList.add('hidden');
         rendererEngine.addScreenShake?.(0.65, 0.8);
         audioManager.playCryoDetonation?.();
         showToast("DÉTONATION THERMONUCLÉAIRE DU RÉACTEUR MANTIS : STATION PURGÉE !");
@@ -14532,12 +18415,12 @@
         window.gameInstance?.showEndModal?.(
           "PURGE THERMONUCLÉAIRE M.U.T.H.U.R. 1:1",
           "Le réacteur Mantis a explosé dans une déflagration thermonucléaire de 100 mégatonnes, détruisant la station Mnemosyne et purgeant toute trace biologique et cybernétique selon l'Ordre Spécial 937 !",
-          "#ef4444"
+          false
         );
       }
     }
 
-    // Chantier 51 : Sacs de Spores Fongiques Pathogènes & Incubation Bloodburster (Alien: Covenant 2017)
+    // Chantier 51 & 102 : Sacs de Spores Fongiques Pathogènes A0-3959X.91–15 & Éclosion Dorsale / Pharyngienne (Alien: Covenant 2017)
     updateSporePods(safeDelta) {
       if (!this.sporePods) return;
       const humans = window.gameInstance?.humans || [];
@@ -14552,10 +18435,10 @@
           continue;
         }
 
-        // Proximité humaine provoquant l'éclatement du sac
+        // Proximité humaine organique provoquant l'éclatement du sac de spores
         for (const h of humans) {
           if (h.isIncapacitated || h.isCocooned || h.isEscaped || h.bloodbursterIncubating) continue;
-          if (['synthetic', 'android'].includes(h.type)) continue;
+          if (h.isSynthetic?.() || ['synthetic', 'android'].includes(h.type) || h.hostEligibility === 'none') continue;
 
           const dist = Math.hypot(h.x - pod.x, h.z - pod.z);
           if (dist <= 3.8) {
@@ -14569,10 +18452,11 @@
 
             h.bloodbursterIncubating = true;
             h.bloodbursterTimer = 12.0;
+            h.neomorphExitSite = Math.random() < 0.65 ? 'COLONNE DORSALE' : 'GORGE PHARYNGIENNE';
             h.stress = 100;
 
-            showToast(`SPORES PATHOGÈNES ÉJECTÉS : ${h.name} a inhalé le nuage fongique ! Bloodburster en gestation interne rapide (12s) !`);
-            appendSensorLog(`[PATHOGÈNE] Spores aéroportées inhalées par ${h.name}. Incubation interne immédiate.`, 'bio');
+            showToast(`SPORES PATHOGÈNES A0-3959X : ${h.name} a inhalé les particules noires ! Gestation Néomorphe (${h.neomorphExitSite}, 12s) !`);
+            appendSensorLog(`[PATHOGÈNE A0-3959X] Spores mutagènes inhalées par ${h.name}. Éclosion prévue via ${h.neomorphExitSite}.`, 'bio');
             break;
           }
         }
@@ -14583,49 +18467,61 @@
         if (!h.bloodbursterIncubating || h.isIncapacitated || h.isCocooned) return;
         h.bloodbursterTimer -= safeDelta;
         if (Math.random() < 0.15) {
-          window.HiveSystems?.vfx?.floatingText?.(h.x, 2.2, h.z, '*SPASMES VISCÉRAUX*', '#ef4444', false);
+          window.HiveSystems?.vfx?.burst?.(h.x, h.z, 0x1e293b, 6, 0.08, 0.7);
+          window.HiveSystems?.vfx?.floatingText?.(h.x, 2.2, h.z, '*TOUX DE MUCUS NOIR A0-3959X*', '#ef4444', false);
           audioManager.playHostCough?.(h.x, h.z);
         }
 
         if (h.bloodbursterTimer <= 0) {
+          const exitSite = h.neomorphExitSite || 'COLONNE DORSALE';
           h.bloodbursterIncubating = false;
           h.takeDamage?.(h.hp || 100);
           audioManager.playBloodbursterErupt?.(h.x, h.z);
-          rendererEngine.addScreenShake?.(0.28, 0.2);
-          window.HiveSystems?.vfx?.burst?.(h.x, h.z, 0xef4444, 40, 0.35, 2.5);
-          window.HiveSystems?.vfx?.floatingText?.(h.x, 2.8, h.z, 'ÉMERGENCE DU BLOODBURSTER (COVENANT) !', '#ef4444', true);
-          showToast(`BLOODBURSTER : Jaillissement dorsal féroce à travers la colonne de ${h.name} !`);
-          appendSensorLog(`[BLOODBURSTER] Organisme juvénile néomorphe émergé du dos de ${h.name}.`, 'bio');
+          audioManager.playNeomorphBloodbursterScreech?.(h.x, h.z);
+          rendererEngine.addScreenShake?.(0.32, 0.24);
+          window.HiveSystems?.vfx?.burst?.(h.x, h.z, 0xef4444, 45, 0.35, 2.5);
+          window.HiveSystems?.vfx?.floatingText?.(h.x, 2.8, h.z, `ÉCLOSION NÉOMORPHE (${exitSite}) !`, '#f8fafc', true);
+          showToast(`BLOODBURSTER NÉOMORPHE : Rupture fulgurante par la ${exitSite.toLowerCase()} de ${h.name} !`);
+          appendSensorLog(`[COVENANT 1:1] Bloodburster néomorphe émergé via ${exitSite} de ${h.name}.`, 'bio');
 
           if (window.gameInstance?.currentStage?.spawnChestburster) {
             window.gameInstance.currentStage.spawnChestburster(h.x, h.z);
+          }
+          if (window.gameInstance?.currentStage?.rtsUnits && typeof HiveUnit !== 'undefined') {
+            const neoUnit = new HiveUnit(`neo_spore_${Date.now()}`, 'neomorph', h.x + 0.6, h.z + 0.6);
+            window.gameInstance.currentStage.rtsUnits.push(neoUnit);
           }
         }
       });
     }
 
-    // Chantier 52 : Faux Échos Acoustiques sur le Radar M314 (Aliens 1986 / Isolation)
+    // Chantier 124 : Faux Échos Acoustiques & Brouillage Sismique du Radar M314 (Aliens 1986 / Isolation)
     createAcousticDecoy(x, z) {
+      if (!this.falseEchoes) this.falseEchoes = [];
       this.falseEchoes.push({
         x,
         z,
-        timer: 8.5
+        timer: 9.0,
+        maxTimer: 9.0
       });
-      audioManager.playMetalImpact?.(x, z);
-      showToast('LEURRE ACOUSTIQUE CRÉÉ [N] : Écho fantôme projeté sur les détecteurs de mouvement des Marines !');
-      appendSensorLog(`[M314] Signal acoustique suspect enregistré en (${Math.round(x)}, ${Math.round(z)}).`, 'alert');
+      audioManager.playPipeClangDistortion?.(x, z) || audioManager.playMetalImpact?.(x, z);
+      rendererEngine.addScreenShake?.(0.2, 0.12);
+      window.HiveSystems?.vfx?.burst?.(x, z, 0x38bdf8, 16, 0.15, 1.4);
+      showToast('LEURRE ACOUSTIQUE CRÉÉ [N] : Écho Doppler fantôme projeté sur les détecteurs de mouvement M314 !');
+      appendSensorLog(`[M314 DOPPLER] Signal acoustique suspect enregistré en (${Math.round(x)}, ${Math.round(z)}). Patrouilles déroutées.`, 'alert');
 
-      // Détournement des patrouilles de sécurité vers le leurre
+      // Détournement effectif des patrouilles de sécurité vers le leurre
       const humans = window.gameInstance?.humans || [];
       humans.forEach((h) => {
         if (h.isIncapacitated || h.isCocooned) return;
-        if (['marine', 'guard', 'smartgunner', 'commando'].includes(h.type)) {
+        if (['marine', 'guard', 'smartgunner', 'commando', 'synthetic', 'android'].includes(h.type)) {
           const d = Math.hypot(h.x - x, h.z - z);
-          if (d <= 32) {
-            h.targetX = x + (Math.random() * 4 - 2);
-            h.targetZ = z + (Math.random() * 4 - 2);
-            h.isInvestigating = true;
-            window.HiveSystems?.vfx?.floatingText?.(h.x, 2.4, h.z, 'CONTACT SUR LE TRACKER !', '#39ff14', false);
+          if (d <= 35) {
+            h.targetPos = { x: x + (Math.random() * 3 - 1.5), z: z + (Math.random() * 3 - 1.5) };
+            h.isLured = true;
+            h.aiState = 'LURED';
+            h.planNavigation(h.targetPos.x, h.targetPos.z, true);
+            window.HiveSystems?.vfx?.floatingText?.(h.x, 2.5, h.z, 'ÉCHO DOPPLER SUR TRACKER !', '#38bdf8', false);
           }
         }
       });
@@ -14641,6 +18537,415 @@
       }
     }
 
+    // Chantier 120 : Sas de Quarantaine KAPPA & Décontamination Halon/UV Automatisée (Alien: Isolation)
+    triggerKappaQuarantineDecon() {
+      if (!this.kappaQuarantineHub) return;
+      const hub = this.kappaQuarantineHub;
+      hub.isActive = true;
+      hub.activeTimer = 16.0;
+      audioManager.playSecurityAlarmBeep?.();
+      audioManager.playHalonGasHiss?.(hub.x, hub.z);
+      rendererEngine.addScreenShake?.(0.3, 0.2);
+      window.HiveSystems?.vfx?.ring?.(hub.x, hub.z, 0xa855f7, hub.radius);
+      window.HiveSystems?.vfx?.spawnSteamCloud?.(hub.x, 1.8, hub.z, 12.0);
+      showToast('CONFINEMENT QUARANTAINE KAPPA : Décontamination chimique et rayonnement UV stérilisant activés !');
+      appendSensorLog('[KAPPA DECON] Sas de quarantaine scellé. Purge halon/UV en cours.', 'alert');
+    }
+
+    punctureQuarantineTank() {
+      if (!this.kappaQuarantineHub || this.kappaQuarantineHub.isPunctured) return false;
+      const hub = this.kappaQuarantineHub;
+      hub.isPunctured = true;
+      hub.isActive = false;
+      audioManager.playAcidBurn?.(hub.x, hub.z);
+      rendererEngine.addScreenShake?.(0.4, 0.25);
+      window.HiveSystems?.vfx?.burst?.(hub.x, hub.z, 0x84cc16, 36, 0.3, 2.8);
+      window.HiveSystems?.vfx?.floatingText?.(hub.x, 2.8, hub.z, 'COLLECTEUR DE DÉCONTAMINATION PERFORÉ !', '#84cc16', true);
+      showToast('QUARANTAINE KAPPA COMPROMISE : Réservoir de stérilisant dissous ! Les portes blindées se déverrouillent !');
+      appendSensorLog('[QUARANTAINE KAPPA] Réservoir chimique perforé. Confinement levé, projection d\'acide stérilisant.', 'alert');
+
+      // Dégâts chimiques sur les gardes dans le sas
+      (window.gameInstance?.humans || []).forEach((h) => {
+        if (!h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - hub.x, h.z - hub.z) <= hub.radius) {
+          h.takeDamage?.(90);
+          h.staggerTimer = 2.0;
+        }
+      });
+      return true;
+    }
+
+    updateKappaQuarantineHub(safeDelta) {
+      if (!this.kappaQuarantineHub || !this.kappaQuarantineHub.isActive) return;
+      const hub = this.kappaQuarantineHub;
+      hub.activeTimer -= safeDelta;
+      if (Math.random() < 0.2) {
+        window.HiveSystems?.vfx?.burst?.(hub.x, hub.z, 0xa855f7, 10, 0.12, 1.5);
+      }
+      if (hub.activeTimer <= 0) {
+        hub.isActive = false;
+        return;
+      }
+      const entities = [playerCreature, ...(window.gameInstance?.humans || [])];
+      entities.forEach((ent) => {
+        if (!ent || ent.isIncapacitated || ent.isCocooned) return;
+        const d = Math.hypot(ent.x - hub.x, ent.z - hub.z);
+        if (d <= hub.radius) {
+          if (ent === playerCreature) {
+            if (Math.random() < 0.1) {
+              window.HiveSystems?.vfx?.burst?.(ent.x, ent.z, 0xa855f7, 6, 0.08, 0.6);
+            }
+          } else {
+            const isSynth = ent.isSynthetic ? ent.isSynthetic() : false;
+            if (!isSynth) {
+              ent.takeDamage?.(10 * safeDelta);
+              ent.stress = 100;
+              if (Math.random() < 0.08) {
+                window.HiveSystems?.vfx?.floatingText?.(ent.x, 2.4, ent.z, '*SUFFOCATION DÉCONTAMINATION*', '#c084fc', false);
+              }
+            }
+          }
+        }
+      });
+    }
+
+    // Chantier 121 : Projecteurs Industriels Orientables & Vulnérabilité Photophobique (Alien 3 / Aliens 1986)
+    shatterSearchlight(spot) {
+      if (!spot || spot.isBroken) return false;
+      spot.isBroken = true;
+      audioManager.playGlassShatter?.(spot.x, spot.z);
+      rendererEngine.addScreenShake?.(0.28, 0.18);
+      window.HiveSystems?.vfx?.burst?.(spot.x, spot.z, 0xfacc15, 28, 0.22, 2.0);
+      window.HiveSystems?.vfx?.floatingText?.(spot.x, 2.6, spot.z, 'PROJECTEUR HALOGÈNE PULVÉRISÉ !', '#facc15', true);
+      showToast('PROJECTEUR HALOGÈNE BRISÉ : Passerelle replongée dans l\'obscurité totale ! Les gardes paniquent !');
+      appendSensorLog(`[OBSCURITÉ] Ampoule 10 000 lumens ${spot.name} brisée. Perte du cône de surveillance.`, 'alert');
+
+      // Panique des gardes proches
+      (window.gameInstance?.humans || []).forEach((h) => {
+        if (!h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - spot.x, h.z - spot.z) <= 15) {
+          if (!h.isSynthetic?.()) h.stress = Math.min(100, (h.stress || 0) + 35);
+        }
+      });
+      return true;
+    }
+
+    updateIndustrialSearchlights(safeDelta) {
+      if (!this.industrialSearchlights) return;
+      let playerInBeam = false;
+      for (const spot of this.industrialSearchlights) {
+        if (spot.isBroken) continue;
+        spot.angle = spot.baseAngle + Math.sin(Date.now() * 0.001 * spot.speed) * spot.sweepRange;
+
+        // Test d'illumination du Xénomorphe
+        const dx = playerCreature.x - spot.x;
+        const dz = playerCreature.z - spot.z;
+        const dist = Math.hypot(dx, dz);
+        if (dist <= spot.range && !playerCreature.isInVent && !playerCreature.isCeilingProwling) {
+          const angleToPlayer = Math.atan2(dx, dz);
+          const angleDiff = Math.abs((((angleToPlayer - spot.angle) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
+          if (angleDiff <= 0.36) {
+            playerInBeam = true;
+            if (Math.random() < 0.2) {
+              window.HiveSystems?.vfx?.burst?.(playerCreature.x, playerCreature.z, 0xfacc15, 4, 0.08, 0.6);
+            }
+          }
+        }
+      }
+      playerCreature.isPhotophobicBlinded = playerInBeam;
+      if (playerInBeam) {
+        playerCreature.speed = playerCreature.getAdultProfile().speed * 0.75;
+      }
+    }
+
+    // Chantier 122 : Ravitaillement Logistique d'Escouade & Dépôt de Caisses de Munitions M41A (Aliens: Dark Descent)
+    deployAmmoCrate(x, z) {
+      const crate = {
+        id: `ammo_${Date.now()}`,
+        name: 'Caisse Munitions Déployée par Sapper USCM',
+        x, z,
+        ammo: 120,
+        isDestroyed: false,
+        mesh: null
+      };
+      if (!this.m41aAmmoCrates) this.m41aAmmoCrates = [];
+      this.m41aAmmoCrates.push(crate);
+      audioManager.playMetalImpact?.(x, z);
+      showToast('LOGISTIQUE USCM : Une caisse de chargeurs 10mm M41A a été déployée sur zone !');
+      return crate;
+    }
+
+    detonateAmmoCrate(crate) {
+      if (!crate || crate.isDestroyed) return false;
+      crate.isDestroyed = true;
+      audioManager.playGrenadeExplode?.(crate.x, crate.z);
+      audioManager.playSentryBurst?.(crate.x, crate.z);
+      rendererEngine.addScreenShake?.(0.48, 0.32);
+      window.HiveSystems?.vfx?.burst?.(crate.x, crate.z, 0xf97316, 45, 0.35, 2.8);
+      window.HiveSystems?.vfx?.burst?.(crate.x, crate.z, 0xfacc15, 30, 0.22, 2.0);
+      window.HiveSystems?.vfx?.floatingText?.(crate.x, 2.8, crate.z, 'DÉFLAGRATION EN CHAÎNE CHARGEURS M41A (-180) !', '#f97316', true);
+      showToast('DÉFLAGRATION EN CHAÎNE CHARGEURS M41A : La réserve de munitions a explosé en rafale !');
+      appendSensorLog(`[M41A CAISSE] Explosion en chaîne des 120 cartouches caseless à pointe explosive. Escouade balayée.`, 'alert');
+
+      // Dégâts AOE massifs sur les humains dans le rayon
+      (window.gameInstance?.humans || []).forEach((h) => {
+        if (!h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - crate.x, h.z - crate.z) <= 7.5) {
+          h.takeDamage?.(180);
+          h.staggerTimer = 2.8;
+          window.HiveSystems?.vfx?.floatingText?.(h.x, 2.5, h.z, '-180 SHRAPNEL M41A !', '#ef4444', true);
+        }
+      });
+      return true;
+    }
+
+    updateAmmoCrates(safeDelta) {
+      if (!this.m41aAmmoCrates) return;
+      for (const crate of this.m41aAmmoCrates) {
+        if (crate.isDestroyed) continue;
+        const humans = window.gameInstance?.humans || [];
+        for (const h of humans) {
+          if (h.isIncapacitated || h.isCocooned) continue;
+          if (['marine', 'smartgunner', 'commando'].includes(h.type) && Math.hypot(h.x - crate.x, h.z - crate.z) <= 3.2) {
+            if (!h.hasApRounds) {
+              h.hasApRounds = true;
+              h.apRoundsTimer = 16.0;
+              window.HiveSystems?.vfx?.floatingText?.(h.x, 2.4, h.z, '+MUNITIONS PERFORANTES M41A !', '#4ade80', false);
+            }
+          }
+        }
+      }
+    }
+
+    // Chantier 123 : Cuves Transgéniques Weyland-Yutani & Surtension Bio-Génétique Z-01 (Alien: Resurrection / Romulus)
+    ruptureTransgenicIncubator(inc) {
+      if (!inc || inc.isRuptured) return false;
+      inc.isRuptured = true;
+      audioManager.playGlassShatter?.(inc.x, inc.z);
+      audioManager.playWetImpact?.(inc.x, inc.z);
+      rendererEngine.addScreenShake?.(0.42, 0.28);
+      window.HiveSystems?.vfx?.burst?.(inc.x, inc.z, 0x8b5cf6, 42, 0.3, 2.6);
+      window.HiveSystems?.vfx?.burst?.(inc.x, inc.z, 0x1e1b4b, 28, 0.2, 1.8);
+      window.HiveSystems?.vfx?.floatingText?.(inc.x, 2.8, inc.z, 'SURTENSION TRANSGÉNIQUE Z-01 !', '#8b5cf6', true);
+      showToast('CUVE TRANSGÉNIQUE BRISÉE : Le composé Z-01 libéré provoque une surtension génétique (+40 PV) !');
+      appendSensorLog(`[Z-01 PATHOGÈNE] Cuve transgénique perforée en (${Math.round(inc.x)}, ${Math.round(inc.z)}). Surtension active.`, 'bio');
+
+      playerCreature.applyTransgenicSurge?.(14.0);
+
+      // Pétrification de terreur des scientifiques et gardes proches
+      (window.gameInstance?.humans || []).forEach((h) => {
+        if (!h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - inc.x, h.z - inc.z) <= 9.0) {
+          h.staggerTimer = 3.5;
+          if (!h.isSynthetic?.()) h.stress = 100;
+          window.HiveSystems?.vfx?.floatingText?.(h.x, 2.5, h.z, 'STASIS PATHOGÈNE !', '#a855f7', true);
+        }
+      });
+      return true;
+    }
+
+    updateTransgenicIncubators(safeDelta) {
+      if (!this.transgenicIncubators) return;
+      for (const inc of this.transgenicIncubators) {
+        if (!inc.isRuptured && Math.random() < 0.1) {
+          window.HiveSystems?.vfx?.burst?.(inc.x, inc.z, 0xa855f7, 3, 0.05, 0.4);
+        }
+      }
+    }
+
+    // Chantier 125 : Brume de Refroidissement Cryogénique LN2 & Visibilité Zéro-Infrarouge (Alien: Romulus)
+    punctureCryoMistVent(vent) {
+      if (!vent || vent.isPunctured) return false;
+      vent.isPunctured = true;
+      vent.mistTimer = 16.0;
+      audioManager.playCryoVent?.(vent.x, vent.z);
+      rendererEngine.addScreenShake?.(0.25, 0.2);
+      window.HiveSystems?.vfx?.burst?.(vent.x, vent.z, 0x38bdf8, 32, 0.35, 2.5);
+      showToast(`${vent.name.toUpperCase()} PERFORÉE : Nappe de brume cryogénique LN2 à -196°C libérée !`);
+      appendSensorLog(`[BRUME CRYOGÉNIQUE] ${vent.name} éventrée. Chute thermique brutale et brouillage infrarouge.`, 'bio');
+      return true;
+    }
+
+    updateCryoCoolingMist(safeDelta) {
+      if (!this.cryoCoolingMistVents) return;
+      const player = window.gameInstance?.playerCreature;
+      let inAnyMist = false;
+
+      for (const vent of this.cryoCoolingMistVents) {
+        if (!vent.isPunctured || vent.mistTimer <= 0) continue;
+        vent.mistTimer -= safeDelta;
+
+        if (Math.random() < 0.3) {
+          window.HiveSystems?.vfx?.burst?.(vent.x + (Math.random() - 0.5) * vent.mistRadius, vent.z + (Math.random() - 0.5) * vent.mistRadius, 0xbae6fd, 4, 0.1, 0.8);
+        }
+
+        // Camouflage thermique et couverture du joueur dans la brume
+        if (player && Math.hypot(player.x - vent.x, player.z - vent.z) <= vent.mistRadius) {
+          inAnyMist = true;
+        }
+
+        // Refroidissement brutal des humains
+        const humans = window.gameInstance?.humans || [];
+        for (const h of humans) {
+          if (h.isIncapacitated || h.isCocooned) continue;
+          if (Math.hypot(h.x - vent.x, h.z - vent.z) <= vent.mistRadius) {
+            h.bodyTemperature = Math.max(10, (h.bodyTemperature || 37) - 15 * safeDelta);
+            if (!h.isSynthetic?.()) {
+              h.speedMultiplier = 0.8;
+            }
+          }
+        }
+      }
+
+      if (player) {
+        player.isCryoThermalCloaked = inAnyMist;
+      }
+    }
+
+    // Chantier 126 : Surchauffe de Bobines Magnétiques Mag-Lev & Décharge IEM (Alien: Isolation)
+    overchargeMaglevCoil(station) {
+      if (!station || (station.cooldown && station.cooldown > 0)) return false;
+      station.cooldown = 24.0;
+      station.isDischarged = true;
+      audioManager.playPowerHum?.(station.x, station.z);
+      rendererEngine.addScreenShake?.(0.35, 0.25);
+      window.HiveSystems?.vfx?.ring?.(station.x, station.z, 0x38bdf8, 14);
+      window.HiveSystems?.vfx?.burst?.(station.x, station.z, 0x60a5fa, 40, 0.4, 3.2);
+
+      const humans = window.gameInstance?.humans || [];
+      humans.forEach((h) => {
+        if (h.isIncapacitated || h.isCocooned) return;
+        const dist = Math.hypot(h.x - station.x, h.z - station.z);
+        if (dist <= 14) {
+          if (h.isSynthetic?.()) {
+            h.staggerTimer = 4.5;
+            window.HiveSystems?.vfx?.burst?.(h.x, h.z, 0x38bdf8, 16, 0.15, 1.2);
+            window.HiveSystems?.vfx?.floatingText?.(h.x, 3.2, h.z, 'SURCHARGE IEM SYNTHÉTIQUE !', '#38bdf8', true);
+          } else {
+            h.stress = Math.min(100, (h.stress || 0) + 25);
+            h.flashlightActive = false;
+            window.HiveSystems?.vfx?.floatingText?.(h.x, 3.2, h.z, 'ÉCLAIRAGE & TRACKER HORS-SERVICE !', '#eab308', true);
+          }
+        }
+      });
+
+      showToast(`DÉCHARGE IEM DU MAG-LEV DÉCLENCHÉE : Panne générale d'équipements et choc synthétique !`);
+      appendSensorLog(`[IEM MAG-LEV] Arc électromagnétique 14m. Synthétiques court-circuités et capteurs brouillés.`, 'alert');
+      return true;
+    }
+
+    updateMaglevCoilStations(safeDelta) {
+      if (!this.maglevCoilStations) return;
+      for (const st of this.maglevCoilStations) {
+        if (st.cooldown && st.cooldown > 0) {
+          st.cooldown -= safeDelta;
+          if (st.cooldown <= 0) st.isDischarged = false;
+        }
+      }
+    }
+
+    // Chantier 127 : Nappes de Napalm Persistant au Sol (Aliens 1986 — Lance-flammes M240)
+    spawnNapalmFire(x, z, duration = 10.0, radius = 2.8) {
+      if (!this.napalmGroundFires) this.napalmGroundFires = [];
+      this.napalmGroundFires.push({ x, z, duration, radius });
+      window.HiveSystems?.vfx?.burst?.(x, z, 0xf97316, 22, 0.25, radius);
+    }
+
+    extinguishNapalmFiresInRadius(x, z, radius = 4.0) {
+      if (!this.napalmGroundFires || this.napalmGroundFires.length === 0) return;
+      const initialCount = this.napalmGroundFires.length;
+      this.napalmGroundFires = this.napalmGroundFires.filter((fire) => {
+        const dist = Math.hypot(fire.x - x, fire.z - z);
+        if (dist <= (radius + fire.radius)) {
+          window.HiveSystems?.vfx?.burst?.(fire.x, fire.z, 0x94a3b8, 14, 0.15, 1.2);
+          return false;
+        }
+        return true;
+      });
+      if (this.napalmGroundFires.length < initialCount) {
+        showToast("NAPALM ÉTEINT PAR L'ACIDE / LE FROID : Nuage de scories et vapeur étouffée !");
+      }
+    }
+
+    updateNapalmGroundFires(safeDelta) {
+      if (!this.napalmGroundFires || this.napalmGroundFires.length === 0) return;
+      const player = window.gameInstance?.playerCreature;
+      const humans = window.gameInstance?.humans || [];
+
+      for (let i = this.napalmGroundFires.length - 1; i >= 0; i--) {
+        const fire = this.napalmGroundFires[i];
+        fire.duration -= safeDelta;
+        if (fire.duration <= 0) {
+          this.napalmGroundFires.splice(i, 1);
+          continue;
+        }
+
+        if (Math.random() < 0.25) {
+          window.HiveSystems?.vfx?.burst?.(fire.x + (Math.random() - 0.5) * fire.radius, fire.z + (Math.random() - 0.5) * fire.radius, 0xef4444, 3, 0.1, 0.5);
+        }
+
+        // Dégâts de brûlure sur le joueur s'il est au sol
+        if (player && !player.isCeilingProwling && !player.isInVent) {
+          if (Math.hypot(player.x - fire.x, player.z - fire.z) <= fire.radius) {
+            player.takeDamage?.(10 * safeDelta, null);
+          }
+        }
+
+        // Dégâts sur les humains non-protégés
+        for (const h of humans) {
+          if (h.isIncapacitated || h.isCocooned) continue;
+          if (Math.hypot(h.x - fire.x, h.z - fire.z) <= fire.radius) {
+            h.takeDamage(15 * safeDelta, null);
+            h.stress = Math.min(100, (h.stress || 0) + 10 * safeDelta);
+          }
+        }
+      }
+    }
+
+    // Chantier 129 : Capsule de Survie Cryogénique EEV Type 37 & Sabotage de Verrouillage (Alien 3)
+    sabotageEEVPod(pod) {
+      if (!pod || pod.isSabotaged || pod.isEjected) return false;
+      pod.isSabotaged = true;
+      audioManager.playElevatorCableSnap?.(pod.x, pod.z);
+      rendererEngine.addScreenShake?.(0.28, 0.2);
+      window.HiveSystems?.vfx?.burst?.(pod.x, pod.z, 0xef4444, 25, 0.25, 2.0);
+      showToast(`${pod.name.toUpperCase()} SABOTÉE : Verrous hydrauliques scellés, fuite d'évacuation impossible !`);
+      appendSensorLog(`[EEV TYPE 37] Système de largage neutralisé. Trappes de survie condamnées par l'acide.`, 'alert');
+      return true;
+    }
+
+    updateEEVPods(safeDelta) {
+      if (!this.eevEscapePods) return;
+      const humans = window.gameInstance?.humans || [];
+
+      for (const pod of this.eevEscapePods) {
+        if (pod.isSabotaged || pod.isEjected) continue;
+
+        if (pod.countdown > 0) {
+          pod.countdown -= safeDelta;
+          if (Math.random() < 0.2) {
+            window.HiveSystems?.vfx?.ring?.(pod.x, pod.z, 0xeab308, 3.5);
+          }
+          if (pod.countdown <= 0) {
+            pod.isEjected = true;
+            audioManager.playDepressurizationRoar?.(pod.x, pod.z);
+            showToast(`${pod.name.toUpperCase()} ÉJECTÉE DANS L'ESPACE : Les occupants ont échappé à la Ruche !`);
+            appendSensorLog(`[ÉJECTION EEV] Capsule de survie propulsée dans le vide.`, 'alert');
+          }
+          continue;
+        }
+
+        // Détection de survivants paniqués tentant l'évacuation
+        for (const h of humans) {
+          if (h.isIncapacitated || h.isCocooned || h.isSynthetic?.()) continue;
+          if ((h.stress || 0) >= 80 && Math.hypot(h.x - pod.x, h.z - pod.z) <= 4.5) {
+            pod.occupant = h;
+            pod.countdown = 20.0;
+            h.isIncapacitated = true;
+            if (h.mesh) rendererEngine.removeObject(h.mesh);
+            showToast(`ALERTE ÉVACUATION : Un survivant s'est barricadé dans la ${pod.name} ! Éjection imminente (20s) !`);
+            break;
+          }
+        }
+      }
+    }
+
     // Chantier 54 : Conduits de Vapeur Industriels Surchauffée & Vannes de Décharge (Alien 1979 / Aliens 1986)
     ruptureSteamVent(vent) {
       if (!vent || vent.isRuptured) return;
@@ -14648,6 +18953,8 @@
       vent.timer = 9.0;
       audioManager.playSteamBurstRupture?.(vent.x, vent.z);
       rendererEngine.addScreenShake?.(0.24, 0.18);
+      rendererEngine.addFloorFluidDecal?.(vent.x, vent.z, 2.5, 0x94a3b8, 22);
+      window.HiveSystems?.vfx?.spawnSteamCloud?.(vent.x, 1.2, vent.z, 6.0);
       window.HiveSystems?.vfx?.burst?.(vent.x, vent.z, 0xf1f5f9, 30, 0.3, 2.5);
       showToast('CONDUITE DE VAPEUR SURCHAUFFÉE ÉVENTRÉE : Geyser à 300°C libéré ! Les humains sont aveuglés et brûlés !');
       appendSensorLog(`[VAPEUR] Rupture de conduite haute pression. Température critique 300°C.`, 'alert');
@@ -14675,6 +18982,11 @@
               } else {
                 ent.takeDamage?.(35 * safeDelta);
                 ent.stress = 100;
+                ent.isBlinded = true;
+                ent.blindTimer = Math.max(ent.blindTimer || 0, 3.5);
+                if (Math.random() < 0.08) {
+                  audioManager.playHumanPanicScream?.(ent.x, ent.z);
+                }
                 if (Math.random() < 0.1) {
                   window.HiveSystems?.vfx?.floatingText?.(ent.x, 2.6, ent.z, '-35 BRÛLURE DE VAPEUR !', '#f97316', true);
                 }
@@ -14684,6 +18996,15 @@
 
           if (sv.timer <= 0) {
             sv.isRuptured = false;
+            sv.timer = 6 + Math.random() * 4;
+          }
+        } else {
+          // Purge de vapeur atmosphérique périodique (Alien 1979 / Nostromo)
+          sv.timer = (sv.timer ?? (5 + Math.random() * 4)) - safeDelta;
+          if (sv.timer <= 0) {
+            sv.timer = 6 + Math.random() * 4;
+            window.HiveSystems?.vfx?.spawnSteamCloud?.(sv.x, 1.4, sv.z, 2.4);
+            audioManager.playSteamVentHiss?.(sv.x, sv.z);
           }
         }
       }
@@ -14789,10 +19110,18 @@
 
       audioManager.playNapalmBarrelExplosion?.(barrel.x, barrel.z);
       rendererEngine.addScreenShake?.(0.48, 0.32);
+      rendererEngine.addFloorFluidDecal?.(barrel.x, barrel.z, 3.6, 0x1c1917, 32);
       window.HiveSystems?.vfx?.burst?.(barrel.x, barrel.z, 0xea580c, 45, 0.45, 3.2);
       window.HiveSystems?.vfx?.ring?.(barrel.x, barrel.z, 0xf97316, 7.5);
       showToast('DÉTONATION NAPALM USCM ! Barrière de feu persistante de 15s !');
       appendSensorLog(`[NAPALM] Détonation d'un baril de carburant. Incendie de zone à 800°C.`, 'alert');
+
+      // Neutralisation des caméras de sécurité dans l'onde de choc
+      (this.securityCameras || []).forEach((cam) => {
+        if (!cam.isDestroyed && Math.hypot(cam.x - barrel.x, cam.z - barrel.z) <= 6.5) {
+          this.destroySecurityCamera(cam, triggerEntity || playerCreature, 'explosion');
+        }
+      });
 
       // Dégâts initiaux massifs dans le rayon de déflagration (6.5m)
       const entities = [playerCreature, ...(window.gameInstance?.humans || [])];
@@ -15147,11 +19476,18 @@
     // Chantier 78 : Flares de Magnésium Luminescents USCM & Feux de Détresse (Aliens 1986)
     spawnMagnesiumFlare(x, z) {
       const mesh = window.HiveModelFactory?.createMagnesiumFlare?.();
+      // Wave 22 : Vraie lumière dynamique rouge-orangé sur la fusée au magnésium (Aliens 1986)
+      const light = typeof THREE !== 'undefined' ? new THREE.PointLight(0xff4500, 4.8, 16, 1.6) : null;
+      if (light) {
+        light.position.set(x, 0.55, z);
+        rendererEngine.propsGroup.add(light);
+      }
       const flare = {
         x,
         z,
         timer: 30.0,
-        mesh
+        mesh,
+        light
       };
       if (mesh) {
         mesh.position.set(x, 0.05, z);
@@ -15172,6 +19508,10 @@
       for (let i = this.magnesiumFlares.length - 1; i >= 0; i--) {
         const flare = this.magnesiumFlares[i];
         flare.timer -= safeDelta;
+        if (flare.light) {
+          const sputter = flare.timer < 4.0 ? Math.max(0.15, flare.timer / 4.0) : 1.0;
+          flare.light.intensity = (3.8 + Math.random() * 1.9) * sputter;
+        }
         if (Math.random() < 0.3) {
           window.HiveSystems?.vfx?.burst?.(flare.x, flare.z + 0.15, 0xff5722, 6, 0.12, 1.0);
         }
@@ -15186,6 +19526,7 @@
 
         if (flare.timer <= 0) {
           if (flare.mesh) rendererEngine.removeObject(flare.mesh);
+          if (flare.light) rendererEngine.removeObject(flare.light);
           this.magnesiumFlares.splice(i, 1);
         }
       }
@@ -15205,8 +19546,9 @@
         target.takeDamage?.(999, playerCreature);
         showToast(`EXÉCUTION ENVIRONNEMENTALE : ${target.name} broyé dans les mâchoires rotatives de Fiorina 161 ! (+80 Biomasse)`);
         appendSensorLog(`[TRÉMIE FIORINA] Hôte aspiré dans le broyeur à déchets. Déchiquetage industriel complet.`, 'bio');
-        if (window.gameInstance?.currentStage?.rtsBiomass !== undefined) {
-          window.gameInstance.currentStage.rtsBiomass += 80;
+        if (window.gameInstance?.currentStage?.biomass !== undefined) {
+          window.gameInstance.currentStage.biomass = Math.min(220, window.gameInstance.currentStage.biomass + 80);
+          window.gameInstance.currentStage.updateStats?.();
         }
         return true;
       }
@@ -15576,10 +19918,17 @@
         return false;
       }
       terminal.cooldown = 15.0;
+      audioManager.playTerminalKeystroke?.(terminal.x, terminal.z);
       audioManager.playMuthurBootKeyboard?.(terminal.x, terminal.z);
-      rendererEngine.addScreenShake?.(0.2, 0.15);
+      rendererEngine.addScreenShake?.(0.32, 0.22);
+      // Flash vert CRT volumétrique (ondes phosphorescentes P31 et particules cathodiques)
+      window.HiveSystems?.vfx?.ring?.(terminal.x, 1.8, terminal.z, 0x39ff14, 9.0);
+      window.HiveSystems?.vfx?.burst?.(terminal.x, 1.8, terminal.z, 0x39ff14, 38, 0.25, 2.8);
+      window.HiveSystems?.vfx?.floatingText?.(terminal.x, 3.4, terminal.z, 'OVERRIDE M.U.T.H.U.R. ACCEPTÉ [DIRECTIVE 937]', '#39ff14', true);
+      window.HiveSystems?.unlockCodex?.(['codex_order_937', 'journal_orson_transmission', 'codex_apollo_self_destruct']);
+      window.HiveSystems?.narrative?.('M.U.T.H.U.R. 6000 // DIRECTIVE 937', 'Priorité absolue : préserver le spécimen. Équipage sacrifiable. Conduits déverrouillés.');
       showToast(`M.U.T.H.U.R. 6000 ACCÉDÉE : Faux ordre d'évacuation diffusé ! Équipes KAPPA désorientées !`);
-      appendSensorLog(`[M.U.T.H.U.R. 6000] Override manuel IA centrale. Fausse brèche coque déclarée. Conduits ventilés.`, 'alert');
+      appendSensorLog(`[M.U.T.H.U.R. 6000] Override manuel IA centrale accepté [DIRECTIVE 937]. Fausse brèche coque déclarée. Conduits ventilés.`, 'alert');
       const humans = window.gameInstance?.humans || [];
       humans.forEach((h) => {
         if (!h.isIncapacitated && !h.isCocooned) {
@@ -15597,6 +19946,18 @@
       for (const mt of this.muthurTerminals) {
         if (mt.cooldown > 0) {
           mt.cooldown -= safeDelta;
+        }
+        if (mt.mesh) {
+          const isCooling = mt.cooldown > 0;
+          mt.blinkTimer = (mt.blinkTimer || 0) + safeDelta * (isCooling ? 8.0 : 2.5);
+          const intensity = isCooling ? 0.6 + Math.sin(mt.blinkTimer) * 0.45 : 1.2 + Math.sin(mt.blinkTimer) * 0.18;
+          for (let s = 0; s < 4; s++) {
+            const screen = mt.mesh.getObjectByName(`muthur_screen_glow_${s}`);
+            if (screen?.material?.emissive) {
+              screen.material.emissiveIntensity = intensity;
+              screen.material.emissive.setHex(isCooling ? 0xf59e0b : 0x22c55e);
+            }
+          }
         }
       }
     }
@@ -15909,23 +20270,55 @@
     shatterCryoStasisPod(pod) {
       if (!pod || pod.isShattered) return false;
       pod.isShattered = true;
+
+      // 1. Audio procédural 1:1 de bris et réveil cryogénique
+      audioManager.playCryoPodGlassCrack?.(pod.x, pod.z);
+      audioManager.playCryoVentHiss?.(pod.x, pod.z);
+      audioManager.playStasisAwakeningGasp?.(pod.x, pod.z);
       audioManager.playCryoStasisRupture?.(pod.x, pod.z);
+
+      // 2. Feedback VFX : dispersion d'éclats de verre, fumée d'azote blanc-bleuté et flaque cryogénique
       rendererEngine.addScreenShake?.(0.38, 0.25);
+      rendererEngine.addFloorFluidDecal?.(pod.x, pod.z, 3.2, 0x93c5fd, 35);
+      window.HiveSystems?.vfx?.cryoVaporPlume?.(pod.x, 1.2, pod.z, 16);
+      window.HiveSystems?.vfx?.burst?.(pod.x, pod.z, 0xe0f2fe, 36, 0.22, 2.2);
       window.HiveSystems?.vfx?.burst?.(pod.x, pod.z, 0x38bdf8, 38, 0.25, 2.5);
       window.HiveSystems?.vfx?.ring?.(pod.x, pod.z, 0x0284c7, 6.5);
+      window.HiveSystems?.vfx?.floatingText?.(pod.x, 3.2, pod.z, 'DÉCONGÉLATION FORCÉE (-180°C)', '#93c5fd', true);
+
+      // 3. Modification géométrique 3D du mesh
+      if (pod.mesh) {
+        pod.mesh.traverse((child) => {
+          if (child.isMesh && child.name) {
+            if (child.name.includes('glass') || child.name.includes('canopy')) {
+              child.rotation.x = -0.75;
+              child.position.y += 0.45;
+            }
+            if (child.name.includes('piston')) {
+              child.rotation.x = -0.45;
+            }
+            if (child.name.includes('led') || child.name.includes('status')) {
+              child.material?.color?.setHex(0xef4444);
+              child.material?.emissive?.setHex(0xdc2626);
+            }
+          }
+        });
+      }
 
       if (pod.hasColonist) {
         pod.hasColonist = false;
-        // Spawne un colon civil en état de choc post-hypersommeil prêt pour l'infection
+        // Spawne un colon civil en état de choc post-hypersommeil avec état d'hypothermie
         const colonist = new HumanAI(55, 'civilian', pod.x + 1.2, pod.z + 0.8, 'Colon Réveillé de Stase');
         colonist.hp = 60;
         colonist.maxHp = 60;
         colonist.stress = 100;
-        colonist.staggerTimer = 4.5;
+        colonist.staggerTimer = 3.5;
+        colonist.speedMultiplier = 0.5;
+        colonist.isHypothermic = true;
         colonist.createMesh();
         window.gameInstance?.humans.push(colonist);
         showToast('VERRIÈRE CRYOGÉNIQUE BRISÉE : Décompression d\'azote liquide et colon désorienté éjecté du caisson !');
-        appendSensorLog(`[STASE CRYOGÉNIQUE] Verrière fracturée à (${Math.round(pod.x)}, ${Math.round(pod.z)}). Hôte viable libéré.`, 'alert');
+        appendSensorLog(`[STASE CRYOGÉNIQUE] Verrière fracturée à (${Math.round(pod.x)}, ${Math.round(pod.z)}). Hôte viable libéré sous choc hypothermique.`, 'alert');
       }
       return true;
     }
@@ -15992,6 +20385,23 @@
       return true;
     }
 
+    // Chantier 118 : Dissolution Caustique de Barbelés USCM par Acide Moléculaire
+    meltBarbedWireWithAcid(spool) {
+      if (!spool || spool.isCut) return false;
+      spool.hp = 0;
+      spool.isCut = true;
+      if (spool.mesh) rendererEngine.removeObject(spool.mesh);
+      const idx = this.colliders.indexOf(spool.collider);
+      if (idx >= 0) this.colliders.splice(idx, 1);
+      audioManager.playAcidBurn?.(spool.x, spool.z);
+      rendererEngine.addScreenShake?.(0.22, 0.14);
+      window.HiveSystems?.vfx?.burst?.(spool.x, spool.z, 0x84cc16, 28, 0.22, 1.8);
+      window.HiveSystems?.vfx?.floatingText?.(spool.x, 2.6, spool.z, "BARBELÉS FONDOIR D'ACIDE !", '#84cc16', true);
+      showToast("BARBELÉS DISSOUS À L'ACIDE : Les fils d'acier trempé se liquéfient en scories caustiques !");
+      appendSensorLog(`[CORROSION CAUSTIQUE] Concertina barbelé dissous au sang acide à (${Math.round(spool.x)}, ${Math.round(spool.z)}). Voie dégagée.`, 'alert');
+      return true;
+    }
+
     deployBarbedWire(x, z) {
       const spool = {
         id: `wire_${Date.now()}`,
@@ -16024,14 +20434,37 @@
 
     updateBarbedWireSpools(safeDelta) {
       if (!this.barbedWireSpools) return;
+      const acidEffects = window.HiveSystems?.vfx?.effects || [];
       for (const bw of this.barbedWireSpools) {
         if (bw.isCut) continue;
+
+        // Chantier 118 : Dissolution automatique au contact d'une flaque ou gerbe d'acide
+        const touchingAcid = acidEffects.some((ef) => ef.acidPool && Math.hypot(ef.x - bw.x, ef.z - bw.z) <= (ef.radius + 1.2));
+        if (touchingAcid) {
+          this.meltBarbedWireWithAcid(bw);
+          continue;
+        }
+
         if (!playerCreature.isCeilingProwling && !playerCreature.isInVent) {
           if (Math.hypot(playerCreature.x - bw.x, playerCreature.z - bw.z) <= 2.2) {
             audioManager.playBarbedWireElectrocution?.(playerCreature.x, playerCreature.z);
             playerCreature.takeDamage?.(18 * safeDelta);
             playerCreature.speed = playerCreature.getAdultProfile().speed * 0.5;
             window.HiveSystems?.vfx?.floatingText?.(playerCreature.x, 2.5, playerCreature.z, '-18 BARBELÉ RASOIR !', '#38bdf8', false);
+          }
+        }
+
+        // Chantier 118 : Entrave et lacération des humains non-synthétiques
+        const humans = window.gameInstance?.humans || [];
+        for (const h of humans) {
+          if (h.isIncapacitated || h.isCocooned) continue;
+          if (Math.hypot(h.x - bw.x, h.z - bw.z) <= 1.8) {
+            const isSynth = h.isSynthetic ? h.isSynthetic() : false;
+            if (!isSynth) {
+              h.takeDamage(14 * safeDelta);
+              h.stress = Math.min(100, (h.stress || 0) + 20 * safeDelta);
+              window.HiveSystems?.vfx?.burst?.(h.x, h.z, 0xb91c1c, 2, 0.05, 0.4);
+            }
           }
         }
       }
@@ -16347,6 +20780,42 @@
       });
       showToast('TRANSPORT M577 APC SABOTÉ : Turbine en surchauffe critique, déflagration de zone !');
       appendSensorLog(`[M577 APC] Générateur du blindé USCM surchauffé et détruit. Déflagration d'incinération.`, 'alert');
+      window.HiveSystems?.unlockCodex?.(['codex_m577_apc']);
+      window.HiveSystems?.narrative?.('CAPORAL HICKS // USCM', '« Le blindé M577 est en feu ! Coupez la tourelle Boyars et repliez-vous ! »', 4200);
+      return true;
+    }
+
+    // Wave 27 : Sabotage tactique des 7 véhicules du lore stationnés (Cheyenne, Transit Seegson, P-5000, Daihotai, Weyland Loader, ÉCHO-12, Seegson Tug)
+    sabotageStationedVehicle(veh) {
+      if (!veh || veh.isSabotaged) return false;
+      veh.isSabotaged = true;
+      audioManager.playHeavyImpact?.(veh.x, veh.z);
+      audioManager.playGrenadeExplode?.(veh.x, veh.z);
+      rendererEngine.addScreenShake?.(0.55, 0.38);
+      window.HiveSystems?.vfx?.burst?.(veh.x, veh.z, veh.color || 0xf97316, 42, 0.3, 2.8);
+      window.HiveSystems?.vfx?.ring?.(veh.x, veh.z, veh.color || 0xf97316, veh.radius || 6.5);
+      if (veh.id === 'daihotai_tractor' || veh.id === 'echo12_salvage_tug') {
+        window.HiveSystems?.vfx?.spawnSteamCloud?.(veh.x, 1.8, veh.z, 5.5);
+      }
+      const humans = window.gameInstance?.humans || [];
+      humans.forEach((h) => {
+        if (h.isIncapacitated || h.isCocooned) return;
+        const dist = Math.hypot(h.x - veh.x, h.z - veh.z);
+        if (dist <= (veh.radius || 6.5)) {
+          h.takeDamage(veh.damage || 115, playerCreature);
+          h.staggerTimer = 2.6;
+          h.stress = Math.min(100, (h.stress || 0) + 45);
+          window.HiveSystems?.vfx?.floatingText?.(h.x, 3.0, h.z, `-${veh.damage || 115} ${veh.name.toUpperCase()} !`, '#f97316', true);
+        }
+      });
+      if (Array.isArray(veh.codexIds) && veh.codexIds.length) {
+        window.HiveSystems?.unlockCodex?.(veh.codexIds);
+      }
+      if (veh.narrator && veh.transmission) {
+        window.HiveSystems?.narrative?.(veh.narrator, veh.transmission, 4500);
+      }
+      showToast(veh.toast || `${veh.name} saboté !`);
+      appendSensorLog(veh.log || `[VÉHICULE] ${veh.name} neutralisé.`, 'alert');
       return true;
     }
 
@@ -16927,6 +21396,8 @@
       gen.isSuppressed = true;
       gen.suppressionTimer = 18.0;
       audioManager.playHalonGasHiss?.(gen.x, gen.z);
+      audioManager.playHalonKlaxonWarning?.(gen.x, gen.z);
+      rendererEngine.addFloorFluidDecal?.(gen.x, gen.z, 3.4, 0x94a3b8, 30);
       rendererEngine.addScreenShake?.(0.35, 0.25);
       window.HiveSystems?.vfx?.ring?.(gen.x, gen.z, 0xf8fafc, 16.0);
       window.HiveSystems?.vfx?.burst?.(gen.x, gen.z, 0xe2e8f0, 60, 0.45, 3.5);
@@ -16941,6 +21412,19 @@
         if (!hgg.isSuppressed) return;
         hgg.suppressionTimer -= safeDelta;
         if (hgg.suppressionTimer > 0) {
+          if (window.playerCreature && Math.hypot(window.playerCreature.x - hgg.x, window.playerCreature.z - hgg.z) <= 12.0) {
+            window.playerCreature.isInMist = true;
+          }
+          (window.gameInstance?.humans || []).forEach((h) => {
+            if (h.isIncapacitated || h.isCocooned || ['synthetic', 'android'].includes(h.type)) return;
+            if (Math.hypot(h.x - hgg.x, h.z - hgg.z) <= 12.0) {
+              h.stress = 100;
+              h.takeDamage?.(8 * safeDelta);
+              if (Math.random() < 0.04) {
+                audioManager.playHumanChokingGasp?.(h.x, h.z);
+              }
+            }
+          });
           if (Math.random() < 0.1) {
             window.HiveSystems?.vfx?.burst?.(hgg.x, hgg.z, 0xf8fafc, 12, 0.25, 2.2);
           }
@@ -17158,20 +21642,26 @@
     consultMuthurBioScan(consoleProp) {
       if (!consoleProp || consoleProp.isConsulted) return false;
       consoleProp.isConsulted = true;
+      audioManager.playTerminalKeystroke?.(consoleProp.x, consoleProp.z);
       audioManager.playMuthurBioScanHeartbeat?.(consoleProp.x, consoleProp.z);
       rendererEngine.addScreenShake?.(0.2, 0.15);
-      window.HiveSystems?.vfx?.ring?.(consoleProp.x, consoleProp.z, 0x22c55e, 14.0);
+      window.HiveSystems?.vfx?.ring?.(consoleProp.x, consoleProp.z, 0x06b6d4, 14.0);
+      window.HiveSystems?.vfx?.burst?.(consoleProp.x, 1.8, consoleProp.z, 0x06b6d4, 24, 0.2, 1.8);
 
       const humans = window.gameInstance?.humans || [];
       const aliveCount = humans.filter((h) => !h.isIncapacitated && !h.isCocooned).length;
+      const cocoonedCount = humans.filter((h) => h.isCocooned).length;
+      const deadCount = humans.filter((h) => h.isIncapacitated).length;
       const viableCount = humans.filter((h) => h.hostEligibility === 'viable' && !h.usedAsHost).length;
 
       // Bonus de biomasse par décryptage des biosignaux MUTHUR
       if (window.gameInstance?.currentStage?.huntReserve !== undefined) {
         window.gameInstance.currentStage.huntReserve = Math.min(100, window.gameInstance.currentStage.huntReserve + 40);
       }
+      window.HiveSystems?.vfx?.floatingText?.(consoleProp.x, 2.8, consoleProp.z, `BIOSCAN MUTHUR : ${aliveCount} VIVANTS / ${viableCount} HÔTES`, '#06b6d4', true);
       showToast(`BIO-SCAN MUTHUR 6000 : Télémétrie acquise ! ${aliveCount} signaux vitaux détectés, dont ${viableCount} hôtes viables (+40 Réserve de chasse) !`);
-      appendSensorLog(`[MUTHUR 6000] Bioscan télémétrique synchronisé. Cartographie des fréquences cardiaques achevée.`, 'bio');
+      appendSensorLog(`[MUTHUR 6000] Bioscan télémétrique : ${aliveCount} sujets actifs, ${cocoonedCount} en cocon de ruche, ${deadCount} pertes confirmées.`, 'bio');
+      window.HiveSystems?.ui?.showBioScanDiagnostic?.(humans);
       return true;
     }
 
@@ -18130,6 +22620,8 @@
       ext.isDischarged = true;
       ext.gasTimer = 14.0;
       audioManager.playHalonDischargeHiss?.(ext.x, ext.z);
+      audioManager.playHalonKlaxonWarning?.(ext.x, ext.z);
+      rendererEngine.addFloorFluidDecal?.(ext.x, ext.z, 3.4, 0x94a3b8, 30);
       rendererEngine.addScreenShake?.(0.35, 0.25);
       window.HiveSystems?.vfx?.burst?.(ext.x, ext.z, 0x94a3b8, 48, 0.45, 3.5);
       window.HiveSystems?.vfx?.ring?.(ext.x, ext.z, 0x64748b, 14.0);
@@ -18140,6 +22632,9 @@
           h.shootCooldown = Math.max(h.shootCooldown || 0, 4.5);
           h.stress = 100;
           h.staggerTimer = 2.5;
+          if (!['synthetic', 'android'].includes(h.type)) {
+            audioManager.playHumanChokingGasp?.(h.x, h.z);
+          }
           window.HiveSystems?.vfx?.floatingText?.(h.x, 2.8, h.z, 'HYPOXIE GAZ HALON 1301 !', '#94a3b8', true);
         }
       });
@@ -18153,6 +22648,19 @@
       (this.halonExtinguishers || []).forEach((h) => {
         if (h.isDischarged && h.gasTimer > 0) {
           h.gasTimer -= safeDelta;
+          if (window.playerCreature && Math.hypot(window.playerCreature.x - h.x, window.playerCreature.z - h.z) <= 10.0) {
+            window.playerCreature.isInMist = true;
+          }
+          (window.gameInstance?.humans || []).forEach((hum) => {
+            if (hum.isIncapacitated || hum.isCocooned || ['synthetic', 'android'].includes(hum.type)) return;
+            if (Math.hypot(hum.x - h.x, hum.z - h.z) <= 10.0) {
+              hum.stress = 100;
+              hum.takeDamage?.(8 * safeDelta);
+              if (Math.random() < 0.04) {
+                audioManager.playHumanChokingGasp?.(hum.x, hum.z);
+              }
+            }
+          });
         }
       });
     }
@@ -20108,11 +24616,18 @@
       const humans = window.gameInstance?.humans || [];
       humans.forEach((h) => {
         if (!h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - sluice.x, h.z - sluice.z) <= 8.0) {
+          h.isMoltenLeadCoated = true;
+          h.moltenLeadTimer = 14.0;
           h.takeDamage?.(380, playerCreature);
           h.staggerTimer = 5.0;
           window.HiveSystems?.vfx?.floatingText?.(h.x, 3.4, h.z, '-380 COULÉE DE PLOMB EN FUSION !', '#f97316', true);
         }
       });
+      if (Math.hypot(playerCreature.x - sluice.x, playerCreature.z - sluice.z) <= 8.0) {
+        playerCreature.isMoltenLeadCoated = true;
+        playerCreature.moltenLeadTimer = 14.0;
+        window.HiveSystems?.vfx?.floatingText?.(playerCreature.x, 3.2, playerCreature.z, 'MANTEAU DE PLOMB EN FUSION (14s) !', '#f97316', true);
+      }
       this.applyHullStress(4.5);
       resinGrid.damageResinNodes?.(sluice.x, sluice.z, 8.0, 'fire');
       showToast('VANNE DE COULÉE OUVERTE : Torrents de plomb liquide incinérant le secteur bas !');
@@ -20124,6 +24639,10 @@
       (this.leadDrainageSluices || []).forEach((ls) => {
         if (ls.isOpen && ls.openTimer > 0) {
           ls.openTimer -= safeDelta;
+          if (Math.hypot(playerCreature.x - ls.x, playerCreature.z - ls.z) <= 4.5) {
+            playerCreature.isMoltenLeadCoated = true;
+            playerCreature.moltenLeadTimer = 14.0;
+          }
           if (ls.openTimer <= 0) ls.isOpen = false;
         }
       });
@@ -20894,14 +25413,24 @@
       const t = performance.now() * 0.003;
       (this.wave31Props || []).forEach((p, idx) => {
         if (!p.mesh) return;
+        const animMesh = p.mesh.children?.find((c) => c.name === p.anim);
         if (p.isTriggered) {
           p.resetTimer -= safeDelta;
-          const animMesh = p.mesh.children?.find((c) => c.name === p.anim);
           if (animMesh) {
             if (p.spin) animMesh.rotation.y += safeDelta * 9.0;
             else animMesh.position.y += Math.sin(t * 6 + idx) * safeDelta * 0.6;
           }
           if (p.resetTimer <= 0) p.isTriggered = false;
+        } else if (animMesh) {
+          // Animation mécanique continue d'ambiance industrielle (turbines, ventilateurs, tambours, antennes, pistons)
+          if (p.spin) {
+            animMesh.rotation.y += safeDelta * 1.5;
+          } else if (p.anim && (p.anim.includes('fan') || p.anim.includes('blade') || p.anim.includes('rotor') || p.anim.includes('turbine') || p.anim.includes('centrifuge') || p.anim.includes('dish') || p.anim.includes('drum'))) {
+            animMesh.rotation.y += safeDelta * 2.0;
+          } else if (p.anim && (p.anim.includes('rod') || p.anim.includes('piston') || p.anim.includes('needle') || p.anim.includes('indicator') || p.anim.includes('arm'))) {
+            if (p.baseAnimY === undefined) p.baseAnimY = animMesh.position.y;
+            animMesh.position.y = p.baseAnimY + Math.sin(t * 2.2 + idx * 1.4) * 0.06;
+          }
         }
         if (!p.mesh.visible) return;
         // Audit QA #102 : Pulsation émissive diégétique (voyants, fluides et métal en fusion)
@@ -20933,14 +25462,23 @@
       }
     }
 
-    // Audit QA #101 : Grincements Métalliques Lointains de la Coque
+    // Audit QA #101 & Wave 20 : Grincements Métalliques, Coque Caverneuse & Bourdonnement Néon
     updateAmbientHullCreaks(safeDelta) {
       this.creakTimer -= safeDelta;
       if (this.creakTimer > 0) return;
       this.creakTimer = 9 + Math.random() * 12;
       const ang = Math.random() * Math.PI * 2;
-      const dist = 28 + Math.random() * 14;
-      audioManager.playDistantMetalCreak?.(playerCreature.x + Math.cos(ang) * dist, playerCreature.z + Math.sin(ang) * dist);
+      const dist = 24 + Math.random() * 16;
+      const sx = playerCreature.x + Math.cos(ang) * dist;
+      const sz = playerCreature.z + Math.sin(ang) * dist;
+      const roll = Math.random();
+      if (roll < 0.45) {
+        audioManager.playDistantMetalCreak?.(sx, sz);
+      } else if (roll < 0.8) {
+        audioManager.playCavernousHullCreak?.(sx, sz);
+      } else {
+        audioManager.playFluorescentBuzz?.(playerCreature.x + Math.cos(ang) * 8, playerCreature.z + Math.sin(ang) * 8);
+      }
     }
 
     // Audit QA #104 : Invite d'Interaction Contextuelle sur le HUD (nom + distance du dispositif proche)
@@ -21017,17 +25555,25 @@
       }
     }
 
-    // Audit QA #109 : Resserrement Dynamique du FOV Caméra en Traque Furtive
+    // Wave 28 : Identification temps réel du secteur MNEMOSYNE (HUD, brouillard adaptatif & transmissions)
+    getSectorInfo(x, z) {
+      if (x <= -15 && z <= -25) return { id: 'cryo_med', code: 'SEC-01', name: 'BAIE CRYO-MÉDICALE', color: '#38bdf8', fogHex: 0x071522 };
+      if (x >= 15 && z <= -25) return { id: 'armory_kappa', code: 'SEC-02', name: 'ARMURERIE KAPPA', color: '#f59e0b', fogHex: 0x12100a };
+      if (x <= -15 && z >= 25) return { id: 'reactor_core', code: 'SEC-03', name: 'RÉACTEUR THERMIQUE', color: '#f97316', fogHex: 0x160e0a };
+      if (x >= 15 && z >= 25) return { id: 'hive_nursery', code: 'SEC-04', name: 'NURSERIE BIO-RÉSINE', color: '#a855f7', fogHex: 0x11091c };
+      if (x >= 50 && Math.abs(z) <= 20) return { id: 'eva_airlock', code: 'SEC-05', name: 'SAS EVA — PASSERELLE EST', color: '#06b6d4', fogHex: 0x06151c };
+      if (Math.abs(x) < 15 && Math.abs(z) <= 25) return { id: 'palimpseste_core', code: 'SEC-00', name: 'NOYAU PALIMPSESTE', color: '#39ff14', fogHex: 0x08130e };
+      return { id: 'central_corridor', code: 'SEC-C', name: 'COURSIVE CENTRALE', color: '#94a3b8', fogHex: 0x0a0f18 };
+    }
+
+    // Audit QA #109 & Wave 28 : Resserrement Dynamique du FOV Caméra en Traque Furtive (coordonné avec setCameraTarget)
     updateCameraStalkFOV(safeDelta) {
       if (!rendererEngine?.camera) return;
       const humans = window.gameInstance?.humans || [];
       const stalking = humans.some((h) => !h.isIncapacitated && !h.isCocooned && (h.state === 'patrol' || h.state === 'investigate' || !h.alertLevel) && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 9.0);
-      const targetFov = stalking ? 53 : 60;
-      const curFov = rendererEngine.camera.fov || 60;
-      if (Math.abs(curFov - targetFov) > 0.1) {
-        rendererEngine.camera.fov += (targetFov - curFov) * Math.min(1.0, safeDelta * 2.8);
-        rendererEngine.camera.updateProjectionMatrix();
-      }
+      const targetOffset = stalking ? 3.0 : 0.0;
+      const curOffset = rendererEngine._stalkFovOffset || 0;
+      rendererEngine._stalkFovOffset = curOffset + (targetOffset - curOffset) * Math.min(1.0, safeDelta * 2.8);
     }
 
     // Audit QA #112 : Condensation et Gouttes de Suintement Industrielles
@@ -21151,6 +25697,9 @@
       if (!Number.isFinite(nextX) || !Number.isFinite(nextZ)) return true;
       if (Math.abs(nextX) >= 73.4 - padding || Math.abs(nextZ) >= 73.4 - padding) return true;
       for (const col of this.colliders) {
+        if (col.disabled) continue;
+        if (col.isMonorailHoist && col.hoistRef && !col.hoistRef.isDropped) continue;
+        if (col.isDuctSplitter && (window.playerCreature?.isInVent || window.playerCreature?.isCeilingProwling)) continue;
         const minX = col.minX - padding;
         const maxX = col.maxX + padding;
         const minZ = col.minZ - padding;
@@ -21400,7 +25949,35 @@
       }
       const el = document.getElementById('hive-resin');
       if (el) el.textContent = `${this.totalCoverage}%`;
+      window.HiveSystems?.unlockCodex?.(['codex_nursery', 'codex_economie_ruche']);
       return true;
+    }
+    // Wave 28 : Pulsation bioluminescente organique vivante sur les nappes de bio-résine de la Ruche
+    update(time = 0) {
+      if (!this.nodes || this.nodes.length === 0 || rendererEngine?.reduceMotion) return;
+      for (let i = 0; i < this.nodes.length; i++) {
+        const node = this.nodes[i];
+        if (!node?.mesh) continue;
+        const pulse = 0.34 + 0.26 * Math.sin(time * 2.1 + i * 0.9);
+        const firstChild = node.mesh.children[0];
+        if (firstChild?.material && 'emissiveIntensity' in firstChild.material) {
+          firstChild.material.emissiveIntensity = pulse;
+        }
+        const breath = 1 + 0.015 * Math.sin(time * 1.4 + i * 1.3);
+        node.mesh.scale.set(breath, 1, breath);
+      }
+    }
+    // Chantier 112 : Réseau Synaptique de Bio-Résine — Détection de présence sur nappe organique
+    getResin(x, z) {
+      if (!this.nodes || this.nodes.length === 0) return 0;
+      for (let i = 0; i < this.nodes.length; i++) {
+        const node = this.nodes[i];
+        const dist = Math.hypot(node.x - x, node.z - z);
+        if (dist <= (node.radius || 6)) {
+          return Math.max(0.25, 1 - dist / ((node.radius || 6) * 1.15));
+        }
+      }
+      return 0;
     }
     // Audit QA #83 : Dégradation Structurelle de la Résine Organique sous Impact Acide / Flammes
     damageResinNodes(x, z, radius = 5.0, damageType = 'acid') {
@@ -21412,12 +25989,16 @@
       const textColor = isAcid ? '#84cc16' : '#f97316';
 
       affectedNodes.forEach((node) => {
+        node.radius = Math.max(1.5, (node.radius || 6) * 0.82);
         if (node.mesh) {
           node.mesh.scale.multiplyScalar(0.82);
           window.HiveSystems?.vfx?.burst?.(node.x, node.z, vfxColor, 20, 0.25, 1.8);
           window.HiveSystems?.vfx?.floatingText?.(node.x, 1.5, node.z, textLabel, textColor, false);
         }
       });
+      this.totalCoverage = Math.max(0, this.totalCoverage - affectedNodes.length * 2);
+      const el = document.getElementById('hive-resin');
+      if (el) el.textContent = `${this.totalCoverage}%`;
       if (isAcid) {
         audioManager.playAcidBurnSizzle?.(x, z);
       } else {
@@ -21446,9 +26027,22 @@
     if (!logBox) return;
     const line = document.createElement('div');
     line.className = `log-line ${type}`;
-    line.textContent = message;
+
+    const now = new Date();
+    const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}:${String(now.getSeconds()).padStart(2, '0')}`;
+
+    const timeSpan = document.createElement('span');
+    timeSpan.className = 'log-timestamp';
+    timeSpan.textContent = `[${timeStr}]`;
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'log-text';
+    textSpan.textContent = message;
+
+    line.appendChild(timeSpan);
+    line.appendChild(textSpan);
     logBox.appendChild(line);
-    while (logBox.children.length > 40) logBox.firstElementChild.remove();
+    while (logBox.children.length > 50) logBox.firstElementChild.remove();
     logBox.scrollTop = logBox.scrollHeight;
   }
 
@@ -21497,12 +26091,71 @@
     model.scale.copy(basePose.scale);
     rig.resetPose?.();
 
-    const locomotion = Array.isArray(rig.roles?.locomotion) ? rig.roles.locomotion : [];
-    locomotion.forEach((joint, index) => {
-      const alternating = index % 2 === 0 ? 1 : -1;
-      joint.rotation.x += Math.sin(phase + index * 0.7) * 0.42 * movement * alternating;
-      joint.rotation.z += Math.cos(phase * 0.5 + index) * 0.08 * movement;
-    });
+    // 1. CYCLE DE FOULEE SYNCHRONISE (Arachnide 8 Pattes vs Quadrupede vs Bipede)
+    const joints = rig.joints || {};
+    const isArachnid = model.name?.includes('facehugger') || (joints.legs && joints.legs.length >= 8);
+    const isQuadruped = !isArachnid && ((joints.legs && joints.legs.length >= 4) || model.name?.includes('runner') || model.name?.includes('crusher'));
+    if (isArachnid && joints.legs) {
+      const arachPhase = phase * 3.1;
+      joints.legs.forEach((leg, idx) => {
+        const side = idx < 4 ? -1 : 1;
+        const row = idx % 4;
+        const wave = arachPhase + row * 0.85 + (side > 0 ? Math.PI : 0);
+        leg.rotation.x += Math.sin(wave) * 0.45 * movement;
+        leg.rotation.z += Math.cos(wave) * 0.25 * movement * side;
+        const knee = model.getObjectByName(`crawler_knee_${idx}`);
+        if (knee) knee.rotation.z += Math.sin(wave + 0.5) * 0.35 * movement * side;
+      });
+      model.position.y += Math.abs(Math.sin(arachPhase * 2)) * 0.025 * movement;
+    } else if (isQuadruped && joints.legs) {
+      const quadPhase = phase * 2.2;
+      joints.legs.forEach((leg, idx) => {
+        const pairPhase = (idx === 0 || idx === 3) ? quadPhase : (quadPhase + Math.PI);
+        leg.rotation.x += Math.sin(pairPhase) * 0.62 * movement;
+        leg.rotation.z += Math.cos(pairPhase) * 0.12 * movement;
+      });
+      model.rotation.x += Math.sin(quadPhase) * 0.08 * movement;
+    } else if (joints.leftLeg && joints.rightLeg) {
+      joints.leftLeg.rotation.x += Math.sin(phase) * 0.58 * movement;
+      joints.leftLeg.rotation.z += Math.cos(phase) * 0.06 * movement;
+      joints.rightLeg.rotation.x += Math.sin(phase + Math.PI) * 0.58 * movement;
+      joints.rightLeg.rotation.z += Math.cos(phase + Math.PI) * 0.06 * movement;
+      if (joints.leftArm) joints.leftArm.rotation.x += -Math.sin(phase) * 0.44 * movement;
+      if (joints.rightArm) joints.rightArm.rotation.x += -Math.sin(phase + Math.PI) * 0.44 * movement;
+      model.position.y += Math.abs(Math.sin(phase)) * 0.05 * movement;
+      model.rotation.y += Math.sin(phase) * 0.04 * movement;
+    } else {
+      const locomotion = Array.isArray(rig.roles?.locomotion) ? rig.roles.locomotion : [];
+      locomotion.forEach((joint, index) => {
+        const alternating = index % 2 === 0 ? 1 : -1;
+        joint.rotation.x += Math.sin(phase + index * 0.7) * 0.42 * movement * alternating;
+        joint.rotation.z += Math.cos(phase * 0.5 + index) * 0.08 * movement;
+      });
+    }
+
+    // 2. ONDULATION CAUDALE ORGANIQUE SINUSOIDALE CONTINUE (Queue / Osselets)
+    const tail = model.getObjectByName('segmented_tail') || model.getObjectByName('tailMesh') || model.getObjectByName('crawler_tail_root');
+    if (tail) {
+      const tailSpeed = 1.5 + movement * 1.6;
+      const horizontalSway = Math.sin(phase * tailSpeed) * (0.22 + movement * 0.32) + Math.sin(phase * tailSpeed * 2.2) * 0.08;
+      const verticalWave = Math.cos(phase * tailSpeed * 0.8) * (0.08 + movement * 0.12);
+      tail.rotation.y += horizontalSway;
+      tail.rotation.x += verticalWave;
+
+      const vertebrae = tail.userData?.vertebrae || tail.children?.filter((c) => c.name?.includes('vertebra') || c.name?.includes('segment') || c.name === 'tail_blade');
+      if (vertebrae && vertebrae.length > 0) {
+        vertebrae.forEach((vert, vIdx) => {
+          const delay = vIdx * 0.36;
+          vert.rotation.y = Math.sin(phase * tailSpeed - delay) * (0.09 + movement * 0.14);
+          vert.rotation.x = Math.cos(phase * tailSpeed * 0.8 - delay * 0.7) * (0.04 + movement * 0.06);
+        });
+      }
+      if (attack > 0) {
+        const whipEnv = Math.sin(Math.min(1, Math.max(0, attack)) * Math.PI);
+        tail.rotation.x += whipEnv * 0.86;
+        tail.rotation.z += Math.sin(whipEnv * Math.PI * 2) * 0.34;
+      }
+    }
 
     const attackJoints = Array.isArray(rig.roles?.attack) ? rig.roles.attack : [];
     attackJoints.forEach((joint, index) => {
@@ -21511,13 +26164,222 @@
       joint.rotation.z += envelope * (index % 2 === 0 ? 0.18 : -0.18);
     });
 
+    // 3. EXTENSION DYNAMIQUE DES DOUBLES MACHOIRES INTERNES & SALIVE VISQUEUSE THREE.JS
     if (!Object.prototype.hasOwnProperty.call(model.userData, 'runtimeInnerJaw')) {
       model.userData.runtimeInnerJaw = model.getObjectByName('pharyngeal_jaw_slider') || null;
     }
     const innerJaw = model.userData.runtimeInnerJaw;
     if (innerJaw) {
-      const extension = Math.sin(Math.min(1, Math.max(0, attack)) * Math.PI);
-      innerJaw.position.z = innerJaw.userData.retractedZ + extension * innerJaw.userData.extensionLength;
+      const attEnv = Math.min(1, Math.max(0, attack));
+      const punchCurve = Math.pow(Math.sin(attEnv * Math.PI), 0.42);
+      innerJaw.position.z = innerJaw.userData.retractedZ + punchCurve * innerJaw.userData.extensionLength;
+
+      const salivaGroup = innerJaw.parent?.getObjectByName('inner_jaw_saliva_strands') || model.getObjectByName('inner_jaw_saliva_strands');
+      if (salivaGroup) {
+        const isExtending = punchCurve > 0.04;
+        salivaGroup.visible = isExtending;
+        if (isExtending) {
+          salivaGroup.children.forEach((strand, sIdx) => {
+            strand.visible = true;
+            const zLen = Math.max(0.06, punchCurve * innerJaw.userData.extensionLength);
+            strand.scale.set(
+              Math.max(0.2, 1 - punchCurve * 0.65),
+              Math.max(0.2, 1 - punchCurve * 0.65),
+              zLen * 4.0
+            );
+            const aOff = (sIdx / salivaGroup.children.length) * Math.PI * 2;
+            strand.position.set(
+              Math.cos(aOff) * 0.035 * (1 - punchCurve * 0.5) + Math.sin(phase * 24 + sIdx) * 0.006,
+              0.08 + Math.sin(aOff) * 0.02 * (1 - punchCurve * 0.5),
+              innerJaw.position.z * 0.5
+            );
+          });
+          if (punchCurve > 0.75 && Math.random() < 0.25) {
+            window.HiveSystems?.vfx?.salivaDrip?.(model.position.x, model.position.y + 2.6, model.position.z, 1);
+          }
+        }
+      }
+    }
+
+    // 4. ANIMATIONS PROCEDURALES 1:1 DES CASTES SPECIALISEES & ARMES HUMAINES
+    const casteAttackEnv = Math.sin(Math.min(1, Math.max(0, attack)) * Math.PI);
+
+    // Wave 20 : Pulsation respiratoire des sacs latéraux du Facehugger (Alien 1979)
+    const sacLeft = model.getObjectByName('respiratory_sac_left');
+    const sacRight = model.getObjectByName('respiratory_sac_right');
+    if (sacLeft || sacRight) {
+      const breath = 1 + Math.sin(phase * 2.4) * (0.14 + movement * 0.08);
+      if (sacLeft) sacLeft.scale.set(breath, 1 / Math.sqrt(breath), breath);
+      if (sacRight) sacRight.scale.set(breath, 1 / Math.sqrt(breath), breath);
+    }
+
+    // 4.1 Castes juvéniles (chestburster standard, queen_burster, beluga, spined, neomorph_bb, armored_cb, cloaked)
+    const juvenileCastes = [
+      { segs: ['chestburster_seg_'], heads: ['juvenile_head'], maxSeg: 4 },
+      { segs: ['queen_burster_seg_', 'queen_burster_segment_'], heads: ['queen_burster_head'], maxSeg: 6 },
+      { segs: ['beluga_seg_', 'belugamorph_segment_'], heads: ['beluga_head', 'belugamorph_head'], maxSeg: 6 },
+      { segs: ['spined_seg_'], heads: ['spined_head'], maxSeg: 5 },
+      { segs: ['neomorph_bb_seg_', 'bloodburster_seg_'], heads: ['neomorph_bb_head', 'bloodburster_head'], maxSeg: 6 },
+      { segs: ['armored_cb_seg_', 'armored_burster_seg_'], heads: ['armored_cb_head', 'armored_burster_head'], maxSeg: 5 },
+      { segs: ['cloaked_seg_'], heads: ['cloaked_head'], maxSeg: 5 }
+    ];
+    juvenileCastes.forEach((casteDef) => {
+      let isCastePresent = false;
+      for (let s = 0; s < casteDef.maxSeg; s++) {
+        let segObj = null;
+        for (const prefix of casteDef.segs) {
+          segObj = model.getObjectByName(`${prefix}${s}`);
+          if (segObj) break;
+        }
+        if (segObj) {
+          isCastePresent = true;
+          const wavePhase = phase * 3.6 - s * 0.46;
+          segObj.position.x += Math.sin(wavePhase) * (0.04 + movement * 0.08);
+          segObj.rotation.y += Math.sin(wavePhase) * (0.08 + movement * 0.14);
+        }
+      }
+      if (isCastePresent || casteAttackEnv > 0) {
+        casteDef.heads.forEach((headName) => {
+          const hObj = model.getObjectByName(headName);
+          if (hObj) {
+            hObj.rotation.x -= casteAttackEnv * 0.48;
+            hObj.position.y += casteAttackEnv * 0.12;
+          }
+        });
+      }
+    });
+
+    // 4.2 Snake Drone (10 segments sinueux en S & mâchoires écartées)
+    for (let s = 0; s < 10; s++) {
+      const snakeSeg = model.getObjectByName(`snake_seg_${s}`);
+      if (snakeSeg) {
+        const sPhase = phase * 3.8 - s * 0.62;
+        snakeSeg.position.x += Math.sin(sPhase) * (0.12 + movement * 0.22);
+        snakeSeg.rotation.y += Math.sin(sPhase) * (0.16 + movement * 0.3);
+        snakeSeg.rotation.z += Math.cos(sPhase * 0.5) * 0.05 * movement;
+      }
+    }
+    const snakeJawLeft = model.getObjectByName('snake_jaw_left') || model.getObjectByName('snake_fang_left');
+    const snakeJawRight = model.getObjectByName('snake_jaw_right') || model.getObjectByName('snake_fang_right');
+    if (snakeJawLeft) snakeJawLeft.rotation.y -= casteAttackEnv * 0.44;
+    if (snakeJawRight) snakeJawRight.rotation.y += casteAttackEnv * 0.44;
+
+    // 4.3 Mantis Drone (faux ravisseuses & balancement)
+    for (let side = -1; side <= 1; side += 2) {
+      const mantisForearm = model.getObjectByName(`mantis_forearm_${side}`);
+      const mantisScythe = model.getObjectByName(`mantis_scythe_${side}`);
+      const mantisArmUp = model.getObjectByName(`mantis_arm_upper_${side}`);
+      if (mantisArmUp) {
+        mantisArmUp.rotation.x += Math.sin(phase + (side > 0 ? 0 : Math.PI)) * 0.28 * movement - casteAttackEnv * 0.42;
+      }
+      if (mantisForearm) {
+        mantisForearm.rotation.x -= casteAttackEnv * 0.65;
+        mantisForearm.rotation.z += side * casteAttackEnv * 0.2;
+      }
+      if (mantisScythe) {
+        mantisScythe.rotation.x += Math.sin(phase + side) * 0.18 * movement - casteAttackEnv * 0.88;
+        mantisScythe.rotation.z += side * casteAttackEnv * 0.35;
+      }
+    }
+
+    // 4.4 Scorpion Drone (fouetté du dard caudal au-dessus de la tête & pinces)
+    const scorpTailArch = model.getObjectByName('scorpion_tail_arch');
+    const scorpVenomSting = model.getObjectByName('scorpion_venom_sting');
+    if (scorpTailArch) {
+      scorpTailArch.rotation.x += casteAttackEnv * 0.95 + Math.sin(phase * 2.2) * 0.08;
+      scorpTailArch.rotation.z += Math.sin(phase * 2.6) * 0.05;
+    }
+    if (scorpVenomSting) {
+      scorpVenomSting.rotation.x += casteAttackEnv * 0.68;
+      scorpVenomSting.position.z += casteAttackEnv * 0.28;
+    }
+    for (let side = -1; side <= 1; side += 2) {
+      const scorpPincer = model.getObjectByName(`scorpion_pincer_${side}`);
+      if (scorpPincer) {
+        scorpPincer.rotation.y += side * casteAttackEnv * 0.44;
+        scorpPincer.rotation.x += Math.sin(phase + side) * 0.14 * movement;
+      }
+    }
+
+    // 4.5 Crab Drone (claquement mécanique des pinces chélipèdes)
+    for (let side = -1; side <= 1; side += 2) {
+      const crabChela = model.getObjectByName(`crab_chela_${side}`);
+      const crabClawMob = model.getObjectByName(`crab_claw_mobile_${side}`);
+      const crabArm = model.getObjectByName(`crab_arm_${side}`);
+      if (crabArm) {
+        crabArm.rotation.x += Math.sin(phase + (side > 0 ? 0 : Math.PI)) * 0.24 * movement;
+      }
+      if (crabChela) {
+        crabChela.position.z += casteAttackEnv * 0.2;
+        crabChela.rotation.x += casteAttackEnv * 0.26;
+      }
+      if (crabClawMob) {
+        crabClawMob.rotation.z += -side * casteAttackEnv * 0.72;
+      }
+    }
+
+    // 4.6 Bull / Rhino / Boar Drone (abaissement des cornes/défenses en charge bélier)
+    const ramHeads = [
+      model.getObjectByName('bull_head'),
+      model.getObjectByName('rhino_head'),
+      model.getObjectByName('boar_head')
+    ];
+    const ramBodies = [
+      model.getObjectByName('bull_torso'),
+      model.getObjectByName('rhino_chest'),
+      model.getObjectByName('boar_chest')
+    ];
+    const ramChargeStance = casteAttackEnv * 0.55 + (movement > 0.3 ? 0.32 : 0);
+    ramHeads.forEach((h) => {
+      if (h) {
+        h.rotation.x += ramChargeStance;
+        h.position.y -= ramChargeStance * 0.14;
+      }
+    });
+    ramBodies.forEach((b) => {
+      if (b) {
+        b.rotation.x += ramChargeStance * 0.32;
+      }
+    });
+
+    // 4.7 Gorilla Drone (balancement brachial knuckle-walk & frappe écrasante double poings)
+    for (let side = -1; side <= 1; side += 2) {
+      const gorillaArmUp = model.getObjectByName(`gorilla_arm_upper_${side}`);
+      const gorillaForearm = model.getObjectByName(`gorilla_forearm_${side}`);
+      if (gorillaArmUp) {
+        gorillaArmUp.rotation.x += Math.sin(phase + (side > 0 ? 0 : Math.PI)) * 0.55 * movement - casteAttackEnv * 0.92;
+        gorillaArmUp.position.y += casteAttackEnv * 0.22;
+      }
+      if (gorillaForearm) {
+        gorillaForearm.rotation.x += Math.cos(phase + (side > 0 ? 0 : Math.PI)) * 0.2 * movement - casteAttackEnv * 0.42;
+      }
+    }
+
+    // 4.8 Cougar / Worker Drone (foulée féline souple & griffes pelleteuses de fouissage)
+    const cougarChest = model.getObjectByName('cougar_chest');
+    const cougarTail = model.getObjectByName('cougar_tail_tube');
+    if (cougarChest) cougarChest.rotation.z += Math.sin(phase) * 0.08 * movement;
+    if (cougarTail) cougarTail.rotation.y += Math.sin(phase * 1.8) * 0.32;
+    for (let side = -1; side <= 1; side += 2) {
+      const spadeClaw = model.getObjectByName(`worker_spade_claw_${side}`);
+      if (spadeClaw) {
+        const digMotion = casteAttackEnv > 0 ? Math.sin(casteAttackEnv * Math.PI * 2) * 0.46 : Math.sin(phase * 2.8) * 0.26 * movement;
+        spadeClaw.rotation.x += digMotion;
+      }
+    }
+
+    // 4.9 Recul & Visée d'Arme Humaine (weapon_assembly / equipment)
+    let humanWeapon = model.getObjectByName('weapon_assembly');
+    if (!humanWeapon) {
+      model.traverse((child) => {
+        if (!humanWeapon && child.name && (child.name.includes('_equipment') || child.name.includes('weapon_assembly') || child.name.includes('_receiver'))) {
+          humanWeapon = child;
+        }
+      });
+    }
+    if (humanWeapon) {
+      humanWeapon.position.z -= casteAttackEnv * 0.14;
+      humanWeapon.rotation.x += casteAttackEnv * 0.24;
     }
 
     if (crouch > 0) {
@@ -21562,7 +26424,203 @@
       fillElement.style.width = `${normalizedValue}%`;
       fillElement.setAttribute('aria-valuenow', String(Math.round(normalizedValue)));
     }
+    if (kind === 'vital') {
+      const ekgEl = document.getElementById('hud-bio-ekg');
+      const bpmEl = document.getElementById('hud-bio-ekg-bpm');
+      if (ekgEl && bpmEl) {
+        ekgEl.classList.remove('healthy', 'stressed', 'critical', 'flatline');
+        if (normalizedValue <= 0) {
+          ekgEl.classList.add('flatline');
+          bpmEl.textContent = '000 BPM // FLATLINE';
+        } else if (normalizedValue <= 25) {
+          ekgEl.classList.add('critical');
+          bpmEl.textContent = `${Math.round(145 + (25 - normalizedValue) * 1.4)} BPM // CRITIQUE`;
+        } else if (normalizedValue <= 60) {
+          ekgEl.classList.add('stressed');
+          bpmEl.textContent = `${Math.round(98 + (60 - normalizedValue) * 1.1)} BPM // ALERTE`;
+        } else {
+          ekgEl.classList.add('healthy');
+          bpmEl.textContent = `${Math.round(68 + (100 - normalizedValue) * 0.5)} BPM // NOMINAL`;
+        }
+      }
+    }
   }
+
+  // -------------------------------------------------------------
+  // ACTION BUTTONS SQUARE VECTOR ICONS (AAA POLISH)
+  // -------------------------------------------------------------
+  const ACTION_SVG_ICONS = {
+    claw: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 2c3 2 5 6 6 12M9 2c3 3 5 7 5 13M14 2c2 3 4 7 3 13"/></svg>',
+    leap: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16C5 9 10 4 17 4M17 4v6M17 4h-6M4 17l4-4"/></svg>',
+    acid: '<svg viewBox="0 0 20 20" fill="currentColor"><path d="M10 2c-1 2-5 7-5 10a5 5 0 0010 0c0-3-4-8-5-10zm-1.5 8a1.5 1.5 0 110 3 1.5 1.5 0 010-3z"/></svg>',
+    vent: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M3 4h14M3 8h14M3 12h14M3 16h14M7 4v12M13 4v12"/></svg>',
+    resin: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="10,2 17,6.5 17,14.5 10,19 3,14.5 3,6.5"/><circle cx="10" cy="10.5" r="3" fill="currentColor"/></svg>',
+    sonar: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="4" cy="16" r="2" fill="currentColor"/><path d="M8 15a6 6 0 00-6-6M13 14a11 11 0 00-11-11M18 13A16 16 0 002 0"/></svg>',
+    hatch: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 2a6 6 0 00-6 6c0 5 3 9 6 10 3-1 6-5 6-10a6 6 0 00-6-6zM4 10l4-2 3 3 5-3"/></svg>',
+    trap: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M11 2L4 12h6l-1 6 7-10h-6l1-6z"/></svg>',
+    vision: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7"/><circle cx="10" cy="10" r="3" fill="currentColor"/><path d="M10 1v3M10 16v3M1 10h3M16 10h3"/></svg>',
+    queen: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 16l2-10 4 5 1-7 1 7 4-5 2 10zM3 16h14"/></svg>',
+    generic: '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="14" height="14" rx="2"/><circle cx="10" cy="10" r="3" fill="currentColor"/></svg>'
+  };
+
+  function getActionIconCategory(btn) {
+    const raw = `${btn.id || ''} ${btn.getAttribute('data-mutation') || ''} ${btn.getAttribute('data-tab-cat') || ''} ${btn.textContent || ''}`.toLowerCase();
+    if (raw.includes('acid') || raw.includes('crachat') || raw.includes('spray') || raw.includes('dégazage') || raw.includes('boiler') || raw.includes('caustique')) return 'acid';
+    if (raw.includes('leap') || raw.includes('bond') || raw.includes('saut') || raw.includes('lunge') || raw.includes('resserrer') || raw.includes('étreinte') || raw.includes('agripp') || raw.includes('charge')) return 'leap';
+    if (raw.includes('vent') || raw.includes('conduit') || raw.includes('grille') || raw.includes('trappe') || raw.includes('plafond') || raw.includes('ceiling') || raw.includes('paroi')) return 'vent';
+    if (raw.includes('resin') || raw.includes('résine') || raw.includes('cocon') || raw.includes('mimic') || raw.includes('camouflage') || raw.includes('stealth') || raw.includes('prowl')) return 'resin';
+    if (raw.includes('vision') || raw.includes('thermiq') || raw.includes('scan') || raw.includes('sens') || raw.includes('calibr') || raw.includes('détect')) return 'vision';
+    if (raw.includes('hiss') || raw.includes('sifflement') || raw.includes('cri') || raw.includes('roar') || raw.includes('hurlement') || raw.includes('sonar') || raw.includes('phéromone')) return 'sonar';
+    if (raw.includes('éclosion') || raw.includes('hatch') || raw.includes('mue') || raw.includes('molt') || raw.includes('gestation') || raw.includes('sternum') || raw.includes('perforer') || raw.includes('libérer') || raw.includes('erupt')) return 'hatch';
+    if (raw.includes('queen') || raw.includes('reine') || raw.includes('ovipositor') || raw.includes('ovipositeur') || raw.includes('royal') || raw.includes('palatine') || raw.includes('ruche') || raw.includes('conquête')) return 'queen';
+    if (raw.includes('piege') || raw.includes('piège') || raw.includes('trap') || raw.includes('machin') || raw.includes('coolant') || raw.includes('sas') || raw.includes('purge') || raw.includes('décon') || raw.includes('sabotage') || raw.includes('electr')) return 'trap';
+    if (raw.includes('griffe') || raw.includes('claw') || raw.includes('jaw') || raw.includes('mâchoire') || raw.includes('morsure') || raw.includes('bite') || raw.includes('tail') || raw.includes('dard') || raw.includes('impale') || raw.includes('décapit') || raw.includes('éventr') || raw.includes('swipe') || raw.includes('tendon') || raw.includes('frenzy') || raw.includes('crush')) return 'claw';
+    return 'generic';
+  }
+
+  function ensureActionIconStyles() {
+    if (typeof document === 'undefined') return;
+    if (!document.getElementById('action-sq-icon-styles')) {
+      const styleEl = document.createElement('style');
+      styleEl.id = 'action-sq-icon-styles';
+      styleEl.textContent = `
+        .action-sq-icon {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 16px;
+          height: 16px;
+          min-width: 16px;
+          min-height: 16px;
+          margin-right: 6px;
+          vertical-align: middle;
+          flex-shrink: 0;
+          pointer-events: none;
+        }
+        .action-sq-icon svg {
+          width: 100%;
+          height: 100%;
+          display: block;
+        }
+      `;
+      document.head?.appendChild(styleEl);
+    }
+  }
+
+  function enrichActionButtonsWithSquareIcons(container = document.getElementById('action-buttons-container')) {
+    if (!container) return;
+    ensureActionIconStyles();
+    const buttons = container.querySelectorAll('button.act-btn, button');
+    buttons.forEach((btn) => {
+      if (btn.classList.contains('hud-tab-btn')) return;
+      if (btn.querySelector('.action-sq-icon, .btn-sq-icon, svg')) return;
+      const cat = getActionIconCategory(btn);
+      const svg = ACTION_SVG_ICONS[cat] || ACTION_SVG_ICONS.generic;
+      const iconSpan = document.createElement('span');
+      iconSpan.className = 'action-sq-icon';
+      iconSpan.setAttribute('aria-hidden', 'true');
+      iconSpan.innerHTML = svg;
+      btn.insertBefore(iconSpan, btn.firstChild);
+    });
+  }
+
+  // -------------------------------------------------------------
+  // MULTI-ORIGIN CAMPAIGN START (4 DISTINCT ENVIRONMENTS & HOSTS)
+  // -------------------------------------------------------------
+  const STARTING_CAMPAIGN_ORIGINS = Object.freeze({
+    juggernaut: Object.freeze({
+      id: 'juggernaut',
+      name: "Épave Derelict / Vaisseau Juggernaut (LV-426)",
+      locationName: "Chambre des Œufs fossilisée — Épave du Space Jockey",
+      eggPos: Object.freeze({ x: -55, z: 2 }),
+      hostSpawn: Object.freeze({ x: -55, z: 14 }),
+      hostType: 'spacesuit',
+      hostName: 'Explorateur Gilbert Kane (Scaphandre EVA Weyland)',
+      fogColor: 0x050c18,
+      fogDensity: 0.016,
+      ambientColor: 0x0f172a,
+      dirLightColor: 0x38bdf8,
+      hemisphereSkyColor: 0x1e293b,
+      hemisphereGroundColor: 0x020617,
+      prologueNarrativeSpeaker: "DERELICT / SPACE JOCKEY",
+      prologueNarrativeText: "Signal de détresse acoustique ultra-basse fréquence. Un explorateur en scaphandre pressurisé descend dans la caverne des œufs.",
+      lureLog: "[STIMULUS] L'explorateur Kane s'approche prudemment de l'ovomorphe dans son scaphandre étanche.",
+      lureNarrativeSpeaker: "GILBERT KANE",
+      lureNarrativeText: "Il y a des milliers d'organismes ici... On dirait une sorte de stase biologique. Attendez, celui-ci réagit...",
+      hatchLog: "[ÉCLOSION] L'ovomorphe déploie ses pétales sous le faisceau de la lampe frontale de Kane.",
+      leapLog: "[IMPLANTATION] Le Facehugger bondit ! L'acide organique perfore la visière dorée du scaphandre EVA de Kane !",
+      bgVfx: 'derelict_blue_mist'
+    }),
+    hive: Object.freeze({
+      id: 'hive',
+      name: "Ruche Bio-Résine / Nid Primaire (Sous-sol Acheron)",
+      locationName: "Cœur de la Ruche — Nurserie de Ponte Organique",
+      eggPos: Object.freeze({ x: 34, z: 38 }),
+      hostSpawn: Object.freeze({ x: 34, z: 50 }),
+      hostType: 'marine',
+      hostName: 'Caporal USCM Dietrich (Fusilier Section KAPPA)',
+      fogColor: 0x16051c,
+      fogDensity: 0.018,
+      ambientColor: 0x2e1065,
+      dirLightColor: 0xa855f7,
+      hemisphereSkyColor: 0x3b0764,
+      hemisphereGroundColor: 0x18052e,
+      prologueNarrativeSpeaker: "SECTION KAPPA USCM",
+      prologueNarrativeText: "Atmosphère saturée de sécrétions de résine et phéromones. Un fusilier colonial isolé cherche ses coéquipiers dans la nursery.",
+      lureLog: "[STIMULUS] Le Caporal Dietrich s'avance dans les boyaux de résine, fusil d'assaut pointé en avant.",
+      lureNarrativeSpeaker: "CPT DIETRICH",
+      lureNarrativeText: "Centre de commandement, ici Dietrich... Les cloisons sont couvertes d'une matière chitineuse. J'ai un contact biologique immobile à 12 heures.",
+      hatchLog: "[ÉCLOSION] L'ovomorphe se contracte dans la résine et entrouvre ses pétales organiques.",
+      leapLog: "[IMPLANTATION] Le Facehugger bondit à la gorge ! Il contourne le collet pare-éclats M3 du soldat et verrouille ses tentacules !",
+      bgVfx: 'hive_amber_glow'
+    }),
+    colony: Object.freeze({
+      id: 'colony',
+      name: "Colonie Hadley's Hope (Sous-sol Sub-Level 3)",
+      locationName: "Complexe Industriel et Drainage des Déchets — Hadley's Hope",
+      eggPos: Object.freeze({ x: 40, z: -42 }),
+      hostSpawn: Object.freeze({ x: 40, z: -30 }),
+      hostType: 'colonist',
+      hostName: 'Ouvrier colonial Russ Jorden (Salopette de Chantier)',
+      fogColor: 0x180f06,
+      fogDensity: 0.014,
+      ambientColor: 0x451a03,
+      dirLightColor: 0xf59e0b,
+      hemisphereSkyColor: 0x78350f,
+      hemisphereGroundColor: 0x1c1917,
+      prologueNarrativeSpeaker: "HADLEY'S HOPE / SOUS-SOL",
+      prologueNarrativeText: "Bruit de tuyauterie et condensation industrielle. Un ouvrier de maintenance colonial inspecte une anomalie de purge.",
+      lureLog: "[STIMULUS] L'ouvrier Jorden inspecte la gaine de drainage, intrigué par les pulsations de la coquille.",
+      lureNarrativeSpeaker: "RUSS JORDEN",
+      lureNarrativeText: "Allô la maintenance centrale ? C'est Jorden. C'est quoi ce truc organique qui bloque les canalisations au niveau -3 ?",
+      hatchLog: "[ÉCLOSION] Les valves de l'incubateur s'écartent dans les vapeurs de caloporteur.",
+      leapLog: "[IMPLANTATION] Le Facehugger bondit sur le visage de Russ Jorden ! Ses serres s'accrochent fermement à sa salopette de travail !",
+      bgVfx: 'colony_amber_beacon'
+    }),
+    starship: Object.freeze({
+      id: 'starship',
+      name: "Vaisseau Spatial USCSS Nostromo (Laboratoire Médical & Cryo)",
+      locationName: "Laboratoire Médical et Caissons Cryogéniques — Nostromo",
+      eggPos: Object.freeze({ x: -20, z: -35 }),
+      hostSpawn: Object.freeze({ x: -20, z: -23 }),
+      hostType: 'scientist',
+      hostName: 'Xénobiologiste Imani Kade (Blouse Médicale Nostromo)',
+      fogColor: 0x040810,
+      fogDensity: 0.012,
+      ambientColor: 0x0c4a6e,
+      dirLightColor: 0x38bdf8,
+      hemisphereSkyColor: 0x075985,
+      hemisphereGroundColor: 0x020617,
+      prologueNarrativeSpeaker: "MUTHUR 6000",
+      prologueNarrativeText: "Confinement médical actif. Température régulée. Le personnel médical examine l'échantillon d'ovomorphe en quarantaine.",
+      lureLog: "[STIMULUS] La xénobiologiste Imani Kade s'approche de la cuve d'incubation pour prélever une mesure.",
+      lureNarrativeSpeaker: "IMANI KADE",
+      lureNarrativeText: "Le capteur thermique enregistre une élévation métabolique soudaine. Je vais vérifier la chambre stérile.",
+      hatchLog: "[ÉCLOSION] L'incubateur stérile s'ouvre, libérant un nuage de gaz cryogénique et de spores.",
+      leapLog: "[IMPLANTATION] Le Facehugger s'échappe de la chambre et se plaque directement sur le visage d'Imani Kade !",
+      bgVfx: 'starship_clinical_frost'
+    })
+  });
 
   // -------------------------------------------------------------
   // 8. ENTITIES WITH REAL HP COMBAT & COCOONING
@@ -21615,6 +26673,18 @@
       huntDamage: 94,
       jawDamage: 162,
       tailDamage: 112
+    }),
+    stalker: Object.freeze({
+      key: 'stalker',
+      label: 'STALKER',
+      maxHealth: 185,
+      speed: 0.56,
+      huntAction: 'EMBUSCADE DE TRAQUEUR',
+      huntCost: 22,
+      huntRange: 78,
+      huntDamage: 96,
+      jawDamage: 158,
+      tailDamage: 118
     }),
     spitter: Object.freeze({
       key: 'spitter',
@@ -23031,6 +28101,318 @@
       huntDamage: 275,
       jawDamage: 235,
       tailDamage: 225
+    }),
+    protomorph: Object.freeze({
+      key: 'protomorph',
+      label: 'PROTOMORPHE (ALIEN: COVENANT)',
+      maxHealth: 215,
+      speed: 0.52,
+      huntAction: 'BOND CARNASSIER PROTOMORPHE',
+      huntCost: 28,
+      huntRange: 72,
+      huntDamage: 118,
+      jawDamage: 160,
+      tailDamage: 115
+    }),
+    royal_facehugger: Object.freeze({
+      key: 'royal_facehugger',
+      label: 'SUPERFACEHUGGER ROYAL (ALIEN 3)',
+      maxHealth: 95,
+      speed: 0.62,
+      huntAction: 'IMPLANTATION EMBRYON ROYAL',
+      huntCost: 15,
+      huntRange: 45,
+      huntDamage: 25,
+      jawDamage: 40,
+      tailDamage: 15
+    }),
+    pathogen_popper: Object.freeze({
+      key: 'pathogen_popper',
+      label: 'POPPER PATHOGÃˆNE',
+      maxHealth: 90,
+      speed: 0.58,
+      huntAction: 'PULSATION EXPLOSIVE',
+      huntCost: 20,
+      huntRange: 60,
+      huntDamage: 140,
+      jawDamage: 70,
+      tailDamage: 60
+    }),
+    pathogen_blight: Object.freeze({
+      key: 'pathogen_blight',
+      label: 'BLIGHT PATHOGÃˆNE',
+      maxHealth: 210,
+      speed: 0.44,
+      huntAction: 'BRUME CORROSIVE',
+      huntCost: 30,
+      huntRange: 75,
+      huntDamage: 110,
+      jawDamage: 135,
+      tailDamage: 100
+    }),
+    pathogen_mimic: Object.freeze({
+      key: 'pathogen_mimic',
+      label: 'MIMIC PATHOGÃˆNE',
+      maxHealth: 230,
+      speed: 0.46,
+      huntAction: 'MIMÃ‰TISME BIOMÃ‰CANIQUE',
+      huntCost: 28,
+      huntRange: 68,
+      huntDamage: 115,
+      jawDamage: 142,
+      tailDamage: 105
+    }),
+    harbinger: Object.freeze({
+      key: 'harbinger',
+      label: 'HARBINGER PATHOGÃˆNE',
+      maxHealth: 310,
+      speed: 0.40,
+      huntAction: 'SIGNAL PATHOGÃˆNE',
+      huntCost: 35,
+      huntRange: 72,
+      huntDamage: 125,
+      jawDamage: 155,
+      tailDamage: 118
+    }),
+    engineer_hybrid: Object.freeze({
+      key: 'engineer_hybrid',
+      label: 'HYBRIDE INGÃ‰NIEUR PRIMORDIAL',
+      maxHealth: 420,
+      speed: 0.38,
+      huntAction: 'COLOSSE PRIMORDIAL',
+      huntCost: 40,
+      huntRange: 65,
+      huntDamage: 145,
+      jawDamage: 180,
+      tailDamage: 140
+    }),
+    arcology_lurker: Object.freeze({
+      key: 'arcology_lurker',
+      label: 'RÃ”DEUR Dâ€™ARCOLOGIE',
+      maxHealth: 185,
+      speed: 0.50,
+      huntAction: 'EMBUSCADE Dâ€™ARCOLOGIE',
+      huntCost: 25,
+      huntRange: 72,
+      huntDamage: 105,
+      jawDamage: 152,
+      tailDamage: 110
+    }),
+    atarax_ripper: Object.freeze({
+      key: 'atarax_ripper',
+      label: 'RIPPEUR ATARAX',
+      maxHealth: 290,
+      speed: 0.45,
+      huntAction: 'FAUCHAGE ATARAX',
+      huntCost: 35,
+      huntRange: 66,
+      huntDamage: 135,
+      jawDamage: 170,
+      tailDamage: 128
+    }),
+    caravan_stalker: Object.freeze({
+      key: 'caravan_stalker',
+      label: 'TRAQUEUR DE CARAVANE',
+      maxHealth: 200,
+      speed: 0.48,
+      huntAction: 'RAID DE CONVOI',
+      huntCost: 28,
+      huntRange: 74,
+      huntDamage: 108,
+      jawDamage: 145,
+      tailDamage: 108
+    }),
+    dust_runner: Object.freeze({
+      key: 'dust_runner',
+      label: 'RUNNER DES DUNES',
+      maxHealth: 150,
+      speed: 0.57,
+      huntAction: 'CHARGE DU DÃ‰SERT',
+      huntCost: 28,
+      huntRange: 70,
+      huntDamage: 98,
+      jawDamage: 126,
+      tailDamage: 90
+    }),
+    exploder: Object.freeze({
+      key: 'exploder',
+      label: 'EXPLODEUR ACIDE',
+      maxHealth: 140,
+      speed: 0.53,
+      huntAction: 'DÃ‰FLAGRATION CAUSTIQUE',
+      huntCost: 32,
+      huntRange: 66,
+      huntDamage: 160,
+      jawDamage: 98,
+      tailDamage: 82
+    }),
+    foundry_crusher: Object.freeze({
+      key: 'foundry_crusher',
+      label: 'CRUSHER DE FONDERIE',
+      maxHealth: 410,
+      speed: 0.37,
+      huntAction: 'CHARGE DE SCORIES',
+      huntCost: 40,
+      huntRange: 62,
+      huntDamage: 130,
+      jawDamage: 175,
+      tailDamage: 132
+    }),
+    foundry_drone: Object.freeze({
+      key: 'foundry_drone',
+      label: 'DRONE DE FONDERIE',
+      maxHealth: 195,
+      speed: 0.43,
+      huntAction: 'TRAQUE DE SUISSE',
+      huntCost: 25,
+      huntRange: 66,
+      huntDamage: 90,
+      jawDamage: 148,
+      tailDamage: 106
+    }),
+    k_series_yellow_xenomorph: Object.freeze({
+      key: 'k_series_yellow_xenomorph',
+      label: 'XÃ‰NOMORPHE SÃ‰RIE K',
+      maxHealth: 220,
+      speed: 0.44,
+      huntAction: 'ASSAUT SÃ‰PARATISTE',
+      huntCost: 30,
+      huntRange: 65,
+      huntDamage: 112,
+      jawDamage: 156,
+      tailDamage: 120
+    }),
+    monica_line: Object.freeze({
+      key: 'monica_line',
+      label: 'LIGNÃ‰E MONICA',
+      maxHealth: 390,
+      speed: 0.46,
+      huntAction: 'BOND CARMIN PRIORITAIRE',
+      huntCost: 38,
+      huntRange: 72,
+      huntDamage: 142,
+      jawDamage: 178,
+      tailDamage: 136
+    }),
+    neuro_xeno_drone: Object.freeze({
+      key: 'neuro_xeno_drone',
+      label: 'DRONE NEURO-CONTRÃ”LÃ‰',
+      maxHealth: 185,
+      speed: 0.41,
+      huntAction: 'DIRECTIVE SYNAPTIQUE FORCÃ‰E',
+      huntCost: 25,
+      huntRange: 68,
+      huntDamage: 92,
+      jawDamage: 144,
+      tailDamage: 104
+    }),
+    pale_crucible_hunter: Object.freeze({
+      key: 'pale_crucible_hunter',
+      label: 'CHASSEUR DU CREUSET PÃ‚LE',
+      maxHealth: 205,
+      speed: 0.47,
+      huntAction: 'TRAQUE DU CREUSET',
+      huntCost: 28,
+      huntRange: 70,
+      huntDamage: 110,
+      jawDamage: 154,
+      tailDamage: 112
+    }),
+    reef_spitter: Object.freeze({
+      key: 'reef_spitter',
+      label: 'CRACHEUR RÃ‰CIFAL',
+      maxHealth: 170,
+      speed: 0.41,
+      huntAction: 'JET HYDRO-ACIDE',
+      huntCost: 26,
+      huntRange: 82,
+      huntDamage: 96,
+      jawDamage: 122,
+      tailDamage: 95
+    }),
+    reef_stalker: Object.freeze({
+      key: 'reef_stalker',
+      label: 'TRAQUEUR RÃ‰CIFAL',
+      maxHealth: 190,
+      speed: 0.49,
+      huntAction: 'BOND SOUS-MARIN',
+      huntCost: 28,
+      huntRange: 72,
+      huntDamage: 104,
+      jawDamage: 148,
+      tailDamage: 106
+    }),
+    ripper_queen: Object.freeze({
+      key: 'ripper_queen',
+      label: 'REINE RIPPEUR',
+      maxHealth: 680,
+      speed: 0.30,
+      huntAction: 'CARNAGE Dâ€™Ã‰VISCÃ‰RATION',
+      huntCost: 45,
+      huntRange: 68,
+      huntDamage: 165,
+      jawDamage: 220,
+      tailDamage: 160
+    }),
+    salvage_hive_brute: Object.freeze({
+      key: 'salvage_hive_brute',
+      label: 'BRUTE DE RÃ‰CUPÃ‰RATION',
+      maxHealth: 340,
+      speed: 0.36,
+      huntAction: 'BROYAGE DE COQUE',
+      huntCost: 35,
+      huntRange: 60,
+      huntDamage: 138,
+      jawDamage: 168,
+      tailDamage: 125
+    }),
+    siege_royal: Object.freeze({
+      key: 'siege_royal',
+      label: 'GARDE SIÃˆGE ROYAL',
+      maxHealth: 540,
+      speed: 0.31,
+      huntAction: 'PAVOIS ROYAL',
+      huntCost: 40,
+      huntRange: 58,
+      huntDamage: 140,
+      jawDamage: 185,
+      tailDamage: 145
+    }),
+    specimen_six_line: Object.freeze({
+      key: 'specimen_six_line',
+      label: 'LIGNÃ‰E SPÃ‰CIMEN SIX',
+      maxHealth: 215,
+      speed: 0.54,
+      huntAction: 'FOUET CAUDAL VENDETTA',
+      huntCost: 30,
+      huntRange: 76,
+      huntDamage: 120,
+      jawDamage: 165,
+      tailDamage: 135
+    }),
+    warden: Object.freeze({
+      key: 'warden',
+      label: 'WARDEN DE CONFINEMENT',
+      maxHealth: 360,
+      speed: 0.35,
+      huntAction: 'VERROUILLAGE CHITINEUX',
+      huntCost: 36,
+      huntRange: 62,
+      huntDamage: 130,
+      jawDamage: 164,
+      tailDamage: 124
+    }),
+    ravager: Object.freeze({
+      key: 'ravager',
+      label: 'RAVAGEUR Dâ€™ASSAUT',
+      maxHealth: 370,
+      speed: 0.39,
+      huntAction: 'FAUCHAGE TRANCHANT',
+      huntCost: 36,
+      huntRange: 64,
+      huntDamage: 142,
+      jawDamage: 172,
+      tailDamage: 130
     })
   });
 
@@ -23047,7 +28429,7 @@
       this.isLeaping = false;
       this.leapElapsed = 0;
       this.leapDuration = 0.62;
-      this.leapArcHeight = 3.6;
+      this.leapArcHeight = 1.65;
       this.leapUsesFaceAnchor = true;
       this.leapStart = null;
       this.leapHost = null;
@@ -23063,12 +28445,49 @@
       this.moveTarget = null;
       this.moveWaypoints = [];
       this.adultCaste = 'drone';
+      this.embryoMutation = 'carapace';
       this.isInVent = false;
       this.currentVent = null;
       this.salivaTimer = 0;
       this.isProwling = false;
       this.isCeilingProwling = false;
       this.draggedHost = null;
+      this.isClawAnchored = false;
+      this.isAirlockBraced = false;
+      this.isPhotophobicBlinded = false;
+      this.transgenicSurgeTimer = 0;
+      this.isCryoThermalCloaked = false;
+      this.acousticMaskTimer = 0;
+    }
+
+    // Chantier 123 : Surtension Bio-Génétique Z-01 (Alien: Resurrection / Romulus)
+    applyTransgenicSurge(duration = 14.0) {
+      this.transgenicSurgeTimer = duration;
+      this.health = Math.min(this.maxHealth, this.health + 40);
+      audioManager.playXenoRoar?.();
+      window.HiveSystems?.vfx?.ring?.(this.x, this.z, 0xa855f7, 5.5);
+      window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x8b5cf6, 26, 0.2, 1.8);
+      window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'SURTENSION TRANSGÉNIQUE Z-01 (+40 PV / +25% VIT) !', '#a855f7', true);
+      showToast('SURTENSION TRANSGÉNIQUE ACTIVE : Chute de stress, +40 PV et vitesse décuplée pendant 14s !');
+    }
+
+    // Chantier 119 & Wave 11 : Ancrage des Griffes Chitiniques au Pont Métallique / Sas (101 kPa)
+    toggleClawDeckAnchor(forceState = null) {
+      this.isClawAnchored = forceState !== null ? !!forceState : !this.isClawAnchored;
+      this.isAirlockBraced = this.isClawAnchored;
+      if (this.isClawAnchored) {
+        audioManager.playMetalClawSparks?.(this.x, this.z) || audioManager.playMetalImpact?.(this.x, this.z);
+        window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xf59e0b, 16, 0.12, 1.0);
+        window.HiveSystems?.vfx?.floatingText?.(this.x, 2.6, this.z, 'GRIFFES ANCRÉES (101 kPa)', '#f59e0b', true);
+        showToast("ANCRAGE BIOMÉCANIQUE [Pont Métallique] : Immunité totale au différentiel de pression de 101 kPa !");
+      } else {
+        window.HiveSystems?.vfx?.floatingText?.(this.x, 2.6, this.z, 'DÉVERROUILLAGE DES GRIFFES', '#94a3b8', false);
+      }
+      return this.isClawAnchored;
+    }
+
+    braceAgainstAirlock(forceState = null) {
+      return this.toggleClawDeckAnchor(forceState);
     }
 
     toggleCeilingProwl() {
@@ -23078,7 +28497,7 @@
         this.isInVent = false;
         this.currentVent = null;
         this.isCeilingProwling = true;
-        this.mesh?.position.set(this.x, 5.85, this.z);
+        this.mesh?.position.set(this.x, 4.2, this.z);
         if (this.detailedModel) {
           this.detailedModel.rotation.x = Math.PI;
           this.detailedModel.position.y = 0;
@@ -23087,12 +28506,12 @@
         rendererEngine.addScreenShake?.(0.15, 0.12);
         showToast('TRANSITION CONDUIT -> PLAFOND DIRECTE [Q] : Émergence directe sur les poutrelles suspendues !');
         appendSensorLog('[TRAQUE 3D] Sortie directe du réseau de ventilation vers les superstructures du plafond.', 'stealth');
-        window.HiveSystems?.vfx?.floatingText?.(this.x, 6.2, this.z, 'TRANSITION PLAFOND DIRECTE [Q]', '#38bdf8', true);
+        window.HiveSystems?.vfx?.floatingText?.(this.x, 4.5, this.z, 'TRANSITION PLAFOND DIRECTE [Q]', '#38bdf8', true);
         return;
       }
       this.isCeilingProwling = !this.isCeilingProwling;
       if (this.isCeilingProwling) {
-        this.mesh?.position.set(this.x, 5.85, this.z);
+        this.mesh?.position.set(this.x, 4.2, this.z);
         if (this.detailedModel) {
           this.detailedModel.rotation.x = Math.PI; // Tête en bas agrippé aux poutres métalliques
           this.detailedModel.position.y = 0;
@@ -23102,7 +28521,7 @@
         window.HiveSystems?.vfx?.burst(this.x, this.z, 0x64748b, 10, 0.08, 1.0);
         showToast('PAROI & PLAFOND ACTIF [Q] : Suspendu aux superstructures ! Chute mortelle prête [ESPACE].');
         appendSensorLog('[TRAQUE 3D] Escalade aux poutrelles du plafond. Angle mort total des patrouilles.', 'stealth');
-        window.HiveSystems?.vfx?.floatingText?.(this.x, 6.2, this.z, 'SUSPENDU AU PLAFOND [Q]', '#38bdf8', true);
+        window.HiveSystems?.vfx?.floatingText?.(this.x, 4.5, this.z, 'SUSPENDU AU PLAFOND [Q]', '#38bdf8', true);
       } else {
         this.mesh?.position.set(this.x, 0, this.z);
         if (this.detailedModel) {
@@ -23159,15 +28578,20 @@
       audioManager.playInnerJawSnap?.(victim.x, victim.z);
       audioManager.playWetImpact?.(victim.x, victim.z);
       audioManager.playCocoonWeave?.(victim.x, victim.z);
+      audioManager.playCeilingBloodDrip?.(victim.x, victim.z);
+      rendererEngine.addHitstop?.(0.16);
       rendererEngine.addScreenShake?.(0.35, 0.2);
+      rendererEngine.addFloorFluidDecal?.(victim.x, victim.z, 2.4, 0x7f1d1d, 35);
       window.HiveSystems?.vfx?.burst?.(victim.x, victim.z, 0xef4444, 25, 0.16, 1.8);
-      window.HiveSystems?.vfx?.beam?.(this.x, 5.85, this.z, victim.x, 0.8, victim.z, 0x0c121e);
+      window.HiveSystems?.vfx?.beam?.(this.x, 4.2, this.z, victim.x, 0.8, victim.z, 0x0c121e);
+      window.HiveSystems?.vfx?.sporeDrip?.(victim.x, 3.8, victim.z, 8);
 
       victim.takeDamage?.(140, this);
       victim.isCocooned = true;
       victim.isIncapacitated = true;
+      HumanAI.notifySquadWitness?.('CEILING_KIDNAP', victim.x, victim.z, victim);
       if (victim.mesh) {
-        victim.mesh.position.y = 5.2; // Hissé au plafond !
+        victim.mesh.position.y = 4.0; // Hissé au plafond !
         victim.mesh.rotation.x = Math.PI;
       }
 
@@ -23323,7 +28747,7 @@
         audioManager.playSyntheticGlitchedVoice?.(s.x, s.z);
         window.HiveSystems?.vfx?.burst?.(s.x, s.z, 0x38bdf8, 20, 0.15, 1.4);
         showToast(`MÉMOIRE SYNTHÉTIQUE EXTRAITE : Codes d'accès Weyland-Yutani de ${s.name} décryptés ! Caméras désactivées !`);
-        stationMap.securityCameras?.forEach((c) => { c.isDestroyed = true; if (c.mesh) rendererEngine.removeObject(c.mesh); });
+        stationMap.securityCameras?.forEach((c) => { stationMap.destroySecurityCamera(c, this, 'hack'); });
         return true;
       }
       showToast("Aucun terminal Seegson ou synthétique neutralisé à portée (3.8m) pour le piratage [K].");
@@ -23350,7 +28774,7 @@
           victim.takeDamage?.(150, this);
           victim.isCocooned = true;
           victim.isIncapacitated = true;
-          if (victim.mesh) victim.mesh.position.y = -0.5;
+          if (victim.mesh) victim.mesh.position.y = -0.3;
           window.HiveSystems?.vfx?.floatingText?.(victim.x, 2.2, victim.z, 'HAPPÉ PAR LES CHEVILLES (SOUS-PLANCHER 1:1) !', '#ef4444', true);
           showToast("ÉVENTRATION DE PLANCHER RÉUSSIE : Cible entraînée sous les caillebotis métalliques !");
           this.isSubfloorProwling = false;
@@ -23364,11 +28788,11 @@
           return true;
         }
       } else {
-        // Plonger sous le plancher
+        // Plonger sous le plancher (y = -0.3m)
         this.isSubfloorProwling = true;
         this.x = nearbyGrate.x;
         this.z = nearbyGrate.z;
-        if (this.mesh) this.mesh.position.y = -0.65;
+        if (this.mesh) this.mesh.position.y = -0.3;
         audioManager.playGrateBurstCrash?.(this.x, this.z);
         showToast("EMBUSCADE SOUS-PLANCHER [J] ACTIVE : Embusqué sous la grille ! Attendez qu'une proie approche.");
         return true;
@@ -23443,10 +28867,71 @@
           window.HiveSystems?.vfx?.burst?.(u.x, u.z, 0xd946ef, 12, 0.15, 1.2);
         }
       });
+
+      // Effroi sur les humains proches (stagger 1.6s + stress +45%)
+      (window.gameInstance?.humans || []).forEach((h) => {
+        if (h.isIncapacitated || h.isCocooned || h.isSynthetic?.()) return;
+        if (Math.hypot(h.x - this.x, h.z - this.z) <= 16.0) {
+          h.stress = Math.min(100, (h.stress || 0) + 45);
+          h.staggerTimer = Math.max(h.staggerTimer || 0, 1.6);
+          window.HiveSystems?.vfx?.floatingText?.(h.x, 2.7, h.z, 'EFFROI ROYAL !', '#f472b6', false);
+        }
+      });
       return true;
     }
 
-    // Chantier 59 : Implantation Oviducte Directe sur Proie Agonique (Alien: Romulus / Comics)
+    // Wave 17 : Siphon Métabolique Z-01 de l'Offspring (Alien: Romulus)
+    executeOffspringZ01Siphon(target = null) {
+      const humans = window.gameInstance?.humans || [];
+      const victim = target || humans.find((h) => (
+        !h.isCocooned && !h.isIncapacitated && !h.isSynthetic?.() && Math.hypot(h.x - this.x, h.z - this.z) <= 6.5
+      ));
+      if (!victim) {
+        showToast('Aucune proie organique à portée pour le Siphon Métabolique Z-01 (6.5m).');
+        return false;
+      }
+      this.triggerAttack('melee');
+      audioManager.playBoneCrunch?.();
+      audioManager.playBlackGooBubble?.(victim.x, victim.z);
+      rendererEngine.addScreenShake?.(0.35, 0.25);
+      victim.takeDamage(85, this);
+      victim.staggerTimer = 2.0;
+      this.health = Math.min(this.maxHealth, this.health + 45);
+      if (window.gameInstance?.currentStage?.huntReserve !== undefined) {
+        window.gameInstance.currentStage.huntReserve = Math.min(100, window.gameInstance.currentStage.huntReserve + 25);
+      }
+      window.HiveSystems?.vfx?.burst?.(victim.x, victim.z, 0x0f051d, 24, 0.18, 2.0);
+      window.HiveSystems?.vfx?.floatingText?.(this.x, 3.0, this.z, '+45 PV SIPHON Z-01', '#c084fc', true);
+      showToast(`SIPHON MÉTABOLIQUE Z-01 : Vitalité absorbée sur ${victim.name} (+45 PV) !`);
+      return true;
+    }
+
+    // Wave 17 : Embuscade Furtive du Prowler (Aliens: Fireteam Elite)
+    executeProwlerAmbush(target = null) {
+      const humans = window.gameInstance?.humans || [];
+      const victim = target || humans.find((h) => (
+        !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - this.x, h.z - this.z) <= 14.0
+      ));
+      if (!victim) {
+        showToast('Aucune cible à portée de bond furtif du Prowler (14m).');
+        return false;
+      }
+      audioManager.playLeapAttack?.();
+      this.x = victim.x - 1.2;
+      this.z = victim.z - 1.2;
+      this.mesh?.position.set(this.x, 0, this.z);
+      this.triggerAttack('melee');
+      audioManager.playWetImpact?.(victim.x, victim.z);
+      victim.takeDamage(95, this);
+      victim.staggerTimer = 2.2;
+      victim.stress = Math.min(100, (victim.stress || 0) + 60);
+      window.HiveSystems?.vfx?.burst?.(victim.x, victim.z, 0xa855f7, 22, 0.16, 1.8);
+      window.HiveSystems?.vfx?.floatingText?.(victim.x, 2.9, victim.z, '-95 EMBUSCADE PROWLER', '#c084fc', true);
+      showToast(`EMBUSCADE PROWLER : ${victim.name} lacéré par surprise !`);
+      return true;
+    }
+
+    // Chantier 59 & 97 : Implantation Oviducte Directe sur Proie Agonique & Predalien Multi-Embryons (Alien: Romulus / AvP: Requiem)
     executeDirectInoculation(target = null) {
       const humans = window.gameInstance?.humans || [];
       const victim = target || humans.find((h) => (
@@ -23458,6 +28943,22 @@
       if (!victim) {
         showToast('Aucune proie agonique ou terrorisée à portée (4.2m) pour l’Inoculation Directe [G].');
         return false;
+      }
+
+      // Chantier 97 : Inoculation forcée par la gorge multi-embryons du Predalien (AvP: Requiem)
+      if (this.adultCaste === 'predalien' || this.caste === 'predalien') {
+        victim.predalienMultiEmbryos = 3;
+        victim.directInoculated = true;
+        victim.isIncapacitated = true;
+        victim.directInoculationTimer = 8.0;
+        audioManager.playPredalienRoar?.(this.x, this.z);
+        audioManager.playOviductInoculation?.(victim.x, victim.z);
+        rendererEngine.addScreenShake?.(0.42, 0.28);
+        window.HiveSystems?.vfx?.burst?.(victim.x, victim.z, 0xf59e0b, 35, 0.25, 2.0);
+        window.HiveSystems?.vfx?.floatingText?.(victim.x, 2.8, victim.z, 'INOCULATION PREDALIEN TRIPLE EMBRYONS (8s) !', '#f59e0b', true);
+        showToast(`IMPLANTATION PREDALIEN [G] : 3 embryons inséminés directement dans la gorge de ${victim.name} (Éclosion en 8s) !`);
+        appendSensorLog(`[PREDALIEN] Mandibules déployées : inoculation forcée de 3 embryons dans la gorge de ${victim.name}. Éclosion ultra-rapide.`, 'bio');
+        return true;
       }
 
       audioManager.playOviductInoculation?.(victim.x, victim.z);
@@ -23477,6 +28978,43 @@
     // Chantier 52 : Création de Leurre Acoustique sur le Motion Tracker M314 (Aliens 1986 / Isolation)
     executeAcousticDecoy() {
       stationMap.createAcousticDecoy?.(this.x, this.z);
+      return true;
+    }
+
+    // Chantier 128 : Éclosion Ventrale Accélérée & Rupture de Cage Thoracique Silencieuse en Mimétisme (Alien: Covenant)
+    triggerAcceleratedBirth() {
+      const humans = window.gameInstance?.humans || [];
+      const host = humans.find((h) => (h.directInoculated || h.isCocooned) && Math.hypot(h.x - this.x, h.z - this.z) <= 6.0);
+      if (!host) {
+        showToast('Aucun hôte inoculé ou en cocon à proximité immédiate (<6m) pour accélérer la gestation.');
+        return false;
+      }
+
+      window.HiveSystems?.vfx?.ring?.(this.x, this.z, 0x10b981, 5.0);
+      window.HiveSystems?.vfx?.burst?.(host.x, host.z, 0xef4444, 28, 0.2, 1.8);
+      audioManager.playChestburst?.(host.x, host.z);
+
+      host.directInoculated = false;
+      host.isIncapacitated = true;
+      host.hp = 0;
+
+      // Éclosion silencieuse si le joueur est camouflé ou dans un conduit
+      const isMuffled = this.isWallMimic || this.isInVent || this.isCeilingProwling;
+      if (isMuffled) {
+        showToast('RUPTURE THORACIQUE SILENCIEUSE DANS LA RÉSINE [B] : Chestburster allié né sans alerter les patrouilles !');
+        appendSensorLog(`[ÉCLOSION AMORTIE] Émergence accélérée dans la bio-résine. Absence d'onde sonore d'alerte.`, 'bio');
+      } else {
+        showToast('ÉCLOSION THORACIQUE FORCÉE [B] : Un Chestburster allié émerge de la cage thoracique !');
+        appendSensorLog(`[ÉCLOSION FORCÉE] Catalyse phéromonale. Naissance accélérée d'une unité juvénile.`, 'alert');
+        humans.forEach((other) => {
+          if (!other.isIncapacitated && Math.hypot(other.x - host.x, other.z - host.z) <= 10.0) {
+            other.stress = Math.min(100, (other.stress || 0) + 35);
+          }
+        });
+      }
+
+      // Ajout de l'unité alliée Chestburster à l'essaim
+      window.gameInstance?.stage?.spawnAlliedChestburster?.(host.x, host.z);
       return true;
     }
 
@@ -23688,14 +29226,23 @@
       this.triggerAttack('acid');
 
       const applyAcidImpact = () => {
-        const poolRadius = isSpitter ? 4.2 : 2.2;
+        const acidMutBonus = this.embryoMutation === 'acid' ? 1.35 : 1.0;
+        const poolRadius = (isSpitter ? 4.2 : 2.2) * (this.embryoMutation === 'acid' ? 1.3 : 1.0);
         const poolDuration = isSpitter ? 15.0 : 9.0;
         const acidColor = isSpitter ? 0x84cc16 : 0x39ff14;
-        const baseDamage = isSpitter ? 68 : 42;
+        const baseDamage = Math.round((isSpitter ? 68 : 42) * acidMutBonus);
+        window.HiveSystems?.unlockCodex?.(['codex_sang_acide']);
 
         window.HiveSystems?.vfx?.spawnAcidPool?.(targetPos.x, targetPos.z, poolRadius, poolDuration);
         window.HiveSystems?.vfx?.burst(targetPos.x, targetPos.z, acidColor, isSpitter ? 32 : 22, 0.18, 1.8);
         audioManager.playAcidSizzle?.(targetPos.x, targetPos.z);
+
+        // Chantier 99 : Projection de globules d'acide lévitants en apesanteur (Alien: Romulus)
+        if (stationMap?.isZeroGActive?.(targetPos.x, targetPos.z)) {
+          for (let o = 0; o < (isSpitter ? 5 : 3); o++) {
+            stationMap.spawnFloatingAcidOrb?.(targetPos.x + (Math.random() - 0.5) * 1.4, 1.2 + Math.random() * 1.0, targetPos.z + (Math.random() - 0.5) * 1.4);
+          }
+        }
 
         const humans = window.gameInstance?.humans || [];
         humans.forEach((h) => {
@@ -23751,14 +29298,17 @@
           }
         });
 
+        // Chantier 118 : Dissolution Caustique de Barbelés USCM par le Crachat Acide
+        stationMap.barbedWireSpools?.forEach((bw) => {
+          if (!bw.isCut && Math.hypot(bw.x - targetPos.x, bw.z - targetPos.z) <= (poolRadius + 1.5)) {
+            stationMap.meltBarbedWireWithAcid(bw);
+          }
+        });
+
         // Chantier 33 : Destruction des caméras par le jet d'acide
         stationMap.securityCameras?.forEach((cam) => {
           if (!cam.isDestroyed && Math.hypot(cam.x - targetPos.x, cam.z - targetPos.z) <= 4.2) {
-            cam.isDestroyed = true;
-            audioManager.playGlassShatter?.(cam.x, cam.z);
-            window.HiveSystems?.vfx?.burst?.(cam.x, cam.z, 0xef4444, 20, 0.15, 1.4);
-            window.HiveSystems?.vfx?.floatingText?.(cam.x, 3.8, cam.z, 'CAMÉRA DISSOUTE', '#ef4444', true);
-            if (cam.mesh) rendererEngine.removeObject(cam.mesh);
+            stationMap.destroySecurityCamera(cam, this, 'acid');
           }
         });
 
@@ -23777,6 +29327,18 @@
             audioManager.playCryoVent?.(tank.x, tank.z);
             showToast("CUVE CRYOGÉNIQUE PERCÉE PAR L'ACIDE ! Dégazage sifflant...");
             window.HiveSystems?.vfx?.floatingText?.(tank.x, 3.5, tank.z, 'FUITE CRITIQUE !', '#38bdf8', true);
+          }
+        });
+
+        // Mission Wave 12 : Dissolution et fracturation des caissons cryogéniques par le jet d'acide
+        stationMap.cryoPods?.forEach((pod) => {
+          if (!pod.isBroken && (Math.hypot(pod.x - targetPos.x, pod.z - targetPos.z) <= (poolRadius + 2.0) || Math.hypot(pod.x - this.x, pod.z - this.z) <= 5.0)) {
+            stationMap.shatterCryoPod(pod, this);
+          }
+        });
+        stationMap.cryoStasisPods?.forEach((pod) => {
+          if (!pod.isShattered && (Math.hypot(pod.x - targetPos.x, pod.z - targetPos.z) <= (poolRadius + 2.0) || Math.hypot(pod.x - this.x, pod.z - this.z) <= 5.0)) {
+            stationMap.shatterCryoStasisPod(pod);
           }
         });
 
@@ -23803,6 +29365,87 @@
             audioManager.playGlassShatter?.(beacon.x, beacon.z);
             showToast("BALISE ULTRASONIQUE ENNEMIE PULVÉRISÉE PAR L'ACIDE !");
             appendSensorLog("[NEUTRALISATION] Balise ultrasonique détruite. Clarté sensorielle rétablie.", 'bio');
+          }
+        });
+
+        // Chantier 120 : Perforation corrosive du réservoir de décontamination KAPPA
+        if (stationMap.kappaQuarantineHub && !stationMap.kappaQuarantineHub.isPunctured) {
+          const kh = stationMap.kappaQuarantineHub;
+          if (Math.hypot(kh.x - targetPos.x, kh.z - targetPos.z) <= (poolRadius + 2.5)) {
+            stationMap.punctureQuarantineTank();
+          }
+        }
+
+        // Chantier 121 : Destruction corrosive des projecteurs industriels
+        stationMap.industrialSearchlights?.forEach((spot) => {
+          if (!spot.isBroken && Math.hypot(spot.x - targetPos.x, spot.z - targetPos.z) <= (poolRadius + 2.0)) {
+            stationMap.shatterSearchlight(spot);
+          }
+        });
+
+        // Chantier 122 : Détonation en chaîne des caisses de munitions M41A
+        stationMap.m41aAmmoCrates?.forEach((crate) => {
+          if (!crate.isDestroyed && Math.hypot(crate.x - targetPos.x, crate.z - targetPos.z) <= (poolRadius + 1.8)) {
+            stationMap.detonateAmmoCrate(crate);
+          }
+        });
+
+        // Chantier 123 : Rupture caustique des cuves transgéniques Z-01
+        stationMap.transgenicIncubators?.forEach((inc) => {
+          if (!inc.isRuptured && Math.hypot(inc.x - targetPos.x, inc.z - targetPos.z) <= (poolRadius + 2.0)) {
+            stationMap.ruptureTransgenicIncubator(inc);
+          }
+        });
+
+        // Chantier 125 : Perforation corrosive des buses de décharge LN2
+        stationMap.cryoCoolingMistVents?.forEach((vent) => {
+          if (!vent.isPunctured && Math.hypot(vent.x - targetPos.x, vent.z - targetPos.z) <= (poolRadius + 2.0)) {
+            stationMap.punctureCryoMistVent(vent);
+          }
+        });
+
+        // Chantier 126 : Surcharge caustique des bobines magnétiques Mag-Lev
+        stationMap.maglevCoilStations?.forEach((st) => {
+          if ((!st.cooldown || st.cooldown <= 0) && Math.hypot(st.x - targetPos.x, st.z - targetPos.z) <= (poolRadius + 2.0)) {
+            stationMap.overchargeMaglevCoil(st);
+          }
+        });
+
+        // Chantier 127 : Neutralisation des flammes de napalm par l'acide
+        stationMap.extinguishNapalmFiresInRadius?.(targetPos.x, targetPos.z, poolRadius + 1.5);
+
+        // Chantier 129 : Sabotage acide des capsules de survie EEV Type 37
+        stationMap.eevEscapePods?.forEach((pod) => {
+          if (!pod.isSabotaged && Math.hypot(pod.x - targetPos.x, pod.z - targetPos.z) <= (poolRadius + 2.0)) {
+            stationMap.sabotageEEVPod(pod);
+          }
+        });
+
+        // Chantier 130 : Sabotage acide du sas d'amarrage Narcissus
+        stationMap.narcissusDocks?.forEach((dock) => {
+          if (!dock.isSealed && Math.hypot(dock.x - targetPos.x, dock.z - targetPos.z) <= (poolRadius + 2.5)) {
+            stationMap.sabotageNarcissusDock(dock);
+          }
+        });
+
+        // Chantier 131 : Destruction caustique des tourelles mortier M40 USCM
+        stationMap.portableMortars?.forEach((mortar) => {
+          if (!mortar.isDestroyed && Math.hypot(mortar.x - targetPos.x, mortar.z - targetPos.z) <= (poolRadius + 2.0)) {
+            stationMap.destroyPortableMortar(mortar, 80);
+          }
+        });
+
+        // Chantier 132 : Sabotage caustique du transport blindé M577 APC USCM
+        stationMap.m577APCs?.forEach((apc) => {
+          if (!apc.isSabotaged && Math.hypot(apc.x - targetPos.x, apc.z - targetPos.z) <= (poolRadius + 2.5)) {
+            stationMap.sabotageM577APC(apc);
+          }
+        });
+
+        // Chantier 134 : Surcharge acide des défibrillateurs Seegson 5000V
+        stationMap.wallDefibrillators?.forEach((defib) => {
+          if (!defib.isOverloaded && Math.hypot(defib.x - targetPos.x, defib.z - targetPos.z) <= (poolRadius + 2.0)) {
+            stationMap.dischargeWallDefibrillator(defib);
           }
         });
       };
@@ -23833,6 +29476,33 @@
         ? '[SPITTER ÉVOLUÉ] Projection parabolique de venin acide 0x84cc16. Barricades contournées.'
         : '[ACIDE VOLATILE] Glande acide activée. Éjection d\'un jet moléculaire sous pression.', 'bio');
       return true;
+    }
+
+    // Mission Wave 12 : Exécution de Griffes / Balayage Caudal et Éléments Environnementaux
+    executeClawSwipe() {
+      if (window.gameInstance?.currentStage?.executeClawSwipe) {
+        return window.gameInstance.currentStage.executeClawSwipe();
+      }
+      this.triggerAttack('melee');
+      audioManager.playBoneCrunch?.();
+      return !!stationMap?.triggerEnvironmentalDestruction?.(this.x, this.z, 5.5, 'claw');
+    }
+
+    executeTailWhip() {
+      if (window.gameInstance?.currentStage?.executeTailWhip) {
+        return window.gameInstance.currentStage.executeTailWhip();
+      }
+      if (window.gameInstance?.currentStage?.executeTailImpale) {
+        return window.gameInstance.currentStage.executeTailImpale();
+      }
+      this.triggerAttack('tail');
+      audioManager.playTailWhip?.(this.x, this.z);
+      audioManager.playBoneCrunch?.();
+      return !!stationMap?.triggerEnvironmentalDestruction?.(this.x, this.z, 6.5, 'tail');
+    }
+
+    executeTailImpale() {
+      return this.executeTailWhip();
     }
 
     // Chantier 77 : Charge Dévastatrice de Percée du Crusher (Aliens: Colonial Marines)
@@ -24329,6 +29999,60 @@
       return true;
     }
 
+    // Chantier 117 : Attaque Furtive de Conduite Descendante "Vent Ceiling Grab" (Alien 1979 Brett Death / Alien: Isolation)
+    executeCeilingVentDropAmbush(target = null) {
+      if (!this.isInVent && !this.isCeilingProwling) {
+        showToast("Montez dans une bouche de ventilation [C] ou rampez au plafond pour une embuscade descendante [E].");
+        return false;
+      }
+      const victim = target || (window.gameInstance?.humans || []).find((h) => (
+        !h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - this.x, h.z - this.z) <= 4.2
+      ));
+      if (!victim) {
+        showToast("Aucune proie directement sous la trappe de ventilation (4.2m).");
+        return false;
+      }
+
+      // Wave 21 : Descente verticale fulgurante animée depuis la bouche d'aération (3.6m -> 0m)
+      this.isInVent = false;
+      this.isCeilingProwling = false;
+      this.x = victim.x;
+      this.z = victim.z;
+      this.ventDropTimer = 0.32;
+      this.ventDropDuration = 0.32;
+      this.ventDropStartY = 3.6;
+      if (this.mesh) this.mesh.position.set(this.x, 3.6, this.z);
+      rendererEngine.triggerCameraFovPunch?.(9, 0.3);
+
+      audioManager.playVentSnatchSnap?.(victim.x, victim.z);
+      audioManager.playWetImpact?.(victim.x, victim.z);
+      rendererEngine.addScreenShake?.(0.48, 0.32);
+      window.HiveSystems?.vfx?.salivaDrip?.(victim.x, 3.2, victim.z, 6);
+      window.HiveSystems?.vfx?.burst?.(victim.x, victim.z, 0xef4444, 38, 0.26, 2.2);
+      window.HiveSystems?.vfx?.floatingText?.(victim.x, 2.8, victim.z, '-280 CHUTE DES CONDUITS (AMBUSH MORTELLE) !', '#ef4444', true);
+
+      victim.takeDamage(280, this);
+      victim.hp = 0;
+      victim.isIncapacitated = true;
+      victim.isCocooned = true;
+
+      // Terreur extrême pour les témoins proches
+      const witnesses = (window.gameInstance?.humans || []).filter((h) => (
+        h !== victim && !h.isIncapacitated && Math.hypot(h.x - this.x, h.z - this.z) <= 12
+      ));
+      witnesses.forEach((w) => {
+        if (!w.isSynthetic?.()) {
+          w.stress = Math.min(100, (w.stress || 0) + 40);
+          window.HiveSystems?.vfx?.floatingText?.(w.x, 2.4, w.z, 'IL EST SORTI DU PLAFOND !', '#ef4444', false);
+        }
+      });
+
+      this.health = Math.min(this.maxHealth, this.health + 45);
+      showToast(`VENT CEILING GRAB (ALIEN 1979 / ISOLATION) : ${victim.name} écrasé depuis le conduit (+45 PV) !`);
+      appendSensorLog(`[AMBUSH VERTICALE] Descente fulgurante depuis l'overhead vent sur ${victim.name}. Élimination instantanée.`, 'stealth');
+      return true;
+    }
+
     // Chantier 111 : Phénotype "The Deacon Adult / Apex Archon" — Prédation & Succion Prémaxillaire (Prometheus Lore Étendu)
     executeDeaconArchonPredation(target) {
       if (!target || target.isIncapacitated || target.isCocooned) return false;
@@ -24352,7 +30076,7 @@
       rendererEngine.addScreenShake?.(0.55, 0.38);
       window.HiveSystems?.vfx?.organicTrail?.(this.x, 1.6, this.z, target.x, 2.2, target.z, 0x38bdf8);
       window.HiveSystems?.vfx?.burst?.(target.x, target.z, 0xef4444, 40, 0.3, 2.5);
-      window.HiveSystems?.vfx?.floatingText?.(target.x, 3.0, target.z, '-210 SECTION SPINAIL LOMBAIRE !', '#ef4444', true);
+      window.HiveSystems?.vfx?.floatingText?.(target.x, 3.0, target.z, '-210 SECTION SPINALE LOMBAIRE !', '#ef4444', true);
 
       target.takeDamage(210, this);
       target.staggerTimer = 3.5;
@@ -24366,7 +30090,7 @@
       return true;
     }
 
-    // Chantier 131 : The Abomination / Anomaly Hybrid — Broyage Sternal & Projection Caudale (Alien: Romulus 2024)
+    // Chantier 131 & 103 : The Abomination / Anomaly Hybrid — Broyage Sternal, Cri Dissonant & Siphon Z-01 (Alien: Romulus 2024 / Resurrection)
     executeAbominationSternalCrush(target) {
       if (!target || target.isIncapacitated || target.isCocooned) return false;
       audioManager.playAbominationShriek?.(target.x, target.z);
@@ -24386,8 +30110,20 @@
         target.isIncapacitated = true;
         if (target.mesh) target.mesh.rotation.x = Math.PI / 2;
       }
-      showToast(`L'ABOMINATION : Cage thoracique de ${target.name} broyée à mains nues et projection caudale !`);
-      appendSensorLog(`[L'ABOMINATION] Broyage sternal et projection cinétique brutale sur cible.`, 'alert');
+
+      // Chantier 103 : Siphon Métabolique Z-01 & Onde de Terreur Dissonante (Alien: Resurrection / Romulus)
+      this.health = Math.min(this.maxHealth, this.health + 40);
+      window.HiveSystems?.vfx?.floatingText?.(this.x, 3.5, this.z, '+40 SIPHON MÉTABOLIQUE Z-01 !', '#22c55e', true);
+      (window.gameInstance?.humans || []).forEach((h) => {
+        if (h !== target && !h.isIncapacitated && !h.isCocooned && !h.isSynthetic?.() && Math.hypot(h.x - this.x, h.z - this.z) <= 12.0) {
+          h.stress = Math.min(100, (h.stress || 0) + 45);
+          h.staggerTimer = Math.max(h.staggerTimer || 0, 1.4);
+          window.HiveSystems?.vfx?.floatingText?.(h.x, 2.7, h.z, 'TERREUR DISSONANTE HYBRIDE (+45 STRESS)', '#f43f5e', false);
+        }
+      });
+
+      showToast(`L'ABOMINATION : Cage thoracique de ${target.name} broyée, cri dissonant et drainage Z-01 (+40 PV) !`);
+      appendSensorLog(`[L'ABOMINATION] Broyage sternal, siphon métabolique Z-01 et onde d'effroi hybride.`, 'alert');
       return true;
     }
 
@@ -24606,13 +30342,21 @@
       return true;
     }
 
-    // Chantier 179 & Audit QA #37 : Fissuration Crânienne par Mâchoire Pharyngée Suspendue [E en Prowl/Plafond] (Alien 1979 / Romulus)
+    // Chantier 179 & Audit QA #37 & Wave 20 : Fissuration Crânienne par Mâchoire Pharyngée Suspendue [E en Prowl/Plafond] (Alien 1979 / Romulus)
     executePharyngealJawSkullSnap(target) {
       if (!target || target.isIncapacitated || target.isCocooned) return false;
+      this.triggerAttack?.('inner-jaw');
       audioManager.playPharyngealJawSkullSnap?.(target.x, target.z);
       rendererEngine.addScreenShake?.(0.65, 0.45);
-      window.HiveSystems?.vfx?.burst?.(target.x, target.z, 0xef4444, 45, 0.35, 3.0);
-      window.HiveSystems?.vfx?.ring?.(target.x, target.z, 0xdc2626, 14.0);
+      const yaw = this.mesh ? this.mesh.rotation.y : 0;
+      window.HiveSystems?.vfx?.innerJawFlash?.(this.x, 1.9, this.z, yaw);
+      if (target.isSynthetic?.()) {
+        window.HiveSystems?.vfx?.syntheticBleed?.(target.x, 1.8, target.z, 26);
+        window.HiveSystems?.vfx?.burst?.(target.x, target.z, 0xf8fafc, 36, 0.3, 2.4);
+      } else {
+        window.HiveSystems?.vfx?.burst?.(target.x, target.z, 0xef4444, 45, 0.35, 3.0);
+      }
+      window.HiveSystems?.vfx?.ring?.(target.x, target.z, target.isSynthetic?.() ? 0xf8fafc : 0xdc2626, 14.0);
       window.HiveSystems?.vfx?.floatingText?.(target.x, 3.4, target.z, '-220 FISSURATION CRÂNIENNE FOUDROYANTE !', '#ef4444', true);
 
       target.takeDamage(220, this);
@@ -25114,14 +30858,49 @@
       return ADULT_CASTE_PROFILES[this.adultCaste] || ADULT_CASTE_PROFILES.drone;
     }
 
+    // Chantier 110 : Adaptation Embryonnaire & Mutations Génétiques Actives (agility / acid / carapace)
+    setEmbryoMutation(mutation = 'carapace') {
+      const valid = ['agility', 'acid', 'carapace'].includes(mutation) ? mutation : 'carapace';
+      this.embryoMutation = valid;
+      if (this.form === 'drone') {
+        const profile = this.getAdultProfile();
+        const prevRatio = this.maxHealth > 0 ? this.health / this.maxHealth : 1;
+        this.maxHealth = profile.maxHealth + (valid === 'carapace' ? 45 : 0);
+        this.speed = profile.speed * (valid === 'agility' ? 1.18 : 1.0);
+        this.health = Math.max(1, Math.min(this.maxHealth, Math.round(this.maxHealth * prevRatio)));
+      } else if (this.form === 'chestburster') {
+        this.maxHealth = 100 + (valid === 'carapace' ? 25 : 0);
+        this.speed = 0.45 * (valid === 'agility' ? 1.18 : 1.0);
+        this.health = Math.min(this.maxHealth, this.health);
+      }
+      window.HiveSystems?.unlockCodex?.(['codex_reflexe_adn']);
+      return this.embryoMutation;
+    }
+
     setAdultCaste(caste, restoreHealth = true) {
       this.adultCaste = ADULT_CASTE_PROFILES[caste] ? caste : 'drone';
+      const codexByCaste = {
+        stalker: ['codex_stalker_caste', 'stalker'],
+        boiler: ['codex_boiler_carrier', 'burster'],
+        carrier: ['codex_boiler_carrier', 'praetorian'],
+        ravager: ['codex_empress_ravager', 'warrior'],
+        empress: ['codex_empress_ravager', 'codex_royal_pheromone_aura', 'queen'],
+        matriarch_queen: ['codex_royal_pheromone_aura', 'queen'],
+        predalien: ['warrior', 'praetorian'],
+        neomorph: ['runner', 'prowler'],
+        deacon: ['drone'],
+        deacon_adult: ['drone'],
+        deaconess: ['queen'],
+        abomination: ['offspring']
+      };
+      const extraUnlocks = codexByCaste[this.adultCaste] || [];
+      window.HiveSystems?.unlockCodex?.([this.adultCaste, 'codex_castes_etendues', ...extraUnlocks]);
       // Selecting the future morphology during implantation must not grant
       // adult statistics to the egg, Facehugger or juvenile forms.
       if (this.form !== 'drone') return;
       const profile = this.getAdultProfile();
-      this.maxHealth = profile.maxHealth;
-      this.speed = profile.speed;
+      this.maxHealth = profile.maxHealth + (this.embryoMutation === 'carapace' ? 45 : 0);
+      this.speed = profile.speed * (this.embryoMutation === 'agility' ? 1.18 : 1.0);
       if (restoreHealth) this.health = this.maxHealth;
       if (this.mesh) this.createMesh();
     }
@@ -25161,11 +30940,7 @@
         }
       }
       if (detailedModel) {
-        const modelScale = this.form === 'drone'
-          ? 1.14
-          : (this.form === 'facehugger'
-            ? 0.92
-            : (this.form === 'chestburster' ? (this.isChrysalis ? 1.55 : 0.94) : 1.05));
+        const modelScale = 1.0;
         detailedModel.scale.setScalar(modelScale);
         group.add(detailedModel);
         this.detailedModel = detailedModel;
@@ -25343,12 +31118,12 @@
         this.maxHealth = 100;
         this.speed = 0.50;
       } else if (form === 'chestburster') {
-        this.maxHealth = 100;
-        this.speed = 0.45;
+        this.maxHealth = 100 + (this.embryoMutation === 'carapace' ? 25 : 0);
+        this.speed = 0.45 * (this.embryoMutation === 'agility' ? 1.18 : 1.0);
       } else if (form === 'drone') {
         const profile = this.getAdultProfile();
-        this.maxHealth = profile.maxHealth;
-        this.speed = profile.speed;
+        this.maxHealth = profile.maxHealth + (this.embryoMutation === 'carapace' ? 45 : 0);
+        this.speed = profile.speed * (this.embryoMutation === 'agility' ? 1.18 : 1.0);
       }
       this.health = this.maxHealth;
       this.createMesh();
@@ -25359,12 +31134,27 @@
       if (this.isWallMimic) this.toggleResinWallMimicry(false);
       let actualDmg = Math.max(0, amount);
 
-      // Audit QA #43 : Résistance aux Munitions Incendiaires selon la Caste (Mantis & Crusher -30% feu/napalm)
-      const isFireDamage = damageType === 'fire' || damageType === 'napalm' || attacker?.type === 'incinerator' || (attacker?.weapon && attacker.weapon.includes('incinerator'));
+      // Chantier 110 : Mutation Embryonnaire "Carapace Chitineuse Renforcée" (-25% dégâts subis)
+      if (this.embryoMutation === 'carapace') {
+        actualDmg = Math.round(actualDmg * 0.75);
+      }
+
+      // Audit QA #43 & Wave 18 : Résistance & Aversion Thermique 1:1 face au Feu / Lance-Flammes M240
+      const flamerTypes = ['incinerator', 'cleaner', 'uscm_heavy_flamer', 'uscm_smartgun_flamer', 'thermal_operator', 'weyland_heavy_incinerator_synth'];
+      const isFireDamage = damageType === 'fire' || damageType === 'napalm' || flamerTypes.includes(attacker?.type) || (attacker?.weapon && attacker.weapon.includes('incinerator'));
       if (isFireDamage && (this.adultCaste === 'mantis_drone' || this.adultCaste === 'crusher')) {
         actualDmg = Math.round(actualDmg * 0.7);
         window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xf97316, 14, 0.1, 0.9);
         window.HiveSystems?.vfx?.floatingText?.(this.x, 3.0, this.z, 'CHITINE RÉFRACTAIRE (-30% FEU) !', '#f97316', true);
+      } else if (isFireDamage) {
+        this.fireFearTimer = Math.max(this.fireFearTimer || 0, 1.2);
+        if (this.draggedHost) {
+          this.draggedHost.isBeingDragged = false;
+          this.draggedHost = null;
+          showToast('AVERSION THERMIQUE : Le feu vous force à lâcher votre proie !');
+        }
+        audioManager.playXenoHiss?.(this.x, this.z);
+        window.HiveSystems?.vfx?.floatingText?.(this.x, 3.0, this.z, 'AVERSION THERMIQUE !', '#f97316', false);
       }
 
       // Chantier 77 : Bouclier Céphalique Pare-Balles Renforcé du Crusher (Aliens: Colonial Marines)
@@ -25435,6 +31225,22 @@
         }
       }
 
+      // Chantier 100 : Carapace enrobée de plomb en fusion & Choc Thermique Cryo (Alien 3 Fiorina 161)
+      if (this.isMoltenLeadCoated) {
+        const isColdHit = damageType === 'cryo' || attacker?.type?.includes('cryo');
+        if (isColdHit) {
+          this.isMoltenLeadCoated = false;
+          this.moltenLeadTimer = 0;
+          actualDmg += 85;
+          audioManager.playCryoFreezeShatter?.(this.x, this.z);
+          window.HiveSystems?.vfx?.spawnSteamCloud?.(this.x, 1.8, this.z, 5.0);
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 3.3, this.z, 'CHOC THERMIQUE EXOTHERMIQUE (-85) !', '#38bdf8', true);
+        } else {
+          actualDmg = Math.round(actualDmg * 0.8);
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 2.7, this.z, 'MANTEAU DE PLOMB (-20%)', '#f97316', false);
+        }
+      }
+
       this.health = Math.max(0, this.health - actualDmg);
 
       // Feedback d'impact viscéral
@@ -25443,17 +31249,60 @@
       rendererEngine.addScreenShake?.(0.24, 0.15);
       window.HiveSystems?.vfx?.burst(this.x, this.z, 0x39ff14, 18, 0.14, 1.25);
       window.HiveSystems?.vfx?.spawnAcidPool?.(this.x, this.z, 1.45, 9.0);
+      window.HiveSystems?.vfx?.persistentCorrosiveFumes?.(this.x, this.z, 6.0);
+      window.HiveSystems?.vfx?.ballisticRicochetSparks?.(this.x, 1.6, this.z);
       stationMap.addAcidCorrosion?.(this.x, this.z, 1.8, 12.0);
+      rendererEngine.addFloorFluidDecal?.(this.x, this.z, this.embryoMutation === 'acid' ? 1.6 : 1.1, 0x84cc16, 14);
+
+      // Chantier 99 : Projection de globules d'acide flottants en apesanteur (Alien: Romulus)
+      if (stationMap?.isZeroGActive?.(this.x, this.z)) {
+        for (let o = 0; o < 3; o++) {
+          stationMap.spawnFloatingAcidOrb?.(this.x + (Math.random() - 0.5) * 1.0, 1.2 + Math.random() * 0.8, this.z + (Math.random() - 0.5) * 1.0);
+        }
+      }
+
       window.HiveSystems?.vfx?.floatingText?.(this.x, 2.0, this.z, `-${Math.ceil(actualDmg)}`, '#ef4444', false);
 
-      // Canon 1:1 Lore — Projection de sang acide pressurisé sur les assaillants proches
+      // Chantier 105 : Défense Chirurgicale Acide & Strangulation Réflexe du Collet du Facehugger (Alien 1979 Infirmerie)
+      if (this.form === 'facehugger' && this.attachedHost) {
+        const stg = window.gameInstance?.currentStage;
+        if (stg && typeof stg.implantProgress === 'number') {
+          stg.implantProgress = Math.min(100, stg.implantProgress + 18);
+          stg.finishImplantationIfReady?.();
+        }
+        audioManager.playFacehuggerGrip?.(this.x, this.z);
+        audioManager.playAcidSizzle?.();
+        stationMap.addAcidCorrosion?.(this.x, this.z, 2.2, 16.0);
+        window.HiveSystems?.vfx?.floatingText?.(this.x, 2.7, this.z, 'STRANGULATION RÉFLEXE & DÉFENSE CHIRURGICALE ACIDE (+18%) !', '#39ff14', true);
+        showToast('DÉFENSE DU FACEHUGGER (Alien 1979) : La queue resserre la gorge de l\'hôte et un jet d\'acide moléculaire repousse les assaillants !');
+        appendSensorLog('[INFIRMERIE 1979] Réflexe d\'autopréservation du parasite : constriction laryngée accrue et hémorragie acide sous pression.', 'bio');
+      }
+
+      // Canon 1:1 Lore & Chantier 110 — Projection de sang acide pressurisé sur les assaillants proches (amplifié par mutation 'acid')
+      window.HiveSystems?.unlockCodex?.(['codex_sang_acide']);
+      const acidMutSplashRadius = this.embryoMutation === 'acid' ? 5.6 : 4.0;
+      const acidMutDamageMult = this.embryoMutation === 'acid' ? 1.4 : 1.0;
       const nearbyHumans = (window.gameInstance?.humans || []).filter((h) => (
-        !h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - this.x, h.z - this.z) <= 4.0
+        !h.isIncapacitated && !h.isCocooned && h !== this.attachedHost && Math.hypot(h.x - this.x, h.z - this.z) <= acidMutSplashRadius
       ));
       nearbyHumans.forEach((human) => {
-        const acidDamage = Math.round(Math.max(12, actualDmg * 0.95));
+        const isSurgicalDefense = this.form === 'facehugger' && Boolean(this.attachedHost);
+        const acidDamage = Math.round((isSurgicalDefense ? 38 : Math.max(12, actualDmg * 0.95)) * acidMutDamageMult);
         human.takeDamage(acidDamage, this);
-        human.staggerTimer = 0.45;
+        human.staggerTimer = isSurgicalDefense ? 2.2 : 0.45;
+        if (isSurgicalDefense && !human.isSynthetic?.()) {
+          human.stress = 100;
+          human.isPanicking = true;
+        } else if (!human.isSynthetic?.()) {
+          audioManager.playXenomorphAcidSplashRecoil?.(human.x, human.z);
+          human.stress = Math.min(100, (human.stress || 0) + 28);
+          const recoilAng = Math.atan2(human.z - this.z, human.x - this.x);
+          const rx = human.x + Math.cos(recoilAng) * 3.5;
+          const rz = human.z + Math.sin(recoilAng) * 3.5;
+          if (!stationMap.checkCollision(rx, rz)) {
+            human.targetPos = { x: rx, z: rz };
+          }
+        }
         window.HiveSystems?.vfx?.floatingText?.(human.x, 2.4, human.z, `-${acidDamage} ACIDE`, '#39ff14', true);
         window.HiveSystems?.vfx?.burst(human.x, human.z, 0x39ff14, 12, 0.12, 1.0);
         if (human.type === 'synthetic' || human.type === 'android') {
@@ -25509,6 +31358,7 @@
       audioManager.playVentEnter?.();
       window.HiveSystems?.vfx?.burst(this.x, this.z, 0x64748b, 12, 0.1, 1.2);
       if (this.mesh) {
+        this.mesh.position.y = 4.0;
         this.mesh.traverse((c) => {
           if (c.isMesh && c.material) {
             c.userData.origOpacity = c.material.opacity !== undefined ? c.material.opacity : 1.0;
@@ -25520,7 +31370,7 @@
       }
       showToast(`INFILTRATION DANS LE CONDUIT [${vent.name}] : Furtivité totale active ! Déplacez-vous à travers la station [C pour émerger].`);
       appendSensorLog(`[CONDUIT] Le xénomorphe a disparu dans le réseau de ventilation via ${vent.name}. Furtivité absolue.`, 'stealth');
-      window.HiveSystems?.vfx?.floatingText?.(this.x, 2.5, this.z, 'FURTIVITÉ CONDUIT [C]', '#38bdf8', true);
+      window.HiveSystems?.vfx?.floatingText?.(this.x, 4.2, this.z, 'FURTIVITÉ CONDUIT [C]', '#38bdf8', true);
     }
 
     exitVent(vent) {
@@ -25557,6 +31407,7 @@
         });
       }
       audioManager.playVentExit?.();
+      audioManager.playVentGrateKick?.(this.x, this.z);
       rendererEngine.addScreenShake?.(0.35, 0.22);
       window.HiveSystems?.vfx?.burst(this.x, this.z, 0x94a3b8, 16, 0.14, 1.4);
       appendSensorLog(`[CONDUIT] Émergence brutale via ${vent.name} !`, 'alert');
@@ -25568,7 +31419,9 @@
       if (nearbyHumans.length > 0) {
         audioManager.playXenoRoar?.();
         nearbyHumans.forEach((human) => {
-          human.staggerTimer = 0.85; // Étourdissement de terreur
+          human.staggerTimer = 1.4; // Étourdissement de terreur
+          human.stress = 100;
+          audioManager.playHumanPanicScream?.(human.x, human.z);
           const ambushDmg = this.form === 'drone' ? 75 : 30;
           human.takeDamage(ambushDmg, this);
           window.HiveSystems?.vfx?.floatingText?.(human.x, 2.5, human.z, `-${ambushDmg} EMBUSCADE CONDUIT !`, '#ef4444', true);
@@ -25594,7 +31447,7 @@
 
     startLeapTo(host, onComplete, {
       duration = 0.62,
-      arcHeight = 3.6,
+      arcHeight = 1.65,
       useFaceAnchor = true
     } = {}) {
       if (!host || !this.mesh || this.isLeaping) return false;
@@ -25656,6 +31509,27 @@
       const safeDelta = Math.max(0, deltaSeconds);
       this.actionAnimation = Math.max(0, this.actionAnimation - safeDelta * 3.4);
 
+      // Chantier 123 : Surtension Bio-Génétique Z-01
+      if (this.transgenicSurgeTimer > 0) {
+        this.transgenicSurgeTimer -= safeDelta;
+        if (Math.random() < 0.22) {
+          window.HiveSystems?.vfx?.organicTrail?.(this.x, 0.4, this.z, this.x, 1.8, this.z, 0xa855f7);
+        }
+      }
+
+      // Chantier 125 : Effet visuel de camouflage thermique cryogénique
+      if (this.isCryoThermalCloaked && Math.random() < 0.2) {
+        window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xbae6fd, 2, 0.05, 0.3);
+      }
+
+      // Chantier 133 : Masquage acoustique par condensation d'eau
+      if (this.acousticMaskTimer > 0) {
+        this.acousticMaskTimer -= safeDelta;
+        if (Math.random() < 0.15) {
+          window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x38bdf8, 2, 0.05, 0.4);
+        }
+      }
+
       // Chantier 67 : Fureur d'agonie berserk (Death Throes Acid Nova - Marvel Comics)
       if (this.inDeathThroes) {
         this.deathThroesTimer = (this.deathThroesTimer || 4.0) - safeDelta;
@@ -25704,6 +31578,36 @@
           this.detailedModel?.userData?.setOpenProgress?.(eased);
         }
         return;
+      }
+
+      // Wave 21 : Chute verticale d'embuscade depuis les conduits/plafond (y: 3.6 -> 0)
+      if ((this.ventDropTimer || 0) > 0 && this.mesh) {
+        this.ventDropTimer = Math.max(0, this.ventDropTimer - safeDelta);
+        const dropFrac = this.ventDropTimer / (this.ventDropDuration || 0.32);
+        this.mesh.position.y = (this.ventDropStartY || 3.6) * dropFrac * dropFrac;
+        if (this.ventDropTimer <= 0) {
+          this.mesh.position.y = 0;
+          audioManager.playHeavyImpact?.(this.x, this.z);
+        }
+      }
+
+      // Wave 21 : Tension cardiaque furtive en conduit / mimétisme mural à proximité d'un hostile (Alien: Isolation)
+      if ((this.isInVent || this.isWallMimic) && !this.isLeaping) {
+        this.stealthTensionTimer = (this.stealthTensionTimer || 0) - safeDelta;
+        if (this.stealthTensionTimer <= 0) {
+          const closeHostile = (window.gameInstance?.humans || []).find((h) => (
+            !h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - this.x, h.z - this.z) <= 5.5
+          ));
+          if (closeHostile) {
+            this.stealthTensionTimer = 0.85;
+            audioManager.playHeartbeatPulse?.();
+            if (this.isInVent && Math.random() < 0.45) {
+              window.HiveSystems?.vfx?.salivaDrip?.(this.x, 3.4, this.z, 1);
+            }
+          } else {
+            this.stealthTensionTimer = 0.4;
+          }
+        }
       }
 
       if (this.isLeaping && this.leapHost) {
@@ -25803,14 +31707,42 @@
         if (!stationMap.checkCollision(nextX, nextZ)) {
           this.x = nextX;
           this.z = nextZ;
-          this.mesh.position.set(this.x, this.isCeilingProwling ? 5.85 : 0, this.z);
+          const targetY = this.isCeilingProwling ? 4.2 : (this.isInVent ? 4.0 : ((this.isSubfloorProwling || this.isSubmerged) ? -0.3 : 0));
+          this.mesh.position.set(this.x, targetY, this.z);
         } else if (this.moveTarget) {
           this.moveTarget = null;
           this.moveWaypoints = [];
         }
 
         if (dx !== 0 || dy !== 0) {
-          this.mesh.rotation.y = Math.atan2(dx, dy);
+          const targetRot = Math.atan2(dx, dy);
+          let rotDiff = targetRot - this.mesh.rotation.y;
+          while (rotDiff < -Math.PI) rotDiff += Math.PI * 2;
+          while (rotDiff > Math.PI) rotDiff -= Math.PI * 2;
+          const turnSpeed = Math.min(1.0, 16.0 * safeDelta);
+          this.mesh.rotation.y += rotDiff * turnSpeed;
+
+          // Bruits de pas selon le materiau du sol (caillebotis metal, bio-resine humide, flaque d'eau)
+          this.xenoStepTimer = (this.xenoStepTimer || 0) - safeDelta;
+          if (this.xenoStepTimer <= 0) {
+            this.xenoStepTimer = (this.form === 'facehugger' ? 0.22 : (this.form === 'chestburster' ? 0.28 : (this.adultCaste === 'runner' ? 0.24 : 0.38)));
+            const onResin = (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0);
+            const inWater = (stationMap.waterPuddles || []).some((p) => Math.hypot(p.x - this.x, p.z - this.z) <= (p.radius || 2.0));
+            const surface = onResin ? 'resin' : (inWater ? 'water' : 'metal');
+            audioManager.playMaterialFootstep?.(surface, this.x, this.z, true, ['crusher', 'king'].includes(this.adultCaste));
+            if (inWater) {
+              window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x38bdf8, 4, 0.05, 0.15);
+            }
+          }
+        }
+
+        // Respiration gutturale xenomorphe diegetique
+        if (this.form === 'drone') {
+          this.gutturalBreathTimer = (this.gutturalBreathTimer || 4.0) - safeDelta;
+          if (this.gutturalBreathTimer <= 0) {
+            this.gutturalBreathTimer = 5.5 + Math.random() * 4.5;
+            audioManager.playXenoGutturalBreathing?.(this.x, this.z);
+          }
         }
 
         // Suivi et traînée physique du corps de l'hôte capturé (Hadley's Hope 1:1)
@@ -25826,7 +31758,11 @@
         }
 
         if (this.isCeilingProwling) {
-          this.mesh.position.y = 5.85;
+          this.mesh.position.y = 4.2;
+        } else if (this.isInVent) {
+          this.mesh.position.y = 4.0;
+        } else if (this.isSubfloorProwling || this.isSubmerged) {
+          this.mesh.position.y = -0.3;
         }
 
         // Canon H.R. Giger — Sécrétions de salive visqueuse perlant des mâchoires
@@ -25847,6 +31783,27 @@
             window.HiveSystems?.vfx?.ring?.(this.x, this.z, 0x38bdf8, 3.2);
           }
         }
+
+        // Chantier 100 : Décroissance et incandescence du manteau de plomb en fusion (Alien 3 Fiorina 161)
+        if (this.isMoltenLeadCoated) {
+          this.moltenLeadTimer = Math.max(0, (this.moltenLeadTimer || 0) - safeDelta);
+          if (Math.random() < 0.22) {
+            window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xf97316, 4, 0.08, 0.6);
+          }
+          if (this.moltenLeadTimer <= 0) {
+            this.isMoltenLeadCoated = false;
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 2.6, this.z, 'PLOMB SOLIDIFIÉ ET ÉCAILLÉ', '#94a3b8', false);
+          }
+        }
+
+        // Chantier 104 : Furtivité Doppler par Immobilité Absolue face au Détecteur M314 (Aliens 1986 / Isolation)
+        const isCompletelyStill = dx === 0 && dy === 0 && !this.moveTarget && this.actionAnimation <= 0.05;
+        if (isCompletelyStill) {
+          this.stationaryTimer = (this.stationaryTimer || 0) + safeDelta;
+        } else {
+          this.stationaryTimer = 0;
+        }
+        this.isDopplerInvisible = (this.stationaryTimer || 0) >= 0.65;
 
         // Chantier 7 & Audit QA #93 : Régénération biologique passive sur la bio-résine et Cocon Mural Autonome
         if (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0) {
@@ -25881,6 +31838,19 @@
   }
 
   const playerCreature = new PlayerCreature();
+
+  const ARMORED_HOST_TYPES = [
+    'commando', 'smartgunner', 'gyro', 'marine', 'heavy', 'guard', 'uscm_sniper', 'weyland_commando_mk2',
+    'uscm_heavy_flamer', 'uscm_combat_engineer', 'uscm_sadar_operator', 'uscm_recon_scout', 'uscm_combat_medic',
+    'uscm_recon_sniper', 'uscm_demolitionist', 'uscm_phalanx_shield', 'uscm_sentry_sapper', 'uscm_field_commander',
+    'uscm_breacher_shotgun', 'uscm_m42b_marksman', 'weyland_plasma_gunner', 'uscm_smartgun_flamer',
+    'uscm_heavy_grenadier', 'uscm_pulse_lance_gunner', 'uscm_railgun_marksman', 'uscm_cryo_sweeper',
+    'uscm_mortar_trooper', 'uscm_heavy_mortar_spotter', 'uscm_veteran_smartgunner', 'uscm_command_apc_gunner',
+    'uscm_heavy_plasma_gunner', 'uscm_colonial_marshal', 'uscm_cn20_nerve_gas_specialist', 'uscm_cbrn_decon_sweeper',
+    'upp_vanguard', 'weyland_shock_enforcer', 'weyland_xeno_tamer_commando', 'weyland_apex_handler',
+    'weyland_subzero_cryo_trooper', 'weyland_cryo_containment_ward', 'weyland_ape_suit_specialist',
+    'weyland_hazmat_incinerator', 'weyland_mutagen_flamer_specialist'
+  ];
 
   class HumanAI {
     constructor(id, type, x, z, name = '') {
@@ -25947,6 +31917,17 @@
                                               : (['weyland_drone_operator'].includes(type)
                                                 ? 130
                                                 : (isCyberHound ? 180 : (['android', 'synthetic'].includes(type) ? 190 : (['uscm_sniper'].includes(type) ? 125 : (['smartgunner', 'gyro', 'commando'].includes(type) ? 140 : 110)))))))))))))))))))))))))))))));
+      if (['briareos_7', 'BRIAREOS_7'].includes(type)) this.hp = 520;
+      else if (['mantis_4', 'MANTIS_4'].includes(type)) this.hp = 460;
+      else if (['aster_rho', 'ASTER_RHO'].includes(type)) this.hp = 280;
+      else if (['bombardier', 'bulwark', 'huntsman', 'igniter', 'peacekeeper', 'capture_commando'].includes(type)) this.hp = 210;
+      else if (['argos_synthetic', 'combat_synthetic', 'detonator', 'enforcer', 'trooper'].includes(type)) this.hp = 200;
+      else if (['orbital_rifleman', 'thermal_operator', 'gyro_gunner'].includes(type)) this.hp = 160;
+      else if (['security_agent'].includes(type)) this.hp = 130;
+      else if (['xenobiologist'].includes(type)) this.hp = 120;
+      else if (['maintenance_technician'].includes(type)) this.hp = 100;
+      else if (['sentry_turret'].includes(type)) this.hp = 170;
+      else if (['security_drone'].includes(type)) this.hp = 80;
       this.maxHp = this.hp;
       this.reconLaserTimer = 0;
       this.medicHealCooldown = 3.0;
@@ -25975,9 +31956,12 @@
       this.cryoNetCooldown = 5.0;
       this.whitePhosphorusCooldown = 7.0 + Math.random() * 4.0;
       this.sadarRocketCooldown = 6.0 + Math.random() * 4.0;
-      this.hostEligibility = ['android', 'synthetic', 'powerloader', 'exosuit', 'turret', 'weyland_steel_team_synth', 'steelteam', 'steelteamsynth', 'steelteamandroid', 'weyland_cyber_hound', 'cyberhound', 'cyber_hound', 'seegson_hazmat_joe', 'seegson_security_joe', 'weyland_strike_synth', 'weyland_heavy_mech', 'weyland_combat_android', 'seegson_industrial_joe', 'uscm_synthetic_bishop', 'weyland_corporate_synth_guard', 'weyland_bio_containment_synth', 'weyland_cyborg_enforcer', 'weyland_heavy_incinerator_synth', 'weyland_synth_overseer', 'weyland_android_infiltrator', 'weyland_praetorian_droid', 'weyland_combat_medic_synth', 'weyland_exec_security_synth', 'weyland_nano_repair_synth', 'weyland_sublevel_heavy_sentry_synth', 'weyland_cryo_containment_mech_suit', 'weyland_elite_combat_synth_centurion', 'weyland_apex_synthetic_executioner', 'weyland_strike_synth_infiltrator', 'weyland_sublevel_hunter_synth', 'weyland_elite_infiltrator_centurion'].includes(type)
+      this.hostEligibility = ['bombardier', 'bulwark', 'huntsman', 'igniter', 'peacekeeper', 'spider', 'detonator', 'enforcer', 'trooper', 'combat_synthetic', 'containment', 'heavy', 'sniper', 'incinerator', 'briareos_7', 'BRIAREOS_7', 'palimpseste', 'PALIMPSESTE', 'synthetic_detonator', 'synthetic_containment', 'synthetic_heavy', 'synthetic_trooper', 'synthetic_enforcer', 'synthetic_sniper', 'synthetic_incinerator', 'automaton_spider', 'automaton_bulwark', 'automaton_huntsman', 'automaton_peacekeeper', 'automaton_igniter', 'automaton_bombardier', 'sentry_turret', 'security_drone', 'argos_synthetic', 'android', 'synthetic', 'powerloader', 'exosuit', 'turret', 'weyland_steel_team_synth', 'steelteam', 'steelteamsynth', 'steelteamandroid', 'weyland_cyber_hound', 'cyberhound', 'cyber_hound', 'seegson_hazmat_joe', 'seegson_security_joe', 'weyland_strike_synth', 'weyland_heavy_mech', 'weyland_combat_android', 'seegson_industrial_joe', 'uscm_synthetic_bishop', 'weyland_corporate_synth_guard', 'weyland_bio_containment_synth', 'weyland_cyborg_enforcer', 'weyland_heavy_incinerator_synth', 'weyland_synth_overseer', 'weyland_android_infiltrator', 'weyland_praetorian_droid', 'weyland_combat_medic_synth', 'weyland_exec_security_synth', 'weyland_nano_repair_synth', 'weyland_sublevel_heavy_sentry_synth', 'weyland_cryo_containment_mech_suit', 'weyland_elite_combat_synth_centurion', 'weyland_apex_synthetic_executioner', 'weyland_strike_synth_infiltrator', 'weyland_sublevel_hunter_synth', 'weyland_elite_infiltrator_centurion'].includes(type)
         ? 'none'
-        : (['commando', 'uscm_hazmat_tech', 'weyland_containment_squad', 'uscm_exosuit_commando', 'uscm_phalanx_shield', 'weyland_specimen_trapper', 'weyland_containment_commando', 'weyland_ape_suit_specialist', 'uscm_riot_suppressor', 'weyland_black_ops_assassin', 'uscm_cn20_nerve_gas_specialist', 'weyland_hazmat_incinerator', 'uscm_cryo_sweeper', 'weyland_apex_handler', 'uscm_cbrn_decon_sweeper', 'weyland_shock_enforcer', 'weyland_neomorph_researcher', 'weyland_mutagen_flamer_specialist', 'uscm_exo_rig_loader', 'weyland_cryo_containment_ward', 'uscm_command_apc_gunner', 'uscm_chemical_recon_scout', 'weyland_royal_jelly_harvester', 'uscm_breach_torch_sapper', 'weyland_xeno_tamer_commando', 'uscm_heavy_plasma_gunner', 'weyland_black_goo_specialist', 'weyland_subzero_cryo_trooper', 'weyland_apex_containment_specialist', 'weyland_genetic_security_enforcer', 'weyland_sublevel_containment_marshal', 'weyland_sublevel_riot_infiltrator', 'weyland_sublevel_heavy_warden', 'weyland_containment_assault_enforcer', 'weyland_sublevel_breach_warden'].includes(type) ? 'protected' : 'viable');
+        : (['aster_rho', 'ASTER_RHO', 'mantis_4', 'MANTIS_4', 'capture_commando', 'commando', 'uscm_hazmat_tech', 'weyland_containment_squad', 'uscm_exosuit_commando', 'uscm_phalanx_shield', 'weyland_specimen_trapper', 'weyland_containment_commando', 'weyland_ape_suit_specialist', 'uscm_riot_suppressor', 'weyland_black_ops_assassin', 'uscm_cn20_nerve_gas_specialist', 'weyland_hazmat_incinerator', 'uscm_cryo_sweeper', 'weyland_apex_handler', 'uscm_cbrn_decon_sweeper', 'weyland_shock_enforcer', 'weyland_neomorph_researcher', 'weyland_mutagen_flamer_specialist', 'uscm_exo_rig_loader', 'weyland_cryo_containment_ward', 'uscm_command_apc_gunner', 'uscm_chemical_recon_scout', 'weyland_royal_jelly_harvester', 'uscm_breach_torch_sapper', 'weyland_xeno_tamer_commando', 'uscm_heavy_plasma_gunner', 'weyland_black_goo_specialist', 'weyland_subzero_cryo_trooper', 'weyland_apex_containment_specialist', 'weyland_genetic_security_enforcer', 'weyland_sublevel_containment_marshal', 'weyland_sublevel_riot_infiltrator', 'weyland_sublevel_heavy_warden', 'weyland_containment_assault_enforcer', 'weyland_sublevel_breach_warden'].includes(type) ? 'protected' : (['maintenance_technician', 'orbital_rifleman', 'xenobiologist', 'security_agent', 'thermal_operator', 'gyro_gunner', 'atarax_controller', 'colonial_raider', 'cult_host', 'upp_vanguard', 'ceto_reef_predator', 'korari_stalker', 'tantalus_tunnel_vermin', 'wild_boar_host'].includes(type) ? 'viable' : 'viable'));
+      if (this.isSynthetic()) {
+        this.hostEligibility = 'none';
+      }
       this.usedAsHost = false;
       this.isConsumedByCycle = false;
       this.characterKey = null;
@@ -26000,6 +31984,12 @@
       this.lastStressQuoteTime = 0;
       this.grenadeCooldown = 5.0 + Math.random() * 5.0; // Chantier 4 : Grenades M40 30mm commando
       this.powerloaderBeepTimer = 1.0 + Math.random() * 2.0; // Chantier 10 : Avertisseur P-5000
+      this.breakdownCooldown = 6.0 + Math.random() * 6.0; // Chantier 95 : Crises de panique / décompensation
+      this.catatonicTimer = 0;
+      this.isOpticsBlinded = false; // Chantier 96 : Aveuglement optique par acide
+      this.blindTimer = 0;
+      this.hasF44AA = ['colonial_raider', 'security_agent', 'weyland_yutani_commando', 'orbital_rifleman'].includes(type); // Chantier 98 : Fusil F44AA
+      this.f44aaLockTimer = 0;
       this.choosePatrolWaypoint();
     }
 
@@ -26027,6 +32017,52 @@
       this.patrolWait = 0;
     }
 
+    getFaction() {
+      if (this.factionOverride) return this.factionOverride;
+      const t = String(this.type || '').toLowerCase();
+      if (t.includes('seegson') || t.includes('working_joe') || t.includes('security_drone') || t.includes('sentry_turret')) {
+        return 'SEEGSON';
+      }
+      if (t.includes('weyland') || t.includes('steelteam') || t.includes('steel_team') || t.includes('cyber_hound') || t.includes('cyberhound') || t.includes('specimen_trapper') || t.includes('capture_commando') || t.includes('xenoborg')) {
+        return 'WEYLAND';
+      }
+      if (t.includes('uscm') || t.includes('marine') || t.includes('smartgunner') || t.includes('gyro') || t.includes('dropship_pilot') || t.includes('colonial_marshal')) {
+        return 'USCM';
+      }
+      if (t.includes('upp') || t.includes('mercenary_smuggler')) {
+        return 'UPP';
+      }
+      if (t.includes('cult') || t.includes('atarax_controller') || t.includes('colonial_raider')) {
+        return 'CULT';
+      }
+      return 'COLONIST';
+    }
+
+    isFactionHostile(other) {
+      if (!other || other === this || other.isIncapacitated || other.isCocooned) return false;
+      const myFac = this.getFaction();
+      const otherFac = other.getFaction ? other.getFaction() : 'COLONIST';
+      if (myFac === otherFac) return false;
+      if (myFac === 'CULT' || otherFac === 'CULT') return true;
+      if (myFac === 'SEEGSON' && !other.isSynthetic?.()) return true;
+      if (otherFac === 'SEEGSON' && !this.isSynthetic?.()) return true;
+      if (myFac === 'WEYLAND' && (otherFac === 'COLONIST' || otherFac === 'UPP')) return true;
+      if (myFac === 'UPP' && (otherFac === 'USCM' || otherFac === 'WEYLAND')) return true;
+      return false;
+    }
+
+    getTemperature() {
+      if (this.isSynthetic?.()) return 18.5;
+      let temp = 37.0;
+      if ((this.stress || 0) > 50) temp += (this.stress / 100) * 4.5;
+      if ((this.shootCooldown || 0) > 0) temp += 8.0;
+      const nearCryo = (stationMap?.cryoExpansionTanks || []).some((ct) => !ct.isVented && Math.hypot(ct.x - this.x, ct.z - this.z) <= 6.0) ||
+                       (stationMap?.cryoStorageDewars || []).some((cd) => cd.isVented && Math.hypot(cd.x - this.x, cd.z - this.z) <= 5.0) ||
+                       (stationMap?.cryoPods || []).some((cp) => !cp.isBroken && Math.hypot(cp.x - this.x, cp.z - this.z) <= 4.0);
+      if (nearCryo) temp = Math.max(12.0, temp - 22.0);
+      return Math.round(temp * 10) / 10;
+    }
+
     createMesh() {
       const group = new THREE.Group();
       const detailedModel = window.HiveModelFactory?.createHuman?.(this.type);
@@ -26041,28 +32077,29 @@
         });
         rendererEngine.scene.add(group);
         this.mesh = group;
+        this.attachOverheadHealthBar(group);
         return;
       }
 
       if (this.type === 'powerloader' || this.type === 'exosuit') {
-        const mechGeo = new THREE.BoxGeometry(3.0, 4.5, 2.5);
+        const mechGeo = new THREE.BoxGeometry(1.8, 3.0, 1.5);
         const mechMat = new THREE.MeshStandardMaterial({ color: 0xeab308, metalness: 0.9, roughness: 0.2 });
         const mech = new THREE.Mesh(mechGeo, mechMat);
-        mech.position.y = 2.25;
+        mech.position.y = 1.5;
         group.add(mech);
 
-        const clawGeo = new THREE.BoxGeometry(0.8, 1.8, 0.8);
+        const clawGeo = new THREE.BoxGeometry(0.5, 1.2, 0.5);
         const clawMat = new THREE.MeshStandardMaterial({ color: 0x1e293b, metalness: 0.9 });
-        const clawL = new THREE.Mesh(clawGeo, clawMat); clawL.position.set(-1.8, 2.0, 1.2);
-        const clawR = new THREE.Mesh(clawGeo, clawMat); clawR.position.set(1.8, 2.0, 1.2);
+        const clawL = new THREE.Mesh(clawGeo, clawMat); clawL.position.set(-1.1, 1.4, 0.8);
+        const clawR = new THREE.Mesh(clawGeo, clawMat); clawR.position.set(1.1, 1.4, 0.8);
         group.add(clawL); group.add(clawR);
 
         const pLight = new THREE.PointLight(0xeab308, 4.0, 25);
-        pLight.position.set(0, 3.5, 0);
+        pLight.position.set(0, 2.5, 0);
         group.add(pLight);
 
       } else {
-        const bodyGeo = new THREE.CylinderGeometry(0.6, 0.6, 2.0, 8);
+        const bodyGeo = new THREE.CylinderGeometry(0.28, 0.28, 1.35, 8);
         let color = 0x38bdf8;
         if (['guard', 'marine', 'smartgunner', 'gyro', 'commando'].includes(this.type)) color = 0xf59e0b;
         if (['android', 'synthetic'].includes(this.type)) color = 0xf8fafc;
@@ -26070,13 +32107,13 @@
 
         const mat = new THREE.MeshStandardMaterial({ color, roughness: 0.4 });
         const mesh = new THREE.Mesh(bodyGeo, mat);
-        mesh.position.y = 1.0;
+        mesh.position.y = 0.68;
         group.add(mesh);
 
-        const headGeo = new THREE.SphereGeometry(0.4, 8, 8);
+        const headGeo = new THREE.SphereGeometry(0.18, 8, 8);
         const headMat = new THREE.MeshStandardMaterial({ color: ['android', 'synthetic'].includes(this.type) ? 0xe2e8f0 : 0xfde047 });
         const headMesh = new THREE.Mesh(headGeo, headMat);
-        headMesh.position.y = 2.2;
+        headMesh.position.y = 1.58;
         group.add(headMesh);
       }
 
@@ -26084,6 +32121,83 @@
       group.position.set(this.x, 0, this.z);
       rendererEngine.scene.add(group);
       this.mesh = group;
+      this.attachOverheadHealthBar(group);
+    }
+
+    attachOverheadHealthBar(group) {
+      if (!group || this.type === 'labrodent' || typeof THREE === 'undefined') return;
+      const isMech = ['powerloader', 'exosuit', 'weyland_heavy_mech', 'weyland_cryo_containment_mech_suit'].includes(this.type) || this.bossId === 'MANTIS_4';
+      const barWidth = this.bossId ? 1.85 : (isMech ? 1.5 : 1.05);
+      const barY = this.bossId === 'MANTIS_4' ? 4.2 : (isMech ? 3.65 : (this.type === 'labhound' || this.isCyberHound ? 1.45 : 2.38));
+
+      const barGroup = new THREE.Group();
+      barGroup.name = 'overhead_health_bar';
+      barGroup.userData.isHealthBar = true;
+      barGroup.position.set(0, barY, 0);
+      barGroup.visible = Boolean(this.bossId);
+
+      const bgMat = new THREE.MeshBasicMaterial({
+        color: 0x020617,
+        transparent: true,
+        opacity: 0.78,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      const bgMesh = new THREE.Mesh(new THREE.PlaneGeometry(barWidth, 0.13), bgMat);
+      bgMesh.castShadow = false;
+      bgMesh.receiveShadow = false;
+      bgMesh.renderOrder = 10;
+      bgMesh.userData.isHealthBar = true;
+      barGroup.add(bgMesh);
+
+      const fillWidth = Math.max(0.1, barWidth - 0.06);
+      const fillMat = new THREE.MeshBasicMaterial({
+        color: this.bossId ? 0x38bdf8 : 0xef4444,
+        transparent: true,
+        opacity: 0.94,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      const fillMesh = new THREE.Mesh(new THREE.PlaneGeometry(fillWidth, 0.08), fillMat);
+      fillMesh.position.z = 0.01;
+      fillMesh.castShadow = false;
+      fillMesh.receiveShadow = false;
+      fillMesh.renderOrder = 11;
+      fillMesh.userData.isHealthBar = true;
+      barGroup.add(fillMesh);
+
+      group.add(barGroup);
+      this.healthBarGroup = barGroup;
+      this.healthBarFill = fillMesh;
+      this.healthBarFillWidth = fillWidth;
+    }
+
+    updateOverheadHealthBar() {
+      const bar = this.healthBarGroup;
+      const fill = this.healthBarFill;
+      if (!bar || !fill) return;
+      if (this.isIncapacitated || this.isCocooned || this.isBursting || this.hp <= 0) {
+        bar.visible = false;
+        return;
+      }
+      const hasShield = Boolean(this.bossId && this.bossPhase === 1 && (this.bossShield || 0) > 0);
+      const maxVal = hasShield ? Math.max(1, this.bossMaxShield || 200) : Math.max(1, this.maxHp || 100);
+      const curVal = hasShield ? Math.max(0, this.bossShield || 0) : Math.max(0, this.hp);
+      const ratio = Math.max(0.01, Math.min(1, curVal / maxVal));
+      const shouldShow = Boolean(this.bossId) || this.hp < this.maxHp;
+      bar.visible = shouldShow;
+      if (!shouldShow) return;
+
+      fill.scale.x = ratio;
+      fill.position.x = -((1 - ratio) * this.healthBarFillWidth) * 0.5;
+      if (fill.material?.color) {
+        if (hasShield) fill.material.color.setHex(0x38bdf8);
+        else if (ratio <= 0.35) fill.material.color.setHex(0xf97316);
+        else fill.material.color.setHex(this.isSynthetic?.() ? 0xe2e8f0 : 0xef4444);
+      }
+      if (rendererEngine?.camera) {
+        bar.lookAt(rendererEngine.camera.position);
+      }
     }
 
     addFaceAnchor(group) {
@@ -26110,7 +32224,7 @@
         anchor.position.set(0, 0, 0.2);
         rodentHead.add(anchor);
       } else {
-        anchor.position.set(0, 3.95, 0.43);
+        anchor.position.set(0, 1.68, 0.18);
         group.add(anchor);
       }
       this.faceAnchor = anchor;
@@ -26118,18 +32232,43 @@
 
     ensureFlashlight(active) {
       if (!this.mesh) return;
+      const shouldLight = Boolean(active) && this.flashlightActive !== false;
       if (!this.flashlight) {
-        if (!active) return;
+        if (!shouldLight) return;
         const spot = new THREE.SpotLight(0xfff8e7, 3.8, 22, Math.PI / 4.5, 0.45, 1.2);
-        spot.position.set(0.35, 1.9, 0.4);
+        spot.position.set(0.22, 1.38, 0.28);
         const targetObj = new THREE.Object3D();
-        targetObj.position.set(0.35, 1.2, 12);
+        targetObj.position.set(0.22, 1.2, 12);
         this.mesh.add(spot);
         this.mesh.add(targetObj);
         spot.target = targetObj;
         this.flashlight = spot;
+        // Wave 22 : Cône volumétrique additif visible de lampe-torche USCM (Aliens 1986)
+        const coneGeo = new THREE.ConeGeometry(2.1, 10.5, 14, 1, true);
+        const coneMat = new THREE.MeshBasicMaterial({
+          color: 0xfff3c4,
+          transparent: true,
+          opacity: 0.11,
+          side: THREE.DoubleSide,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false
+        });
+        const coneMesh = new THREE.Mesh(coneGeo, coneMat);
+        coneMesh.name = 'flashlight_cone_mesh';
+        coneMesh.rotation.x = -Math.PI / 2;
+        coneMesh.position.set(0.22, 1.32, 5.5);
+        this.mesh.add(coneMesh);
+        this.flashlightCone = coneMesh;
       }
-      this.flashlight.intensity = active ? 3.8 : 0;
+      this.flashlight.intensity = shouldLight ? 3.8 : 0;
+      if (this.flashlightCone) {
+        this.flashlightCone.visible = shouldLight;
+        if (shouldLight && this.aiState === 'PATROL') {
+          const sweep = Math.sin(performance.now() * 0.0022 + (this.id || 0)) * 0.24;
+          this.flashlightCone.rotation.z = sweep;
+          if (this.flashlight.target) this.flashlight.target.position.x = 0.22 + sweep * 8.0;
+        }
+      }
     }
 
     destroy() {
@@ -26154,14 +32293,48 @@
       return primary;
     }
 
-    takeDamage(dmg, attacker = null) {
+    isSynthetic() {
+      return this.isCyberHound || [
+        'synthetic', 'android', 'weyland_steel_team_synth', 'steelteam', 'steelteamsynth', 'steelteamandroid',
+        'weyland_cyber_hound', 'cyberhound', 'cyber_hound',
+        'synthetic_trooper', 'automaton_peacekeeper', 'automaton_worker', 'automaton_igniter', 'automaton_shock_warden',
+        'automaton_miner', 'automaton_bombardier', 'automaton_bulwark', 'automaton_huntsman', 'automaton_spider',
+        'argos_synthetic', 'security_drone', 'seegson_security_synth', 'combat_synth',
+        'working_joe', 'working_joe_hazmat', 'working_joe_electric', 'seegson_hazmat_joe', 'seegson_security_joe',
+        'seegson_industrial_joe', 'weyland_strike_synth', 'weyland_combat_android', 'uscm_synthetic_bishop',
+        'weyland_corporate_synth_guard', 'weyland_bio_containment_synth', 'weyland_heavy_incinerator_synth',
+        'weyland_synth_overseer', 'weyland_android_infiltrator', 'weyland_praetorian_droid', 'weyland_combat_medic_synth',
+        'weyland_exec_security_synth', 'weyland_nano_repair_synth', 'weyland_sublevel_heavy_sentry_synth',
+        'weyland_elite_combat_synth_centurion', 'weyland_apex_synthetic_executioner', 'weyland_strike_synth_infiltrator',
+        'weyland_sublevel_hunter_synth', 'weyland_sublevel_riot_infiltrator', 'weyland_sublevel_breach_warden',
+        'weyland_elite_infiltrator_centurion'
+      ].includes(this.type);
+    }
+    takeDamage(dmg, attacker = null, damageType = 'ballistic') {
       if (this.isCocooned || this.isIncapacitated) return false;
       let appliedDamage = Math.max(0, dmg);
+
+      // Wave 24 : Immunité thermique complète du Hazmat Working Joe Seegson (Alien: Isolation)
+      if (this.type === 'seegson_hazmat_joe' && (damageType === 'fire' || ['cleaner', 'incinerator', 'uscm_heavy_flamer'].includes(attacker?.type))) {
+        window.HiveSystems?.vfx?.floatingText?.(this.x, 2.7, this.z, 'COMBINAISON IGNIFUGÉE SEEGSON !', '#f97316', false);
+        return false;
+      }
 
       // Bouclier cinétique anti-émeute Phalanx : -65% dégâts frontaux
       if (this.type === 'uscm_phalanx_shield' && attacker) {
         appliedDamage *= 0.35;
         window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x38bdf8, 8, 0.1, 0.8);
+      }
+
+      // Chantier 96 : Aveuglement optique des tourelles UA 571-C par aspersion d'acide (Aliens 1986)
+      if (['sentry_turret', 'turret', 'sentry_gun'].includes(this.type) && (attacker === 'acid' || attacker?.isAcidSpit || attacker === playerCreature)) {
+        this.isOpticsBlinded = true;
+        this.blindTimer = 12.0;
+        audioManager.playAcidBurn?.(this.x, this.z);
+        window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x84cc16, 25, 0.2, 1.5);
+        window.HiveSystems?.vfx?.floatingText?.(this.x, 2.5, this.z, 'OPTIQUES FONDUES PAR L\'ACIDE (12s) !', '#84cc16', true);
+        showToast('OPTIQUES TOURELLE AVEUGLÉES : Le sang acide a corrodé les lentilles de visée UA 571-C !');
+        appendSensorLog(`[UA 571-C] Capteurs optiques vitrifiés par l'acide moléculaire. Tirs erratiques.`, 'alert');
       }
 
       // Chantier 80 : Bonus de dégâts critiques +200% à l'embuscade depuis le mimétisme de résine
@@ -26173,15 +32346,56 @@
         window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'EMBUSCADE CRITIQUE DE RÉSINE (+200%) !', '#84cc16', true);
       }
 
+      // Wave 18 : Armure directionnelle Caterpillar P-5000 (Aliens 1986 : -35% de face, +50% dos/flancs ou acide)
+      if (this.type === 'powerloader' && attacker) {
+        const isAcidHit = attacker === 'acid' || attacker?.isAcidSpit;
+        if (isAcidHit) {
+          appliedDamage *= 1.5;
+          this.shootCooldown = (this.shootCooldown || 0) + 1.0;
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 3.3, this.z, 'RUPTURE HYDRAULIQUE P-5000 (+50%)', '#84cc16', true);
+        } else if (this.mesh && typeof attacker.x === 'number') {
+          const toAttacker = Math.atan2(attacker.x - this.x, attacker.z - this.z);
+          const angleDiff = Math.abs((((toAttacker - this.mesh.rotation.y) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
+          if (angleDiff < 1.05) {
+            appliedDamage *= 0.65;
+          } else {
+            appliedDamage *= 1.5;
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.3, this.z, 'FLANC PILOTE EXPOSÉ (+50%)', '#f59e0b', false);
+          }
+        }
+      }
+
+      // Wave 18 : Boss BRIAREOS-7 — Bouclier de siège Phase 1 & Surcharge Plasma Phase 2
+      if (this.bossId === 'BRIAREOS_7' && this.bossPhase === 1 && (this.bossShield || 0) > 0) {
+        this.bossShield = Math.max(0, this.bossShield - appliedDamage);
+        window.HiveSystems?.vfx?.burst(this.x, this.z, 0x38bdf8, 14, 0.12, 1.6);
+        window.HiveSystems?.vfx?.floatingText(this.x, 3.2, this.z, `BOUCLIER BRIAREOS -${Math.round(appliedDamage)}`, '#38bdf8');
+        window.gameInstance?.currentStage?.updateRtsTacticalMonitor?.();
+        if (this.bossShield > 0) return true;
+        this.bossPhase = 2;
+        this.bossShield = 0;
+        audioManager.playHighFrequencyElectricArc?.(this.x, this.z);
+        window.HiveSystems?.vfx?.burst(this.x, this.z, 0xef4444, 24, 0.18, 2.0);
+        showToast('BRIAREOS-7 PHASE 2 : Bouclier rompu — Surcharge synthétique active !');
+        appendSensorLog('[BRIAREOS-7] Bouclier de siège détruit. Châssis synthétique en surcharge.', 'alert');
+        window.gameInstance?.currentStage?.updateRtsTacticalMonitor?.();
+        return true;
+      }
+
       // MANTIS-4 reste un adversaire mécanique : conduites, blindage puis châssis exposé.
       if (this.bossId === 'MANTIS_4' && this.bossPhase === 1) {
         this.bossShield = Math.max(0, this.bossShield - appliedDamage);
         window.HiveSystems?.vfx?.burst(this.x, this.z, 0x38bdf8, 16, 0.12, 1.8);
         window.HiveSystems?.vfx?.floatingText(this.x, 3.4, this.z, `BLINDAGE -${Math.round(appliedDamage)}`, '#38bdf8');
         rendererEngine.addScreenShake?.(0.18);
+        window.gameInstance?.currentStage?.updateRtsTacticalMonitor?.();
         if (this.bossShield > 0) return true;
         this.bossPhase = 2;
         this.bossShield = 0;
+        audioManager.playHydraulicHoseRupture?.(this.x, this.z);
+        window.HiveSystems?.vfx?.hydraulicSpurt?.(this.x, 2.2, this.z, 24);
+        window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xf59e0b, 28, 0.22, 2.2);
+        rendererEngine.addScreenShake?.(0.45, 0.3);
         window.gameInstance?.currentStage?.onMantisPhaseChange?.(this, 2);
         return true;
       }
@@ -26189,19 +32403,31 @@
         appliedDamage *= 0.55;
       }
 
-      // Chantier 84 : Statue de glace cassante LN2 brisée en mille morceaux (Alien: Romulus)
+      if (['powerloader', 'exosuit', 'weyland_heavy_mech', 'weyland_cryo_containment_mech_suit'].includes(this.type)) {
+        if (Math.random() < 0.45) {
+          audioManager.playHydraulicHoseRupture?.(this.x, this.z);
+          window.HiveSystems?.vfx?.hydraulicSpurt?.(this.x, 1.6, this.z, 14);
+        }
+      }
+
+      // Chantier 84 & Wave 25 : Statue de glace cassante LN2 (protection anti-one-shot sur les Boss BRIAREOS-7 / MANTIS-4)
       if (this.isFrozenCryo && attacker === playerCreature) {
         this.isFrozenCryo = false;
-        this.hp = 0;
-        appliedDamage = 999;
         audioManager.playCryoFreezeShatter?.(this.x, this.z);
         rendererEngine.addScreenShake?.(0.42, 0.28);
         window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xbae6fd, 60, 0.45, 3.2);
-        window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'STATUE DE GLACE BRISÉE EN ÉCLATS ! (ONE-SHOT)', '#0284c7', true);
-        showToast(`STATUE DE GLACE BRISÉE : ${this.name} pulvérisé en mille fragments de givre !`);
-        appendSensorLog(`[STATUE LN2] Cible cryogénisée brisée d'un coup de griffe. Pulvérisation en éclats de glace.`, 'alert');
-        this.incapacitate();
-        return true;
+        if (this.bossId) {
+          appliedDamage = Math.max(appliedDamage, 95);
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'CHOC CRYO BOSS (-95 PV) !', '#0284c7', true);
+        } else {
+          this.hp = 0;
+          appliedDamage = 999;
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'STATUE DE GLACE BRISÉE EN ÉCLATS ! (ONE-SHOT)', '#0284c7', true);
+          showToast(`STATUE DE GLACE BRISÉE : ${this.name} pulvérisé en mille fragments de givre !`);
+          appendSensorLog(`[STATUE LN2] Cible cryogénisée brisée d'un coup de griffe. Pulvérisation en éclats de glace.`, 'alert');
+          this.incapacitate();
+          return true;
+        }
       }
 
       // Chantier 83 : Combinaison Hazmat étanche résistant à 100% à l'acide direct (Fireteam Elite)
@@ -26218,8 +32444,9 @@
         return false;
       }
 
-      // Chantier 34 : Vulnérabilité 1:1 canon — Déflagration thermobarique du réservoir dorsal M240
-      if (['cleaner', 'incinerator'].includes(this.type) && attacker && !this.tankExploded) {
+      // Chantier 34 : Vulnérabilité 1:1 canon — Déflagration thermobarique du réservoir dorsal M240 / napalm
+      const isFlamer = ['cleaner', 'incinerator', 'thermal_operator', 'automaton_igniter', 'weyland_heavy_incinerator_synth', 'uscm_heavy_flamer', 'uscm_smartgun_flamer', 'uscm_combat_flamethrower_sapper', 'weyland_mutagen_flamer_specialist'].includes(this.type);
+      if (isFlamer && attacker && !this.tankExploded) {
         const humanFacing = this.mesh ? this.mesh.rotation.y : 0;
         const angleToAttacker = Math.atan2(attacker.x - this.x, attacker.z - this.z);
         const angleDiff = Math.abs((((angleToAttacker - humanFacing) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
@@ -26232,9 +32459,9 @@
           window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xf97316, 45, 0.3, 2.8);
           window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xff8a16, 35, 0.25, 2.2);
           window.HiveSystems?.vfx?.ring?.(this.x, this.z, 0xf97316, 8.5);
-          window.HiveSystems?.vfx?.floatingText?.(this.x, 3.4, this.z, 'DÉFLAGRATION DU RÉSERVOIR DORSAL M240 !', '#f97316', true);
-          showToast(`POINT FAIBLE EXPLOITÉ (1:1 LORE) : Le réservoir de napalm de ${this.name} a explosé dans son dos !`);
-          appendSensorLog(`[EXPLOSION] Réservoir de napalm dorsal M240 éventré par frappe arrière. Déflagration thermobarique.`, 'alert');
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 3.4, this.z, 'DÉFLAGRATION DU RÉSERVOIR DORSAL !', '#f97316', true);
+          showToast(`POINT FAIBLE EXPLOITÉ (1:1 LORE) : Le réservoir de carburant de ${this.name} a explosé dans son dos !`);
+          appendSensorLog(`[EXPLOSION] Réservoir inflammable dorsal perforé par frappe arrière. Déflagration en chaîne.`, 'alert');
 
           const nearby = (window.gameInstance?.humans || []).filter((h) => h !== this && !h.isIncapacitated && Math.hypot(h.x - this.x, h.z - this.z) <= 7.5);
           nearby.forEach((victim) => {
@@ -26250,12 +32477,16 @@
       this.hp = Math.max(0, this.hp - appliedDamage);
       if (this.bossId === 'MANTIS_4' && this.bossPhase === 2 && this.hp <= this.maxHp * 0.5) {
         this.bossPhase = 3;
+        audioManager.playHydraulicHoseRupture?.(this.x, this.z);
+        window.HiveSystems?.vfx?.hydraulicSpurt?.(this.x, 2.5, this.z, 30);
+        window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xef4444, 35, 0.28, 2.5);
+        rendererEngine.addScreenShake?.(0.55, 0.35);
         window.gameInstance?.currentStage?.onMantisPhaseChange?.(this, 3);
       }
 
       // 1. Flash émissif vif sur l'ensemble des maillages de l'entité
       const isSteel = ['weyland_steel_team_synth', 'steelteam', 'steelteamsynth', 'steelteamandroid'].includes(this.type);
-      const isSynth = this.type === 'synthetic' || this.type === 'android' || isSteel || this.isCyberHound || ['seegson_hazmat_joe', 'seegson_security_joe', 'seegson_industrial_joe', 'weyland_strike_synth', 'weyland_combat_android', 'uscm_synthetic_bishop', 'weyland_corporate_synth_guard', 'weyland_bio_containment_synth'].includes(this.type);
+      const isSynth = this.isSynthetic();
       const flashColor = isSynth ? 0xffffff : 0xef233c;
       const trackedMaterials = [];
       this.mesh?.traverse((child) => {
@@ -26283,8 +32514,8 @@
         });
       }, 160);
 
-      // 2. Recul physique et interruption (stagger)
-      this.staggerTimer = 0.28;
+      // 2. Recul physique et interruption (stagger) — Wave 26 : résistance au perma-stagger pour les Boss (BRIAREOS-7 / MANTIS-4)
+      this.staggerTimer = this.bossId ? 0.07 : 0.28;
       const fromX = attacker ? attacker.x : playerCreature.x;
       const fromZ = attacker ? attacker.z : playerCreature.z;
       const pushAngle = Math.atan2(this.z - fromZ, this.x - fromX);
@@ -26298,9 +32529,16 @@
       }
 
       // 3. Effets de particules, texte de combat 3D et secousse
-      const bloodColor = isSynth ? 0xe2e8f0 : 0xb91c1c;
+      const bloodColor = isSynth ? 0xf8fafc : 0xb91c1c;
       window.HiveSystems?.vfx?.burst(this.x, this.z, bloodColor, 14, 0.12, 1.4);
-      window.HiveSystems?.vfx?.fleshImpact?.(this.x, this.z, bloodColor, 16);
+      if (isSynth) {
+        audioManager.playSyntheticFluidLeak?.(this.x, this.z);
+        window.HiveSystems?.vfx?.syntheticBleed?.(this.x, this.mesh ? this.mesh.position.y + 1.2 : 1.2, this.z, 20);
+        window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x38bdf8, 8, 0.08, 0.8);
+        this.stress = 0;
+      } else {
+        window.HiveSystems?.vfx?.fleshImpact?.(this.x, this.z, bloodColor, 16);
+      }
       window.HiveSystems?.vfx?.floatingText(
         this.x,
         3.2,
@@ -26311,6 +32549,7 @@
       );
       rendererEngine.addScreenShake?.(appliedDamage >= 40 ? 0.24 : 0.14);
 
+      this.updateOverheadHealthBar();
       if (this.hp <= 0) {
         this.incapacitate();
       }
@@ -26320,21 +32559,34 @@
     incapacitate() {
       if (this.isIncapacitated) return;
       this.isIncapacitated = true;
+      this.updateOverheadHealthBar();
       if (this.skimmerDroneMesh) {
         window.HiveSystems?.vfx?.burst?.(this.skimmerDroneMesh.position.x, this.skimmerDroneMesh.position.z, 0x94a3b8, 20, 0.15, 1.5);
         rendererEngine.scene.remove(this.skimmerDroneMesh);
         this.skimmerDroneMesh = null;
       }
       const isSteel = ['weyland_steel_team_synth', 'steelteam', 'steelteamsynth', 'steelteamandroid'].includes(this.type);
-      const isSynth = this.type === 'synthetic' || this.type === 'android' || isSteel || ['seegson_hazmat_joe', 'seegson_security_joe', 'seegson_industrial_joe', 'weyland_strike_synth', 'weyland_combat_android', 'uscm_synthetic_bishop', 'weyland_corporate_synth_guard', 'weyland_bio_containment_synth'].includes(this.type);
+      const isSynth = this.isSynthetic();
       if (isSynth) {
+        this.stress = 0;
+        window.HiveSystems?.vfx?.syntheticBleed?.(this.x, 0.4, this.z, 28);
+        rendererEngine.addFloorFluidDecal?.(this.x, this.z, 1.4, 0xf8fafc, 20);
         if (this.mesh) {
           this.mesh.rotation.z = Math.PI / 2;
           this.mesh.position.y = 0.22;
           this.mesh.scale.y = 0.65;
         }
+        // Chantier 101 : Survie Bionique Post-Démembrement des Synthétiques (Ash Alien 1979 / Bishop Aliens 1986 / Rook Romulus)
+        if (!['sentry_turret', 'turret', 'sentry_gun', 'security_drone', 'skimmer_scan_drone'].includes(this.type)) {
+          this.isBionicCrawl = true;
+          this.bionicCrawlTimer = 18.0;
+          this.bionicGrabCooldown = 1.5;
+          this.bionicTelemetryCooldown = 4.0;
+        }
         audioManager.playSyntheticGlitchedVoice?.(this.x, this.z);
+        audioManager.playSyntheticFluidLeak?.(this.x, this.z);
         window.HiveSystems?.vfx?.burst(this.x, this.z, 0xf8fafc, 26, 0.18, 1.8);
+        window.HiveSystems?.vfx?.burst(this.x, this.z, 0x38bdf8, 14, 0.1, 1.0);
         if (isSteel) {
           const steelQuotes = [
             "Steel Team : Échec de la capture du spécimen... Protocole Weyland-Yutani compromis...",
@@ -26353,16 +32605,37 @@
           ];
           const quote = synthQuotes[Math.floor(Math.random() * synthQuotes.length)];
           window.HiveSystems?.narrative('ROOK-7 (DÉFAILLANT)', quote, 5000);
-          showToast('SYNTHÉTIQUE SECTIONNÉ : Fuite de fluide blanc laiteux. Incompatible avec Facehuggers.');
+          showToast(`SYNTHÉTIQUE NEUTRALISÉ : Déconnexion de l'unité ${this.name} et déversement de fluide de synthèse.`);
           appendSensorLog(`[SYNTHÉTIQUE] ${this.name} démembré. Châssis inerte, fluide de synthèse au sol.`, 'bio');
         }
         return;
       }
+      rendererEngine.addFloorFluidDecal?.(this.x, this.z, 1.5, 0x7f1d1d, 20);
       if (this.mesh) {
         this.mesh.rotation.z = Math.PI / 2;
         this.mesh.position.y = 0.3;
         const primary = this.getPrimaryMesh();
         if (primary && !Array.isArray(primary.material) && primary.material.color) primary.material.color.setHex(0x7f1d1d);
+      }
+
+      // Debacle morale de l'escouade USCM a la mort du chef ou sergent
+      if (this.getFaction() === 'USCM' && (this.type === 'uscm_field_commander' || this.type === 'commando' || this.name.toLowerCase().includes('sergent') || this.name.toLowerCase().includes('leader') || this.name.toLowerCase().includes('apone'))) {
+        const squadMates = (window.gameInstance?.humans || []).filter((h) => (
+          h !== this && !h.isIncapacitated && !h.isCocooned && h.getFaction() === 'USCM' && Math.hypot(h.x - this.x, h.z - this.z) <= 25
+        ));
+        squadMates.forEach((marine) => {
+          marine.stress = 100;
+          marine.squadLeaderDown = true;
+          marine.squadLeaderDownTimer = 10.0;
+          const routQuotes = [
+            "SERGENT A TERRE ! DECROCHAGE IMMEDIAT !",
+            "COMMANDEMENT PERDU ! REPLI DEFENSIF !",
+            "LE CHEF EST MORT ! EN ARRIERE, EN ARRIERE !"
+          ];
+          const rq = routQuotes[Math.floor(Math.random() * routQuotes.length)];
+          window.HiveSystems?.vfx?.floatingText?.(marine.x, 2.9, marine.z, rq, '#ef4444', true);
+        });
+        showToast(`DEROUTE USCM : Chef d'escouade ${this.name} neutralise ! Repli panique des marines !`);
       }
     }
 
@@ -26370,6 +32643,7 @@
       if (this.isCocooned) return false;
       this.isCocooned = true;
       this.isIncapacitated = true;
+      this.updateOverheadHealthBar();
       if (this.skimmerDroneMesh) {
         rendererEngine.scene.remove(this.skimmerDroneMesh);
         this.skimmerDroneMesh = null;
@@ -26421,6 +32695,7 @@
 
     collapseForBurst() {
       this.isBursting = true;
+      this.updateOverheadHealthBar();
       if (this.mesh) {
         this.mesh.rotation.x = Math.PI / 2;
         this.mesh.position.y = 0.3;
@@ -26430,13 +32705,103 @@
     }
 
     update(deltaSeconds = 1 / 60) {
+      const safeDelta = Math.max(0, deltaSeconds);
+      // Chantier 101 : Survie Bionique Post-Démembrement des Synthétiques (Ash 1979 / Bishop 1986 / Rook Romulus)
+      if (this.mesh && this.isIncapacitated && this.isBionicCrawl && !this.isCocooned) {
+        this.bionicCrawlTimer = (this.bionicCrawlTimer || 0) - safeDelta;
+        this.bionicGrabCooldown = Math.max(0, (this.bionicGrabCooldown || 0) - safeDelta);
+        this.bionicTelemetryCooldown = (this.bionicTelemetryCooldown || 0) - safeDelta;
+        if (this.bionicCrawlTimer <= 0) {
+          this.isBionicCrawl = false;
+          return;
+        }
+        this.mesh.rotation.y += Math.sin(Date.now() * 0.014) * 0.035;
+        if (Math.random() < 0.12) {
+          window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xf8fafc, 3, 0.06, 0.45);
+          window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x38bdf8, 2, 0.05, 0.4);
+        }
+        const distPlayer = Math.hypot(playerCreature.x - this.x, playerCreature.z - this.z);
+        if (distPlayer <= 2.2) {
+          if (playerCreature.actionAnimation > 0.2) {
+            this.isBionicCrawl = false;
+            audioManager.playBoneCrunch?.(this.x, this.z);
+            window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xf8fafc, 22, 0.18, 1.5);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 2.5, this.z, 'CHÂSSIS SYNTHÉTIQUE DÉFINITIVEMENT BROYÉ !', '#cbd5e1', true);
+            return;
+          } else if (this.bionicGrabCooldown <= 0) {
+            this.bionicGrabCooldown = 5.5;
+            playerCreature.suppressionTimer = Math.max(playerCreature.suppressionTimer || 0, 2.2);
+            audioManager.playSyntheticGlitchedVoice?.(this.x, this.z);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 2.4, this.z, 'SAISIE BIONIQUE AU TENDON (ASH / BISHOP) !', '#38bdf8', true);
+            showToast(`SURVIE BIONIQUE : Le torse sectionné de ${this.name} agrippe votre cheville et entrave votre course !`);
+            appendSensorLog(`[SURVIE BIONIQUE] Châssis démembré ${this.name} toujours actif : saisie réflexe sur le spécimen.`, 'alert');
+          }
+        }
+        if (this.bionicTelemetryCooldown <= 0) {
+          this.bionicTelemetryCooldown = 6.0;
+          (window.gameInstance?.humans || []).forEach((ally) => {
+            if (ally !== this && !ally.isIncapacitated && Math.hypot(ally.x - this.x, ally.z - this.z) <= 26) {
+              ally.targetPos = { x: playerCreature.x, z: playerCreature.z };
+            }
+          });
+        }
+        return;
+      }
       if (!this.mesh || this.isBursting || this.isCocooned || this.isIncapacitated) return;
+      // Chantier 115 : Les synthétiques ont un sang laiteux et sont totalement insensibles au stress, à la panique et à la catatonie
+      if (this.isSynthetic()) {
+        this.stress = 0;
+        this.isDocileCatatonic = false;
+      }
       if (this.isDocileCatatonic) {
+        if (this.catatonicTimer > 0) {
+          this.catatonicTimer -= safeDelta;
+          if (this.catatonicTimer <= 0) {
+            this.isDocileCatatonic = false;
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 2.6, this.z, 'FIN DU BLOCAGE CATATONIQUE !', '#38bdf8', false);
+          }
+        }
         this.aiState = 'PATROL';
         this.targetPos = { x: this.x, z: this.z };
         return;
       }
-      const safeDelta = Math.max(0, deltaSeconds);
+
+      // Chantier 96 : Aveuglement optique des tourelles UA 571-C / sentinelles
+      if (this.isOpticsBlinded) {
+        this.blindTimer -= safeDelta;
+        if (this.blindTimer <= 0) {
+          this.isOpticsBlinded = false;
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 2.6, this.z, 'RÉTABLISSEMENT OPTIQUE !', '#38bdf8', false);
+        } else {
+          if (this.mesh) this.mesh.rotation.y += safeDelta * 4.5;
+          if (Math.random() < 0.2) {
+            window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x84cc16, 4, 0.08, 0.5);
+          }
+          if (this.shootCooldown <= 0) {
+            this.shootCooldown = 0.35;
+            audioManager.playSentryBurst?.(this.x, this.z);
+            window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xf59e0b, 8, 0.08, 0.6);
+            const blindAngle = this.mesh ? this.mesh.rotation.y : 0;
+            const blindEndX = this.x + Math.sin(blindAngle) * 12;
+            const blindEndZ = this.z + Math.cos(blindAngle) * 12;
+            window.HiveSystems?.vfx?.beam?.(this.x, 1.2, this.z, blindEndX, 1.2, blindEndZ, 0xf59e0b);
+            const targets = [playerCreature, ...(window.gameInstance?.humans || [])];
+            targets.forEach((t) => {
+              if (!t || t === this || t.isIncapacitated) return;
+              const dt = Math.hypot(t.x - this.x, t.z - this.z);
+              if (dt <= 12) {
+                const toT = Math.atan2(t.x - this.x, t.z - this.z);
+                const diffT = Math.abs((((toT - blindAngle) % (Math.PI * 2)) + Math.PI * 3) % (Math.PI * 2) - Math.PI);
+                if (diffT < 0.24) {
+                  t.takeDamage?.(12, this);
+                  window.HiveSystems?.vfx?.floatingText?.(t.x, 2.2, t.z, '-12 TIR DÉRÉGLÉ', '#ef4444', true);
+                }
+              }
+            });
+          }
+          return;
+        }
+      }
       this.attackAnimation = Math.max(0, this.attackAnimation - safeDelta * 2.8);
 
       // Audit QA #98 : Réaction Panique des Civils face aux Dangers Industriels Actifs
@@ -26456,6 +32821,28 @@
             const screams = ['DANGER INDUSTRIEL ! FUYEZ !', 'ATTENTION ÇA VA SAUTER !', 'SURTENSION THERMIQUE ! ÉCARTEZ-VOUS !'];
             const screamText = screams[Math.floor(Math.random() * screams.length)];
             window.HiveSystems?.vfx?.floatingText?.(this.x, 2.6, this.z, screamText, '#f59e0b', true);
+          }
+        }
+      }
+
+      // Wave 19 : Recul réflexe des humains organiques face aux flaques et brèches d'acide moléculaire
+      this.acidRecoilCooldown = Math.max(0, (this.acidRecoilCooldown || 0) - safeDelta);
+      if (!this.isSynthetic?.() && this.type !== 'uscm_hazmat_tech' && !this.isRestrained && !this.isCocooned) {
+        const nearAcid = (stationMap.acidCorrosions || []).find((corr) => (
+          Math.hypot(corr.x - this.x, corr.z - this.z) <= (corr.radius || 1.4) + 1.4
+        ));
+        if (nearAcid) {
+          this.stress = Math.min(100, (this.stress || 0) + 22 * safeDelta);
+          const awayAng = Math.atan2(this.z - nearAcid.z, this.x - nearAcid.x);
+          const safeX = this.x + Math.cos(awayAng) * 3.5;
+          const safeZ = this.z + Math.sin(awayAng) * 3.5;
+          if (!stationMap.checkCollision(safeX, safeZ)) {
+            this.targetPos = { x: safeX, z: safeZ };
+          }
+          if (this.acidRecoilCooldown <= 0) {
+            this.acidRecoilCooldown = 4.2;
+            audioManager.playXenomorphAcidSplashRecoil?.(this.x, this.z);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 2.75, this.z, 'SANG ACIDE ! ÉCARTEZ-VOUS !', '#39ff14', false);
           }
         }
       }
@@ -26490,17 +32877,91 @@
         this.aimDisruptTimer -= safeDelta;
       }
 
-      // Aura de Commandement USCM Field Commander
+      // Aura de Commandement USCM Field Commander (Wave 24 : barks tactiques d'escouade)
       if (this.type === 'uscm_field_commander') {
         this.commanderBuffTimer = (this.commanderBuffTimer || 0) - safeDelta;
         if (this.commanderBuffTimer <= 0) {
           this.commanderBuffTimer = 2.5;
+          let buffed = 0;
           (window.gameInstance?.humans || []).forEach((h) => {
             if (h !== this && !h.isIncapacitated && Math.hypot(h.x - this.x, h.z - this.z) <= 12) {
               h.stress = Math.max(0, (h.stress || 0) - 15);
               h.aimDisruptTimer = 0;
+              buffed++;
             }
           });
+          if (buffed > 0 && Math.random() < 0.35) {
+            const cmdBarks = ['TENEZ LA LIGNE ! FEU CONCENTRÉ !', 'SECTION KAPPA, NE ROMPEZ PAS LA FORMATION !', 'COUVREZ LES FLANCS ! GARDEZ VOTRE SANG-FROID !'];
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, cmdBarks[Math.floor(Math.random() * cmdBarks.length)], '#38bdf8', false);
+          }
+        }
+      }
+
+      // Wave 24 : Rôles PNJ spécialisés 1:1 (Médecin civil, Androïde médical, Technicien maintenance, Exécutif WY/IRISE "Burke" & Drone autonome)
+      if (['civilian_medic', 'weyland_combat_medic_synth', 'uscm_synthetic_bishop'].includes(this.type)) {
+        this.medicHealCooldown = Math.max(0, (this.medicHealCooldown || 0) - safeDelta);
+        if (this.medicHealCooldown <= 0) {
+          const patient = (window.gameInstance?.humans || []).find((h) => (
+            h !== this && !h.isIncapacitated && !h.isCocooned && h.hp < (h.maxHp || 100) && Math.hypot(h.x - this.x, h.z - this.z) <= 9.0
+          ));
+          if (patient) {
+            this.medicHealCooldown = 5.5;
+            const healAmt = this.isSynthetic?.() ? 30 : 25;
+            patient.hp = Math.min(patient.maxHp || 100, patient.hp + healAmt);
+            patient.stress = Math.max(0, (patient.stress || 0) - 25);
+            window.HiveSystems?.vfx?.ring?.(patient.x, patient.z, 0x22c55e, 2.2);
+            const medBark = this.isSynthetic?.() ? 'Intégrité organique restaurée. Reprise du protocole.' : 'JE VOUS STABILISE ! TENEZ BON !';
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.0, this.z, medBark, '#22c55e', false);
+          }
+        }
+      }
+
+      if (this.type === 'maintenance_technician') {
+        this.techSealCooldown = Math.max(0, (this.techSealCooldown || 0) - safeDelta);
+        if (this.techSealCooldown <= 0 && (this.stress || 0) > 25) {
+          const openDoor = (stationMap.blastDoors || []).find((d) => d.isOpen && !d.isWelded && Math.hypot(d.x - this.x, d.z - this.z) <= 6.0);
+          if (openDoor) {
+            this.techSealCooldown = 12.0;
+            stationMap.setBlastDoorState?.(openDoor, false);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 2.9, this.z, 'JE VERROUILLE LA CLOISON !', '#f59e0b', false);
+          }
+        }
+      }
+
+      if (['weyland_director_officer', 'weyland_research_director', 'irise_executive'].includes(this.type)) {
+        this.execProtocolCooldown = Math.max(0, (this.execProtocolCooldown || 0) - safeDelta);
+        const threatDist = Math.hypot(playerCreature.x - this.x, playerCreature.z - this.z);
+        if (threatDist <= 15 && this.execProtocolCooldown <= 0) {
+          this.execProtocolCooldown = 9.0;
+          // Archétype "Burke" : ferme les portes blindées derrière lui (même sur ses alliés) et alerte les gardes/synthétiques
+          const nearDoor = (stationMap.blastDoors || []).find((d) => d.isOpen && Math.hypot(d.x - this.x, d.z - this.z) <= 8.5);
+          if (nearDoor) {
+            stationMap.setBlastDoorState?.(nearDoor, false);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'PROTOCOLE DE QUARANTAINE ! FERMEZ CETTE PORTE !', '#fbbf24', true);
+          } else {
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'SÉCURITÉ ! PROTÉGEZ LES ACTIFS DE LA COMPAGNIE !', '#fbbf24', true);
+          }
+          (window.gameInstance?.humans || []).forEach((ally) => {
+            if (ally !== this && !ally.isIncapacitated && !ally.isCocooned && Math.hypot(ally.x - this.x, ally.z - this.z) <= 22) {
+              ally.aiState = 'CHASE';
+              ally.targetPos = { x: playerCreature.x, z: playerCreature.z };
+            }
+          });
+          this.aiState = 'FLEE';
+        }
+      }
+
+      if (this.type === 'security_drone') {
+        if (this.mesh) this.mesh.position.y = 2.6 + Math.sin(performance.now() * 0.004 + (this.id || 0)) * 0.25;
+        this.droneScanTimer = (this.droneScanTimer || 0) - safeDelta;
+        if (this.droneScanTimer <= 0) {
+          this.droneScanTimer = 3.2;
+          audioManager.playDroneScannerBeep?.(this.x, this.z);
+          window.HiveSystems?.vfx?.ring?.(this.x, this.z, 0x06b6d4, 6.5);
+          if (Math.hypot(playerCreature.x - this.x, playerCreature.z - this.z) <= 8.5 && playerCreature.isCamouflaged) {
+            playerCreature.isCamouflaged = false;
+            window.HiveSystems?.vfx?.floatingText?.(playerCreature.x, 3.1, playerCreature.z, 'CAMOUFLAGE RÉVÉLÉ PAR DRONE !', '#06b6d4', true);
+          }
         }
       }
 
@@ -26518,6 +32979,7 @@
       if (this.isLured) this.updateNavigation(safeDelta);
 
       let combatTarget = playerCreature;
+      let isEngagingHostileFaction = false;
       if (window.gameInstance?.currentStageIndex === 4) {
         const royalTarget = window.gameInstance.currentStage?.royalCycle;
         if (royalTarget?.isActive) {
@@ -26535,15 +32997,16 @@
           return closest;
         }, null)?.unit || playerCreature;
       }
-      const distToPlayer = Math.hypot(combatTarget.x - this.x, combatTarget.z - this.z);
-      const hasLineOfSight = stationMap.hasLineOfSight(
+      let distToPlayer = Math.hypot(combatTarget.x - this.x, combatTarget.z - this.z);
+      let hasLineOfSight = stationMap.hasLineOfSight(
         this.x,
         this.z,
         combatTarget.x,
         combatTarget.z
       );
 
-      const isCombatant = !this.isInfected && [
+      const isSyntheticEntity = this.isSynthetic();
+      const isCombatant = !this.isInfected && (isSyntheticEntity || [
         'guard', 'marine', 'smartgunner', 'gyro', 'cleaner', 'incinerator',
         'commando', 'android', 'synthetic', 'powerloader', 'exosuit', 'weyland_commando_mk2',
         'weyland_steel_team_synth', 'steelteam', 'steelteamsynth', 'steelteamandroid',
@@ -26560,30 +33023,60 @@
         'uscm_heavy_plasma_gunner', 'uscm_orbital_drop_medic', 'weyland_black_goo_specialist', 'weyland_exec_security_synth',
         'uscm_combat_cyberneticist', 'uscm_recon_drone_handler', 'weyland_subzero_cryo_trooper', 'weyland_nano_repair_synth',
         'uscm_combat_synapse_operator', 'uscm_orbital_defense_gunner', 'weyland_apex_containment_specialist', 'weyland_sublevel_heavy_sentry_synth',
-        'uscm_point_defense_technician', 'uscm_heavy_mortar_spotter', 'weyland_genetic_security_enforcer', 'weyland_cryo_containment_mech_suit', 'uscm_forward_sensor_operator', 'uscm_heavy_anti_armor_gunner', 'weyland_sublevel_containment_marshal', 'weyland_elite_combat_synth_centurion'
-      ].includes(this.type);
-      const isSyntheticEntity = [
-        'synthetic', 'android', 'weyland_steel_team_synth', 'steelteam',
-        'steelteamsynth', 'steelteamandroid', 'weyland_cyber_hound',
-        'cyberhound', 'cyber_hound'
-      ].includes(this.type);
+        'uscm_point_defense_technician', 'uscm_heavy_mortar_spotter', 'weyland_genetic_security_enforcer', 'weyland_cryo_containment_mech_suit', 'uscm_forward_sensor_operator', 'uscm_heavy_anti_armor_gunner', 'weyland_sublevel_containment_marshal', 'weyland_elite_combat_synth_centurion',
+        'atarax_controller', 'colonial_raider', 'seegson_security', 'upp_vanguard', 'weyland_yutani_commando', 'capture_commando', 'gyro_gunner', 'orbital_rifleman', 'security_agent', 'thermal_operator',
+        'automaton_bombardier', 'automaton_bulwark', 'automaton_huntsman', 'automaton_igniter', 'automaton_peacekeeper', 'automaton_spider', 'argos_synthetic', 'security_drone',
+        'synthetic_trooper', 'automaton_worker', 'automaton_shock_warden', 'automaton_miner', 'working_joe', 'working_joe_hazmat', 'working_joe_electric', 'seegson_security_synth', 'combat_synth',
+        // Wave 25 & Wave 28 (Fix P0) : Tous les combattants armés et variantes in-lore inclus dans isCombatant
+        'weyland_security_taser', 'uscm_field_commander', 'uscm_breacher_shotgun', 'uscm_exosuit_commando',
+        'uscm_phalanx_shield', 'uscm_demolitionist', 'uscm_sentry_sapper', 'uscm_dropship_pilot',
+        'uscm_mortar_trooper', 'uscm_veteran_smartgunner', 'mercenary_smuggler_pirate', 'combat_synthetic',
+        'uscm_combat_cyber_medic', 'uscm_combat_flamethrower_sapper', 'uscm_combat_support_medic',
+        'uscm_forward_spotter_sniper', 'uscm_heavy_anti_air_gunner', 'uscm_heavy_anti_armor_specialist',
+        'uscm_heavy_siege_engineer', 'uscm_recon_pathfinder_commando', 'weyland_containment_assault_enforcer',
+        'weyland_sublevel_heavy_warden', 'weyland_specimen_trapper', 'weyland_ape_suit_specialist',
+        'weyland_heavy_mech', 'weyland_containment_commando', 'seegson_survivor_jack', 'sentry_turret', 'taser_guard', 'sentry_gun', 'turret'
+      ].includes(this.type));
       const currentStageIndex = window.gameInstance?.currentStageIndex || 0;
       const currentStageStep = window.gameInstance?.currentStage?.step;
       const inVentStealth = combatTarget === playerCreature && playerCreature.isInVent;
       const inCeilingStealth = combatTarget === playerCreature && playerCreature.isCeilingProwling;
-      const biologicalTargetDetectable = (currentStageIndex !== 3 ||
+      const biologicalTargetDetectable = currentStageIndex !== 1 && (currentStageIndex !== 3 ||
         currentStageStep === 'HUNT_FAUNA' ||
         currentStageStep === 'CHRYSALIS') && !inVentStealth && !inCeilingStealth;
 
+      // Chantier 92 : Escarmouche Inter-Factions si le prédateur est hors de portée ou furtif
+      if (isCombatant && (!hasLineOfSight || distToPlayer > 18 || inVentStealth || inCeilingStealth || currentStageIndex === 1)) {
+        const nearbyHostile = (window.gameInstance?.humans || []).find((other) => (
+          other !== this && !other.isIncapacitated && !other.isCocooned && this.isFactionHostile(other) &&
+          Math.hypot(other.x - this.x, other.z - this.z) <= 16 &&
+          stationMap.hasLineOfSight(this.x, this.z, other.x, other.z)
+        ));
+        if (nearbyHostile) {
+          combatTarget = nearbyHostile;
+          distToPlayer = Math.hypot(combatTarget.x - this.x, combatTarget.z - this.z);
+          hasLineOfSight = true;
+          isEngagingHostileFaction = true;
+        }
+      }
+
       this.motionPingCooldown -= safeDelta;
       if (this.radioAlertCooldown > 0) this.radioAlertCooldown -= safeDelta;
-      if (biologicalTargetDetectable && distToPlayer < 24 && this.motionPingCooldown <= 0) {
+      // Chantier 104 : Cécité Doppler du Détecteur M314 par Immobilité Absolue & Masquage Eau (Aliens 1986 / Isolation)
+      const isTargetDopplerStill = combatTarget === playerCreature && (playerCreature.isDopplerInvisible || (playerCreature.acousticMaskTimer && playerCreature.acousticMaskTimer > 0));
+      if (biologicalTargetDetectable && !isTargetDopplerStill && distToPlayer < 24 && this.motionPingCooldown <= 0) {
         if (this.type !== 'scientist' && this.type !== 'labhound' && this.type !== 'labrodent') {
           audioManager.playMotionTrackerPing(distToPlayer);
         }
         // Cadence dynamique fidèle au tracker M314 (Aliens / Isolation)
         const pingInterval = distToPlayer < 4.5 ? 0.35 : (distToPlayer < 8.5 ? 0.65 : (distToPlayer < 14 ? 1.05 : 1.75));
         this.motionPingCooldown = pingInterval + Math.random() * 0.12;
+      } else if (isTargetDopplerStill && !hasLineOfSight && distToPlayer < 16 && this.aiState === 'CHASE') {
+        this.dopplerLostCooldown = (this.dopplerLostCooldown || 0) - safeDelta;
+        if (this.dopplerLostCooldown <= 0) {
+          this.dopplerLostCooldown = 9.0;
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 2.7, this.z, 'LECTURE DOPPLER M314 : 0.00 m/s (SIGNAL PERDU)', '#38bdf8', false);
+        }
       }
 
       // Canon 1:1 Lore — Directive 937 : Les synthétiques protègent le spécimen biologique au détriment de l'équipage
@@ -26603,6 +33096,20 @@
       const inDarkness = (rendererEngine?.powerSabotagedTimer || 0) > 0;
       this.ensureFlashlight(inDarkness && isCombatant);
 
+      // Mission Wave 9 : Grésillement de Lampe Torche sous Stress et Réaction de Contact Visuel
+      if (this.flashlight && this.flashlight.intensity > 0) {
+        if ((this.stress || 0) > 60) {
+          if (Math.random() < 0.08) {
+            this.flashlight.intensity = 0.5 + Math.random() * 1.5;
+            audioManager.playFlashlightFlicker?.(this.x, this.z);
+          } else {
+            this.flashlight.intensity = 3.8;
+          }
+        } else {
+          this.flashlight.intensity = 3.8;
+        }
+      }
+
       let targetInVisualField = true;
       if (inDarkness) {
         // Dans le noir complet, l'humain ne peut voir le prédateur que s'il est très proche (≤ 3.2m)
@@ -26615,6 +33122,10 @@
           const inFlashlightCone = diffAngle <= Math.PI / 4 && distToPlayer <= 14;
           if (!inFlashlightCone) {
             targetInVisualField = false;
+          } else if (combatTarget === playerCreature && !this.spottedXenoAlerted) {
+            this.spottedXenoAlerted = true;
+            audioManager.playHumanSpotXenoGasp?.(this.x, this.z);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 2.9, this.z, '! CONTACT VISUEL !', '#f59e0b', true);
           }
         }
       }
@@ -26636,6 +33147,104 @@
       const attackRangeDist = inDarkness ? (isPlayerProwling ? 5.5 : 9) : (isPlayerProwling ? 7.5 : 12);
       const shootDist = inDarkness ? (isPlayerProwling ? 6.5 : 10) : (isPlayerProwling ? 9.5 : 14);
 
+      // Fuite eperdue et supplications diegetiques des civils et scientifiques vers les sas et capsules EEV
+      if (!this.isLured && !isCombatant && biologicalTargetDetectable && targetInVisualField && distToPlayer <= 18) {
+        this.panicTimer = (this.panicTimer || 0) + safeDelta;
+        if (this.panicTimer >= 2.0) {
+          this.panicTimer = 0;
+          const civilianScreams = [
+            "NON ! PITIE ! OUVREZ LE SAS !",
+            "AU SECOURS ! ELLE EST DANS LA COURSIVE !",
+            "MAMAN... FAITES QUE CE SOIT UN CAUCHEMAR !",
+            "VERROUILLEZ LA PORTE ! NE LA LAISSEZ PAS ENTRER !",
+            "J'AI UNE FAMILLE SUR GATEWAY... PITIE !",
+            "CONFINEMENT ROMPU ! CA RAMPE DANS LE PLAFOND !"
+          ];
+          const scream = civilianScreams[Math.floor(Math.random() * civilianScreams.length)];
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 2.7, this.z, scream, '#f87171', true);
+          audioManager.playHostCough?.(this.x, this.z);
+        }
+        const escapeTargets = [
+          ...(stationMap.airlocks || []).filter((a) => !a.isLocked),
+          ...(stationMap.blastDoors || []).filter((d) => d.isOpen),
+          ...(stationMap.cryoPods || []).filter((c) => !c.isBroken)
+        ];
+        let chosenEscape = null;
+        let bestDist = Infinity;
+        for (const esc of escapeTargets) {
+          const d = Math.hypot(esc.x - this.x, esc.z - this.z);
+          const dPred = Math.hypot(esc.x - combatTarget.x, esc.z - combatTarget.z);
+          if (d < bestDist && d > 1.0 && (dPred > 4.5 || d < 3.2)) {
+            bestDist = d;
+            chosenEscape = esc;
+          }
+        }
+        if (chosenEscape) {
+          this.planNavigation(chosenEscape.x, chosenEscape.z);
+          this.aiState = 'FLEE';
+        } else {
+          const panicAngle = Math.atan2(this.z - combatTarget.z, this.x - combatTarget.x);
+          const fleeStepX = this.x + Math.cos(panicAngle) * 5.2;
+          const fleeStepZ = this.z + Math.sin(panicAngle) * 5.2;
+          if (!stationMap.checkCollision(fleeStepX, fleeStepZ)) {
+            this.targetPos = { x: fleeStepX, z: fleeStepZ };
+            this.aiState = 'FLEE';
+          }
+        }
+      }
+
+      // Synthetiques Seegson & Weyland : Impassibilite Robotique Absolue, Directive 937 & Voix Glacantes
+      if (isSyntheticEntity) {
+        this.stress = 0;
+        this.isDocileCatatonic = false;
+        if (this.aiState === 'FLEE') this.aiState = 'CHASE';
+        const isJoe = this.type.includes('seegson') || this.type.includes('working_joe');
+        const isHostileState = this.aiState === 'CHASE' || this.aiState === 'ATTACK';
+        // Wave 20 : Yeux Working Joe basculant du blanc/cyan calme au rouge hostile APOLLO (Alien: Isolation)
+        if (isJoe && this.mesh && this._lastJoeHostileState !== isHostileState) {
+          this._lastJoeHostileState = isHostileState;
+          const eyeHex = isHostileState ? 0xef4444 : 0xe0f2fe;
+          ['joe_eye_-1', 'joe_eye_1', 'security_joe_eye_-1', 'security_joe_eye_1', 'synthetic_optical_band'].forEach((eyeName) => {
+            const eyeObj = this.mesh.getObjectByName(eyeName);
+            if (eyeObj?.material) {
+              eyeObj.material.color?.setHex?.(eyeHex);
+              if (eyeObj.material.emissive) eyeObj.material.emissive.setHex(eyeHex);
+              eyeObj.material.emissiveIntensity = isHostileState ? 2.8 : 1.1;
+            }
+          });
+        }
+        if (isHostileState && distToPlayer <= 16) {
+          this.synthQuoteTimer = (this.synthQuoteTimer || 0) - safeDelta;
+          if (this.synthQuoteTimer <= 0) {
+            this.synthQuoteTimer = 6.0 + Math.random() * 4.0;
+            const joeQuotes = [
+              "You are becoming hysterical.",
+              "Let's resolve this rationally.",
+              "Tut, tut. You shouldn't be here.",
+              "Why not ask me about Sevastopol safety protocols?",
+              "Running only increases your heart rate.",
+              "Unregistered biological presence. Commencing restraint."
+            ];
+            const weylandQuotes = [
+              "Directive 937 active. Specimen priority. All other considerations secondary.",
+              "Please do not struggle. The company requires your compliance.",
+              "Admiration for its purity... unburdened by conscience.",
+              "Organic containment protocol underway. Resistance is suboptimal.",
+              "No physical harm intended to viable biological assets."
+            ];
+            const synthQuote = isJoe
+              ? joeQuotes[Math.floor(Math.random() * joeQuotes.length)]
+              : weylandQuotes[Math.floor(Math.random() * weylandQuotes.length)];
+            audioManager.playSyntheticCalmChime?.(this.x, this.z);
+            if (isJoe) {
+              audioManager.playWorkingJoeDiagnosticVoice?.(this.x, this.z);
+            } else {
+              audioManager.playSyntheticGlitchedVoice?.(this.x, this.z);
+            }
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, `« ${synthQuote} »`, isJoe ? '#ef4444' : '#f8fafc', false);
+          }
+        }
+      }
       if (!this.isLured && isCombatant && biologicalTargetDetectable && targetInVisualField && distToPlayer <= maxDetectionDist) {
         this.aiState = hasLineOfSight && distToPlayer <= attackRangeDist ? 'ATTACK' : 'CHASE';
         this.targetPos = { x: combatTarget.x, z: combatTarget.z };
@@ -26675,47 +33284,77 @@
         // Lorsqu'un marine repère le prédateur, il alerte ses coéquipiers proches sur la fréquence radio
         if (!this.radioAlertCooldown || this.radioAlertCooldown <= 0) {
           this.radioAlertCooldown = 4.5;
-          audioManager.playRadioSquelch?.(this.x, this.z);
 
-          // Audit QA #19 : Barks de terreur diégétiques spécifiques aux castes hybrides et exotiques
-          const currentCaste = playerCreature?.adultCaste || playerCreature?.caste || 'drone';
-          let radioBark = 'RADIO: ENNEMI EN VUE !';
-          let barkColor = '#f59e0b';
-          if (currentCaste === 'abomination') {
-            const abomQuotes = [
-              'RADIO: C\'est quoi ce monstre géant au visage d\'enfant ?!',
-              'RADIO: L\'Abomination est là ! Peau blanche d\'albâtre !',
-              'RADIO: Il fait trois mètres de haut ! Tirez !'
+          // Chantier 116 : Brouillage Radio et Parasitage Électromagnétique de Portée
+          const isJammed = distToPlayer <= 9.5 || playerCreature.isInVent || playerCreature.isWallMimic;
+          if (isJammed) {
+            audioManager.playRadioStatic?.(this.x, this.z);
+            const jammedQuotes = [
+              "RADIO: *KRZZZT* ...trop de parasites... *CHHHHH* ...aucun contact !",
+              "RADIO: *KSHHHH* ...fréquence saturée... *BZZZZ* ...dans les parois !",
+              "RADIO: *SQUELCH* ...porteuse coupée... *KZZZZ* ...brouillage RF !"
             ];
-            radioBark = abomQuotes[Math.floor(Math.random() * abomQuotes.length)];
-            barkColor = '#f8fafc';
-            this.stress = Math.min(100, (this.stress || 0) + 35);
-          } else if (currentCaste === 'predalien') {
-            radioBark = 'RADIO: Mon Dieu ces mandibules ! Un hybride Yautja !';
-            barkColor = '#f59e0b';
-            this.stress = Math.min(100, (this.stress || 0) + 30);
-          } else if (currentCaste === 'deacon' || currentCaste === 'deacon_adult') {
-            radioBark = 'RADIO: Spécimen bleu ardoise ! Mâchoire prémaxillaire !';
-            barkColor = '#38bdf8';
-            this.stress = Math.min(100, (this.stress || 0) + 25);
-          } else if (currentCaste === 'belugamorph') {
-            radioBark = 'RADIO: Bloodburster blanc rapide ! Il rampe à toute allure !';
-            barkColor = '#e2e8f0';
-            this.stress = Math.min(100, (this.stress || 0) + 25);
-          }
+            const radioBark = jammedQuotes[Math.floor(Math.random() * jammedQuotes.length)];
+            const barkColor = '#94a3b8';
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 2.6, this.z, radioBark, barkColor, false);
 
-          const allies = (window.gameInstance?.humans || []).filter((h) => (
-            h !== this && !h.isIncapacitated && !h.isCocooned && !h.isLured &&
-            ['guard', 'marine', 'smartgunner', 'gyro', 'cleaner', 'incinerator', 'commando', 'android', 'synthetic', 'weyland_cyber_hound'].includes(h.type) &&
-            Math.hypot(h.x - this.x, h.z - this.z) <= 35
-          ));
-          allies.forEach((ally) => {
-            if (ally.aiState === 'PATROL') {
-              ally.aiState = 'CHASE';
-              ally.targetPos = { x: combatTarget.x, z: combatTarget.z };
-              window.HiveSystems?.vfx?.floatingText?.(ally.x, 2.6, ally.z, radioBark, barkColor, false);
+            // Portée d'alerte étouffée : seuls les alliés directs non hostiles à proximité (< 6.5m) entendent les cris
+            const nearbyAllies = (window.gameInstance?.humans || []).filter((h) => (
+              h !== this && !h.isIncapacitated && !h.isCocooned && !h.isLured &&
+              !this.isFactionHostile(h) &&
+              Math.hypot(h.x - this.x, h.z - this.z) <= 6.5
+            ));
+            nearbyAllies.forEach((ally) => {
+              if (ally.aiState === 'PATROL') {
+                ally.aiState = 'CHASE';
+                ally.targetPos = { x: combatTarget.x, z: combatTarget.z };
+                window.HiveSystems?.vfx?.floatingText?.(ally.x, 2.6, ally.z, 'APPEL VOCAL DIRECT !', '#cbd5e1', false);
+              }
+            });
+          } else {
+            audioManager.playRadioSquelch?.(this.x, this.z);
+
+            // Audit QA #19 : Barks de terreur diégétiques spécifiques aux castes hybrides et exotiques
+            const currentCaste = playerCreature?.adultCaste || playerCreature?.caste || 'drone';
+            let radioBark = 'RADIO: ENNEMI EN VUE !';
+            let barkColor = '#f59e0b';
+            if (currentCaste === 'abomination') {
+              const abomQuotes = [
+                'RADIO: C\'est quoi ce monstre géant au visage d\'enfant ?!',
+                'RADIO: L\'Abomination est là ! Peau blanche d\'albâtre !',
+                'RADIO: Il fait trois mètres de haut ! Tirez !'
+              ];
+              radioBark = abomQuotes[Math.floor(Math.random() * abomQuotes.length)];
+              barkColor = '#f8fafc';
+              if (!isSyntheticEntity) this.stress = Math.min(100, (this.stress || 0) + 35);
+            } else if (currentCaste === 'predalien') {
+              radioBark = 'RADIO: Mon Dieu ces mandibules ! Un hybride Yautja !';
+              barkColor = '#f59e0b';
+              if (!isSyntheticEntity) this.stress = Math.min(100, (this.stress || 0) + 30);
+            } else if (currentCaste === 'deacon' || currentCaste === 'deacon_adult') {
+              radioBark = 'RADIO: Spécimen bleu ardoise ! Mâchoire prémaxillaire !';
+              barkColor = '#38bdf8';
+              if (!isSyntheticEntity) this.stress = Math.min(100, (this.stress || 0) + 25);
+            } else if (currentCaste === 'belugamorph') {
+              radioBark = 'RADIO: Bloodburster blanc rapide ! Il rampe à toute allure !';
+              barkColor = '#e2e8f0';
+              if (!isSyntheticEntity) this.stress = Math.min(100, (this.stress || 0) + 25);
             }
-          });
+
+            const allies = (window.gameInstance?.humans || []).filter((h) => (
+              h !== this && !h.isIncapacitated && !h.isCocooned && !h.isLured &&
+              !this.isFactionHostile(h) &&
+              (h.isCombatant?.() || h.isSynthetic?.() || h.isCyberHound) &&
+              Math.hypot(h.x - this.x, h.z - this.z) <= 35
+            ));
+            allies.forEach((ally) => {
+              if (ally.aiState === 'PATROL') {
+                ally.aiState = 'CHASE';
+                ally.targetPos = { x: combatTarget.x, z: combatTarget.z };
+                window.HiveSystems?.vfx?.floatingText?.(ally.x, 2.6, ally.z, radioBark, barkColor, false);
+              }
+            });
+          }
         }
 
         // 2. REPLI TACTIQUE SOUS TIRS / SANTÉ CRITIQUE (< 35% PV)
@@ -26816,6 +33455,45 @@
               this.targetPos = { x: fleeX, z: fleeZ };
             }
           }
+
+          // Chantier 95 : Crises Psychiatriques & Décompensations Sous Terreur Extrême (Aliens 1986 / Dark Descent)
+          if (this.stress >= 90 && !this.isIncapacitated && !this.isCocooned) {
+            this.breakdownCooldown = (this.breakdownCooldown || 0) - safeDelta;
+            if (this.breakdownCooldown <= 0) {
+              this.breakdownCooldown = 12.0 + Math.random() * 8.0;
+              const breakdownRoll = Math.random();
+              if (breakdownRoll < 0.35) {
+                // 1. FRIENDLY FIRE PANIC (Tirs Frénétiques Fratricides à 360°)
+                audioManager.playM41APulseBurst?.(this.x, this.z);
+                rendererEngine.addScreenShake?.(0.22, 0.14);
+                window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xf59e0b, 20, 0.2, 1.4);
+                window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'PANIQUE : RAFALE FRATRICIDE 360° !', '#ef4444', true);
+                showToast(`CRISE DE PANIQUE : ${this.name} décharge son arme à l'aveugle dans la coursive !`);
+                appendSensorLog(`[PSYCHOSE] ${this.name} perd le contrôle : tir fratricide sous panique aiguë.`, 'alert');
+                const nearbySquad = (window.gameInstance?.humans || []).filter((h) => h !== this && !h.isIncapacitated && Math.hypot(h.x - this.x, h.z - this.z) <= 5.5);
+                nearbySquad.forEach((ally) => {
+                  ally.takeDamage?.(14, this);
+                  ally.stress = Math.min(100, (ally.stress || 0) + 25);
+                  window.HiveSystems?.vfx?.floatingText?.(ally.x, 2.5, ally.z, '-14 TIR AMI !', '#ef4444', true);
+                });
+              } else if (breakdownRoll < 0.70) {
+                // 2. WEAPON JAM (Tremblements & Enrayement d'Arme sous Choc Nerveux)
+                this.shootCooldown = 4.5;
+                audioManager.playTurretLock?.(this.x, this.z);
+                window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x94a3b8, 8, 0.08, 0.6);
+                window.HiveSystems?.vfx?.floatingText?.(this.x, 2.8, this.z, 'ENRAYEMENT D\'ARME (PANIQUE 4.5s) !', '#f59e0b', true);
+                showToast(`ENRAYEMENT NERVEUX : Les mains tremblantes de ${this.name} bloquent la culasse !`);
+                appendSensorLog(`[ENRAYEMENT] ${this.name} fustige sa culasse : arme enrayée sous stress extrême.`, 'alert');
+              } else {
+                // 3. CATATONIC FREEZE (Syndrome de Gorman - Tétanie & Prostration Totale)
+                this.isDocileCatatonic = true;
+                this.catatonicTimer = 6.0;
+                window.HiveSystems?.vfx?.floatingText?.(this.x, 2.8, this.z, 'TÉTANIE CATATONIQUE (6.0s) !', '#38bdf8', true);
+                showToast(`CHOC CATATONIQUE : ${this.name} est pétrifié de terreur, incapable de réagir !`);
+                appendSensorLog(`[CATATONIE] ${this.name} entre en état de choc dissociatif. Cible immobile.`, 'alert');
+              }
+            }
+          }
         }
       }
 
@@ -26893,29 +33571,88 @@
       this.shootCooldown -= safeDelta;
       this.grenadeCooldown -= safeDelta;
 
-      // Chantier 19 : Ligne de tir coordonnée et tir de suppression en escouade (Aliens 1986)
-      if (isCombatant && biologicalTargetDetectable && targetInVisualField && hasLineOfSight && distToPlayer <= 18) {
-        const nearbyMarines = (window.gameInstance?.humans || []).filter((h) => (
+      // Escouades USCM Tactiques : Tirs de couverture mutuels, formation defensive en chevron & repli panique
+      if (this.squadLeaderDownTimer > 0) {
+        this.squadLeaderDownTimer -= safeDelta;
+        const retreatAngle = Math.atan2(this.z - combatTarget.z, this.x - combatTarget.x);
+        const backX = this.x + Math.cos(retreatAngle) * 4.6;
+        const backZ = this.z + Math.sin(retreatAngle) * 4.6;
+        if (!stationMap.checkCollision(backX, backZ)) {
+          this.targetPos = { x: backX, z: backZ };
+          this.aiState = 'FLEE';
+        }
+      }
+
+      this.coveringFireCooldown = Math.max(0, (this.coveringFireCooldown || 0) - safeDelta);
+      this.accuracyBoostTimer = Math.max(0, (this.accuracyBoostTimer || 0) - safeDelta);
+      if (isCombatant && biologicalTargetDetectable && targetInVisualField && hasLineOfSight && distToPlayer <= 20) {
+        const isUSCM = this.getFaction() === 'USCM';
+        const nearbyMarines = isUSCM ? (window.gameInstance?.humans || []).filter((h) => (
           h !== this && !h.isIncapacitated && !h.isCocooned &&
-          ['marine', 'smartgunner', 'commando', 'guard'].includes(h.type) &&
-          Math.hypot(h.x - this.x, h.z - this.z) <= 6.5
-        ));
-        if (nearbyMarines.length >= 1) {
-          if (!this.lastSuppressionQuote || Date.now() - this.lastSuppressionQuote > 8000) {
-            this.lastSuppressionQuote = Date.now();
-            const squadQuotes = [
-              'Rafales courtes contrôlées !',
-              'Ligne de tir ! Couvrez le secteur !',
-              'Restez groupés, tirs croisés !'
-            ];
-            const sq = squadQuotes[Math.floor(Math.random() * squadQuotes.length)];
-            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, sq, '#38bdf8', true);
+          h.getFaction?.() === 'USCM' &&
+          Math.hypot(h.x - this.x, h.z - this.z) <= 10.0
+        )) : [];
+        if (isUSCM && nearbyMarines.length >= 1) {
+          const isCoveringUnit = (this.id % 2 === 0);
+          if (isCoveringUnit && this.shootCooldown <= 0.25 && this.coveringFireCooldown <= 0) {
+            this.coveringFireCooldown = 2.2;
+            combatTarget.suppressionTimer = 1.8;
+            audioManager.playPulseRifleFire?.(this.x, this.z);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf59e0b, 0.28);
+            if (!this.lastSuppressionQuote || Date.now() - this.lastSuppressionQuote > 7000) {
+              this.lastSuppressionQuote = Date.now();
+              const squadQuotes = [
+                'FEU DE COUVERTURE ! DEPLACE-TOI !',
+                'LIGNE DE TIR ! MAINTENEZ LE PERIMETRE !',
+                'TIRS CROISES EN CHEVRON ! RAFALES COURTES !',
+                'COUVREZ LES ANGLES MORTS ! IL PEUT SURGIR DES CONDUITS !'
+              ];
+              const sq = squadQuotes[Math.floor(Math.random() * squadQuotes.length)];
+              window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, sq, '#38bdf8', true);
+            }
           }
-          if (combatTarget) {
-            combatTarget.suppressionTimer = 1.4;
+          nearbyMarines.forEach((mate) => {
+            const distMate = Math.hypot(mate.x - this.x, mate.z - this.z);
+            if (distMate < 3.2) {
+              const repelAngle = Math.atan2(this.z - mate.z, this.x - mate.x);
+              const spreadX = this.x + Math.cos(repelAngle) * 1.6;
+              const spreadZ = this.z + Math.sin(repelAngle) * 1.6;
+              if (!stationMap.checkCollision(spreadX, spreadZ)) {
+                this.targetPos = { x: spreadX, z: spreadZ };
+              }
+            }
+          });
+        }
+
+        if (isUSCM && (this.stress || 0) >= 60 && this.grenadeCooldown <= 0 && distToPlayer >= 5.0 && distToPlayer <= 18) {
+          this.grenadeCooldown = 8.5;
+          this.shootCooldown = 1.6;
+          audioManager.playM40GrenadePumpLaunch?.(this.x, this.z);
+          window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf97316, 0.35);
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 3.3, this.z, 'GRENADE SOUS STRESS ! FRAG OUT !', '#f97316', true);
+          const onImpactGrenade = () => {
+            audioManager.playGrenadeExplode?.(combatTarget.x, combatTarget.z);
+            rendererEngine.addScreenShake?.(0.38, 0.22);
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf97316, 30, 0.2, 2.5);
+            combatTarget.takeDamage?.(36, this, 'explosive');
+          };
+          if (window.HiveSystems?.vfx?.projectile) {
+            window.HiveSystems.vfx.projectile({
+              startX: this.x, startY: 2.7, startZ: this.z,
+              endX: combatTarget.x, endY: 1.0, endZ: combatTarget.z,
+              color: 0xf97316, scale: 0.26, speed: 22,
+              onImpact: onImpactGrenade
+            });
+          } else {
+            onImpactGrenade();
           }
         }
       }
+
+      // Wave 26 : Décrémentation par frame des cooldowns de grenades spéciales (EMP, U1 30mm, Phosphore Blanc)
+      if (this.empGrenadeCooldown > 0) this.empGrenadeCooldown = Math.max(0, this.empGrenadeCooldown - safeDelta);
+      if (this.u1GrenadeCooldown > 0) this.u1GrenadeCooldown = Math.max(0, this.u1GrenadeCooldown - safeDelta);
+      if (this.whitePhosphorusCooldown > 0) this.whitePhosphorusCooldown = Math.max(0, this.whitePhosphorusCooldown - safeDelta);
 
       if (
         isCombatant &&
@@ -26925,7 +33662,15 @@
         hasLineOfSight &&
         this.shootCooldown <= 0
       ) {
-          const applyWeaponDamage = (multiplier = 1) => {
+          const applyWeaponDamage = (multiplier = 1, damageType = 'ballistic') => {
+            const laserBonus = (this.accuracyBoostTimer > 0) ? (this.accuracyBoost || 1.3) : 1.0;
+            const totalMult = multiplier * laserBonus;
+            if (isEngagingHostileFaction && combatTarget?.takeDamage) {
+              const factionDmg = 14 * totalMult;
+              combatTarget.takeDamage(factionDmg, this, damageType);
+              window.HiveSystems?.vfx?.floatingText?.(combatTarget.x, 2.5, combatTarget.z, `-${Math.round(factionDmg)} TIR INTER-FACTIONS`, '#f97316', false);
+              return;
+            }
             const stageIndex = window.gameInstance?.currentStageIndex;
             if ([2, 3, 4].includes(stageIndex)) {
               const baseDamage = ['powerloader', 'exosuit'].includes(this.type)
@@ -26934,10 +33679,10 @@
                   ? 12
                   : (stageIndex === 4 ? 8 : 6));
               const targetReceiver = combatTarget?.takeDamage ? combatTarget : playerCreature;
-              targetReceiver.takeDamage(baseDamage * multiplier * window.gameInstance.getDifficultyDamageModifier());
+              targetReceiver.takeDamage(baseDamage * totalMult * window.gameInstance.getDifficultyDamageModifier(), this, damageType);
             } else if (window.gameInstance?.currentStageIndex === 5 && combatTarget?.takeDamage) {
               const baseDamage = ['powerloader', 'exosuit'].includes(this.type) ? 25 : 11;
-              combatTarget.takeDamage(baseDamage * multiplier * window.gameInstance.getDifficultyDamageModifier());
+              combatTarget.takeDamage(baseDamage * totalMult * window.gameInstance.getDifficultyDamageModifier(), this, damageType);
             }
 
             // Chantier 68 : Barils de napalm inflammables touchés par tirs perdus
@@ -26947,7 +33692,48 @@
             }
           };
 
+          if (isEngagingHostileFaction && Math.random() < 0.35 && (!this.lastFactionBark || Date.now() - this.lastFactionBark > 6000)) {
+            this.lastFactionBark = Date.now();
+            const myFac = this.getFaction();
+            let bark = 'FEU SUR LA FACTION HOSTILE !';
+            if (myFac === 'SEEGSON') bark = 'Protocole Apollo : intrus non synthétique engagé.';
+            else if (myFac === 'WEYLAND') bark = 'Directive 937 : neutralisation des témoins !';
+            else if (myFac === 'USCM') bark = 'Hostiles identifiés ! Ouvrez le feu !';
+            else if (myFac === 'UPP') bark = 'Feu sur les mercenaires corporatifs !';
+            else if (myFac === 'CULT') bark = 'Pour la Ruche sacrée ! Purgez les intrus !';
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 2.8, this.z, bark, '#f59e0b', false);
+          }
+
           this.attackAnimation = 1;
+
+          // Chantier 98 : Fusil à Impulsion F44AA avec Viseur Gyroscopique Assisté (Alien: Romulus)
+          if (this.hasF44AA && distToPlayer <= 16 && hasLineOfSight) {
+            const hostTemp = combatTarget === playerCreature ? (playerCreature.isCryoRegulated ? 18.0 : 37.0) : (combatTarget.getTemperature?.() || 37.0);
+            const isDodging = combatTarget === playerCreature && (playerCreature.isLeaping || playerCreature.isInVent || playerCreature.isCeilingProwling || playerCreature.isWallMimic);
+            if (hostTemp < 20.0 || isDodging) {
+              if (this.f44aaLockTimer > 0) {
+                this.f44aaLockTimer = 0;
+                window.HiveSystems?.vfx?.floatingText?.(this.x, 2.8, this.z, 'PERTE DE VERROUILLAGE F44AA !', '#94a3b8', false);
+              }
+            } else {
+              this.f44aaLockTimer = (this.f44aaLockTimer || 0) + safeDelta;
+              if (Math.random() < 0.28) {
+                window.HiveSystems?.vfx?.beam?.(this.x, 2.4, this.z, combatTarget.x, 1.4, combatTarget.z, 0x38bdf8);
+              }
+              if (this.f44aaLockTimer >= 0.8 && this.shootCooldown <= 0) {
+                this.shootCooldown = 1.1;
+                this.f44aaLockTimer = 0.25;
+                audioManager.playM41APulseBurst?.(this.x, this.z);
+                rendererEngine.addScreenShake?.(0.18, 0.1);
+                window.HiveSystems?.vfx?.ejectBulletCasing?.(this.x, 1.25, this.z, this.mesh ? this.mesh.rotation.y : 0);
+                window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.65, this.z, 0x38bdf8, 0.3);
+                window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0x38bdf8, 14, 0.12, 1.2);
+                window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'VERROUILLAGE GYRO F44AA (+80%) !', '#38bdf8', true);
+                applyWeaponDamage(1.8);
+                return;
+              }
+            }
+          }
 
           // Chantier 4 : Grenades M40 30mm à shrapnel du Commando (Aliens 1986)
           if (this.type === 'commando' && this.grenadeCooldown <= 0 && distToPlayer >= 5.5 && distToPlayer <= 22) {
@@ -26979,18 +33765,55 @@
               onGrenadeImpact();
             }
           } else if (['powerloader', 'exosuit'].includes(this.type) && distToPlayer <= 3.8) {
-            // Chantier 10 & 41 : Broyage hydraulique & projection par les pinces Caterpillar P-5000 (Aliens 1986)
+            // Chantier 10, 41 & 107 : Duel Biomécanique Caterpillar P-5000 — Étau Hydraulique aux Pinces & Broyage (Aliens 1986 Ripley vs Queen)
             this.shootCooldown = 2.1;
             audioManager.playPowerLoaderPincerClaw?.(this.x, this.z);
             audioManager.playMetalImpact?.(this.x, this.z);
-            rendererEngine.addScreenShake?.(0.35, 0.22);
-            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf59e0b, 22, 0.16, 1.6);
-            window.HiveSystems?.vfx?.floatingText?.(combatTarget.x, 2.8, combatTarget.z, 'BROYAGE & PROJECTION P-5000 !', '#f59e0b', true);
-            const pushDirX = (combatTarget.x - this.x) / (distToPlayer || 1);
-            const pushDirZ = (combatTarget.z - this.z) / (distToPlayer || 1);
-            combatTarget.x += pushDirX * 3.8;
-            combatTarget.z += pushDirZ * 3.8;
-            applyWeaponDamage(1.8);
+            rendererEngine.addScreenShake?.(0.38, 0.24);
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf59e0b, 24, 0.16, 1.6);
+            window.HiveSystems?.vfx?.floatingText?.(combatTarget.x, 2.8, combatTarget.z, 'PRISE D\'ÉTAU HYDRAULIQUE & BROYAGE P-5000 !', '#f59e0b', true);
+            if (combatTarget === playerCreature && playerCreature.actionAnimation > 0.2) {
+              this.staggerTimer = 1.5;
+              window.HiveSystems?.vfx?.floatingText?.(this.x, 3.3, this.z, 'CONTRE-DÉGAGEMENT CAUDAL : PINCES P-5000 REPOUSSÉES !', '#39ff14', true);
+              showToast('CONTRE-DÉGAGEMENT P-5000 : Votre frappe repousse les pinces hydrauliques du Power Loader !');
+            } else {
+              combatTarget.isPincerGrappled = true;
+              combatTarget.pincerGrappleTimer = 1.6;
+              if (combatTarget.staggerTimer !== undefined) combatTarget.staggerTimer = 1.2;
+              const pushDirX = (combatTarget.x - this.x) / (distToPlayer || 1);
+              const pushDirZ = (combatTarget.z - this.z) / (distToPlayer || 1);
+              for (let step = 0.6; step <= 3.8; step += 0.6) {
+                const candX = combatTarget.x + pushDirX * 0.6;
+                const candZ = combatTarget.z + pushDirZ * 0.6;
+                if (!stationMap.checkCollision(candX, candZ)) {
+                  combatTarget.x = candX;
+                  combatTarget.z = candZ;
+                } else break;
+              }
+              combatTarget.mesh?.position?.set(combatTarget.x, combatTarget.mesh.position.y, combatTarget.z);
+              applyWeaponDamage(1.8);
+            }
+          } else if (this.type === 'powerloader' && distToPlayer <= 6.8) {
+            // Chantier 107 : Chalumeau de Soudage Industriel Intégré du Caterpillar P-5000 (Aliens 1986)
+            this.shootCooldown = 1.6;
+            audioManager.playWelderSparks?.(this.x, this.z);
+            audioManager.playNapalmFlameStream?.(this.x, this.z);
+            window.HiveSystems?.vfx?.flameJet?.(
+              this.x,
+              2.5,
+              this.z,
+              combatTarget.x,
+              combatTarget.caste === 'empress' ? 4.3 : (['queen', 'matriarch_queen'].includes(combatTarget.caste) ? 3.5 : 1.4),
+              combatTarget.z
+            );
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf97316, 20, 0.15, 1.5);
+            window.HiveSystems?.vfx?.floatingText?.(combatTarget.x, 2.9, combatTarget.z, 'CHALUMEAU DE SOUDAGE P-5000 !', '#f97316', true);
+            applyWeaponDamage(1.35, 'fire');
+          } else if (this.type === 'powerloader') {
+            // Chantier 107 : Marche hydraulique lourde d'approche (le P-5000 n'a pas de fusil M41A)
+            this.shootCooldown = 0.9;
+            audioManager.playPowerloaderBeep?.(this.x, this.z);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'CHARGE HYDRAULIQUE P-5000 !', '#eab308', false);
           } else if (['weyland_security_taser', 'taser_guard'].includes(this.type) && distToPlayer <= 3.0) {
             // Chantier 45 : Bâton à choc 100kV Weyland-Yutani (Alien 3 / Isolation)
             this.shootCooldown = 2.2;
@@ -27002,7 +33825,7 @@
             if (combatTarget === playerCreature) {
               combatTarget.staggerTimer = 1.8;
             }
-          } else if (['cleaner', 'incinerator'].includes(this.type)) {
+          } else if (['cleaner', 'incinerator', 'weyland_hazmat_incinerator', 'weyland_heavy_incinerator_synth', 'weyland_mutagen_flamer_specialist', 'uscm_breach_torch_sapper'].includes(this.type)) {
             // Chantier 34 : Lance-flammes lourd M240 Incinerator & jet de napalm continu (Aliens 1986 / Isolation)
             this.shootCooldown = 2.4;
             audioManager.playNapalmFlameStream?.(this.x, this.z);
@@ -27012,11 +33835,11 @@
               2.65,
               this.z,
               combatTarget.x,
-              combatTarget.caste === 'queen' ? 3.5 : 1.5,
+              combatTarget.caste === 'empress' ? 4.3 : (['queen', 'matriarch_queen'].includes(combatTarget.caste) ? 3.5 : 1.5),
               combatTarget.z
             );
             window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf97316, 20, 0.16, 1.8);
-            applyWeaponDamage(1.15);
+            applyWeaponDamage(1.15, 'fire');
           } else if (['marine', 'guard', 'commando'].includes(this.type) && distToPlayer <= 3.2) {
             // Chantier 14 : Fusil à pompe Ithaca 37 "Shorty" calibre 12 bout portant (Caporal Hicks, Aliens 1986)
             this.shootCooldown = 2.1;
@@ -27031,11 +33854,12 @@
             this.takeDamage(12);
             window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x39ff14, 18, 0.15, 1.4);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 2.6, this.z, 'RETOUR D’ACIDE -12', '#39ff14', true);
-          } else if (['smartgunner', 'gyro'].includes(this.type)) {
+          } else if (['smartgunner', 'gyro', 'uscm_veteran_smartgunner', 'uscm_command_apc_gunner'].includes(this.type)) {
             // Chantier 4 : M56 Smartgun gyro-stabilisé à haute cadence (Vasquez / Drake)
             this.shootCooldown = 0.85;
             audioManager.playSmartgunBurst?.(this.x, this.z);
             if (Math.random() < 0.45) audioManager.playSmartgunServo?.(this.x, this.z);
+            window.HiveSystems?.vfx?.ejectBulletCasing?.(this.x, 1.25, this.z, this.mesh ? this.mesh.rotation.y : 0);
             window.HiveSystems?.vfx?.muzzleFlash(this.x, 2.75, this.z, 0xf59e0b, 0.24);
             const projectileVfx = window.HiveSystems?.vfx;
             if (projectileVfx?.projectile) {
@@ -27044,7 +33868,7 @@
                 startY: 2.72,
                 startZ: this.z,
                 endX: combatTarget.x,
-                endY: combatTarget.caste === 'queen' ? 3.6 : 1.3,
+                endY: combatTarget.caste === 'empress' ? 4.3 : (['queen', 'matriarch_queen'].includes(combatTarget.caste) ? 3.5 : 1.3),
                 endZ: combatTarget.z,
                 color: 0xf59e0b,
                 scale: 0.18,
@@ -27065,11 +33889,12 @@
               this.shootCooldown = 0.95;
               audioManager.playM41APulseBurst?.(this.x, this.z);
               rendererEngine.addScreenShake?.(0.16, 0.09);
+              window.HiveSystems?.vfx?.ejectBulletCasing?.(this.x, 1.25, this.z, this.mesh ? this.mesh.rotation.y : 0);
               window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.75, this.z, 0xf59e0b, 0.32);
               window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'RAFALE LOURDE XM99 !', '#f59e0b', false);
               applyWeaponDamage(1.55);
             }
-          } else if (this.type === 'weyland_plasma_gunner') {
+          } else if (['weyland_plasma_gunner', 'uscm_heavy_plasma_gunner', 'weyland_praetorian_droid'].includes(this.type)) {
             // Chantier 183 & Audit QA #42 / #44 : Canon à Particules Plasma Portatif VP-78 Weyland (Aliens: Fireteam Elite)
             this.shootCooldown = 2.8;
             audioManager.playVP78PlasmaShot?.(this.x, this.z);
@@ -27223,13 +34048,14 @@
               2.65,
               this.z,
               combatTarget.x,
-              combatTarget.caste === 'queen' ? 3.5 : 1.5,
+              combatTarget.caste === 'empress' ? 4.3 : (['queen', 'matriarch_queen'].includes(combatTarget.caste) ? 3.5 : 1.5),
               combatTarget.z
             );
             window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf97316, 32, 0.24, 2.4);
             window.HiveSystems?.vfx?.floatingText?.(combatTarget.x, 3.2, combatTarget.z, '-38 CÔNE NAPALM 1500°C M240A1 !', '#f97316', true);
             const targetReceiver = combatTarget?.takeDamage ? combatTarget : playerCreature;
             targetReceiver.takeDamage(38, this);
+            stationMap.spawnNapalmFire?.(combatTarget.x, combatTarget.z, 9.0, 2.6);
             if (combatTarget === playerCreature && playerCreature.isWallMimic) {
               playerCreature.toggleResinWallMimicry(false);
             }
@@ -27385,6 +34211,7 @@
             humans.forEach((h) => {
               if (h !== this && !h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - this.x, h.z - this.z) <= 15) {
                 h.accuracyBoost = 1.3;
+                h.accuracyBoostTimer = 6.0;
               }
             });
 
@@ -27418,26 +34245,165 @@
             } else {
               onWpImpact();
             }
+          } else if (this.bossId === 'BRIAREOS_7' && this.bossPhase >= 2) {
+            // Wave 25 : BRIAREOS-7 Phase 2 — Surcharge Plasma Synthétique
+            this.shootCooldown = 1.05;
+            audioManager.playVP78PlasmaShot?.(this.x, this.z);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.75, this.z, 0x38bdf8, 0.36);
+            window.HiveSystems?.vfx?.beam?.(this.x, 2.7, this.z, combatTarget.x, 1.4, combatTarget.z, 0x38bdf8, 0.2);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.3, this.z, 'BRIAREOS-7 : SURCHARGE PLASMA !', '#38bdf8', true);
+            applyWeaponDamage(1.65);
+          } else if (this.bossId === 'MANTIS_4' && this.bossPhase >= 2 && distToPlayer > 3.8) {
+            // Wave 25 : MANTIS-4 Phase 2/3 — Barrage Plasma/Roquettes KAPPA à distance
+            this.shootCooldown = this.bossPhase >= 3 ? 1.2 : 1.55;
+            audioManager.playVP78PlasmaShot?.(this.x, this.z);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.9, this.z, 0xef4444, 0.42);
+            window.HiveSystems?.vfx?.beam?.(this.x, 2.9, this.z, combatTarget.x, 1.5, combatTarget.z, this.bossPhase >= 3 ? 0xef4444 : 0x38bdf8, 0.22);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.5, this.z, `MANTIS-4 : BARRAGE KAPPA P${this.bossPhase} !`, '#ef4444', true);
+            applyWeaponDamage(this.bossPhase >= 3 ? 1.9 : 1.5);
+          } else if (['uscm_colonial_marshal', 'uscm_breacher_shotgun'].includes(this.type) && distToPlayer <= 8.5) {
+            // Wave 25 : Fusil à Pompe M37A2 (Colonial Marshal / Breacher)
+            this.shootCooldown = 1.65;
+            audioManager.playShotgunBlast?.(this.x, this.z);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.6, this.z, 0xf97316, 0.34);
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf97316, 18, 0.14, 1.4);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'FUSIL À POMPE M37A2 !', '#f97316', false);
+            applyWeaponDamage(distToPlayer <= 4.2 ? 1.95 : 1.25);
+          } else if (['weyland_specimen_trapper', 'weyland_ape_suit_specialist'].includes(this.type) && distToPlayer <= 6.5) {
+            // Wave 25 : Perche / Filet Électrifié Stun-Snare (Weyland Dog Catcher / Trapper)
+            this.shootCooldown = 2.2;
+            audioManager.playStunBatonZap?.(this.x, this.z);
+            window.HiveSystems?.vfx?.beam?.(this.x, 2.4, this.z, combatTarget.x, 1.3, combatTarget.z, 0x38bdf8, 0.24);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'FILET ÉLECTRIFIÉ WEYLAND !', '#38bdf8', true);
+            if (combatTarget === playerCreature) playerCreature.staggerTimer = Math.max(playerCreature.staggerTimer || 0, 1.6);
+            applyWeaponDamage(1.1);
+          } else if (this.type === 'upp_vanguard') {
+            // Wave 25 : Fusil d'assaut UPP AK-4047 (rafale rapide 3 coups)
+            this.shootCooldown = 1.05;
+            audioManager.playM41APulseBurst?.(this.x, this.z);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf59e0b, 0.24);
+            window.HiveSystems?.vfx?.tracer?.(this.x, 2.7, this.z, combatTarget.x, 1.3, combatTarget.z, 0xf59e0b);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.05, this.z, 'RAFALE AK-4047 (UPP) !', '#f59e0b', false);
+            applyWeaponDamage(1.15);
+          } else if (this.type === 'seegson_survivor_jack' && distToPlayer <= 5.5) {
+            // Wave 25 : Boulonneuse / Maintenance Jack Seegson (Alien: Isolation)
+            this.shootCooldown = 1.85;
+            audioManager.playHeavyImpact?.(this.x, this.z);
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xeab308, 14, 0.14, 1.2);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.0, this.z, 'TIR DE BOULONNEUSE SEEGSON !', '#eab308', false);
+            applyWeaponDamage(1.55);
           } else if (this.type === 'weyland_drone_operator') {
             // Chantier 87 : Droniste Weyland-Yutani & Pistolet de service VP70
             this.shootCooldown = 1.35;
             audioManager.playPistolShot?.(this.x, this.z);
             window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.65, this.z, 0x38bdf8, 0.2);
             applyWeaponDamage(0.85);
+          } else if (this.type === 'uscm_dropship_pilot') {
+            // Wave 26 : Pilote UD-4L Cheyenne — Pistolet M4A3 & Balise de Frappe Orbitale Cheyenne
+            this.shootCooldown = 1.45;
+            audioManager.playPistolShot?.(this.x, this.z);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.65, this.z, 0x38bdf8, 0.25);
+            window.HiveSystems?.vfx?.beam?.(this.x, 2.65, this.z, combatTarget.x, 1.3, combatTarget.z, 0x38bdf8, 0.16);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'FRAPPE GUIDÉE UD-4L CHEYENNE !', '#38bdf8', true);
+            applyWeaponDamage(1.3);
+          } else if (this.type === 'colonial_raider') {
+            // Wave 26 : Pillard Colonial — Calibre 12 scié & Cocktail Molotov improvisé
+            this.shootCooldown = 1.75;
+            audioManager.playShotgunBlast?.(this.x, this.z);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.6, this.z, 0xf97316, 0.34);
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf97316, 18, 0.15, 1.4);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.05, this.z, 'CALIBRE 12 & MOLOTOV !', '#f97316', false);
+            applyWeaponDamage(1.4, 'fire');
+          } else if (['uscm_mortar_trooper', 'uscm_heavy_mortar_spotter'].includes(this.type)) {
+            // Wave 27 : Mortier Léger M402 USCM (Dark Descent / Colonial Marines) — tir courbe explosif à éclats
+            this.shootCooldown = 3.1;
+            audioManager.playM40GrenadePumpLaunch?.(this.x, this.z);
+            audioManager.playGrenadeExplode?.(combatTarget.x, combatTarget.z);
+            rendererEngine.addScreenShake?.(0.42, 0.26);
+            window.HiveSystems?.vfx?.ring?.(combatTarget.x, combatTarget.z, 0xf97316, 4.2);
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf97316, 28, 0.22, 2.2);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.15, this.z, 'OBUS DE MORTIER M402 !', '#f97316', true);
+            applyWeaponDamage(1.85, 'explosive');
+          } else if (['uscm_heavy_grenadier', 'uscm_demolitionist'].includes(this.type)) {
+            // Wave 27 : Lance-Grenades Rotatif M92 40mm USCM (6 coups à fragmentation)
+            this.shootCooldown = 2.3;
+            audioManager.playM40GrenadePumpLaunch?.(this.x, this.z);
+            audioManager.playPulseRifleU1Grenade?.(combatTarget.x, combatTarget.z);
+            rendererEngine.addScreenShake?.(0.36, 0.22);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf59e0b, 0.34);
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf59e0b, 24, 0.18, 1.9);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'BARILLET 40MM M92 !', '#f59e0b', true);
+            applyWeaponDamage(1.65, 'explosive');
+          } else if (this.type === 'uscm_pulse_lance_gunner') {
+            // Wave 27 : Lance à Impulsions Lourde M78 USCM (faisceau perforant haute énergie)
+            this.shootCooldown = 2.2;
+            audioManager.playVP78PlasmaShot?.(this.x, this.z);
+            rendererEngine.addScreenShake?.(0.3, 0.18);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.75, this.z, 0x38bdf8, 0.38);
+            window.HiveSystems?.vfx?.beam?.(this.x, 2.72, this.z, combatTarget.x, 1.35, combatTarget.z, 0x38bdf8, 0.24);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.15, this.z, 'LANCE À IMPULSIONS M78 !', '#38bdf8', true);
+            applyWeaponDamage(1.75);
+          } else if (this.type === 'uscm_railgun_marksman') {
+            // Wave 27 : Railgun Électromagnétique M90 USCM (projectile hyper-véloce)
+            this.shootCooldown = 2.7;
+            audioManager.playSniperPulseRifleShot?.(this.x, this.z);
+            rendererEngine.addScreenShake?.(0.4, 0.24);
+            window.HiveSystems?.vfx?.beam?.(this.x, 2.75, this.z, combatTarget.x, 1.4, combatTarget.z, 0x67e8f9, 0.26);
+            window.HiveSystems?.vfx?.ring?.(combatTarget.x, combatTarget.z, 0x67e8f9, 2.8);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'TIR RAILGUN M90 HYPER-VÉLOCE !', '#67e8f9', true);
+            applyWeaponDamage(1.9);
+          } else if (['uscm_cryo_sweeper', 'weyland_subzero_cryo_trooper', 'weyland_cryo_containment_ward', 'weyland_cryo_containment_mech_suit'].includes(this.type)) {
+            // Wave 27 : Lanceur Cryogénique LN2 Sub-Zéro (jet d'azote liquide & engourdissement thermique)
+            this.shootCooldown = 1.9;
+            audioManager.playCryoVentHiss?.(this.x, this.z);
+            window.HiveSystems?.vfx?.beam?.(this.x, 2.6, this.z, combatTarget.x, 1.2, combatTarget.z, 0x67e8f9, 0.28);
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0x67e8f9, 20, 0.16, 1.5);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'JET CRYOGÉNIQUE LN2 SUB-ZÉRO !', '#67e8f9', true);
+            if (combatTarget === playerCreature) playerCreature.staggerTimer = Math.max(playerCreature.staggerTimer || 0, 0.9);
+            applyWeaponDamage(1.25, 'cryo');
+          } else if (['weyland_shock_enforcer', 'automaton_shock_warden'].includes(this.type)) {
+            // Wave 27 : Fusil à Arc Voltaïque & Décharge Électro-Choc Weyland
+            this.shootCooldown = 1.85;
+            audioManager.playStunBatonZap?.(this.x, this.z);
+            window.HiveSystems?.vfx?.beam?.(this.x, 2.65, this.z, combatTarget.x, 1.35, combatTarget.z, 0x38bdf8, 0.22);
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0x38bdf8, 18, 0.16, 1.5);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'DÉCHARGE VOLTAÏQUE HAUTE TENSION !', '#38bdf8', true);
+            if (combatTarget === playerCreature) playerCreature.staggerTimer = Math.max(playerCreature.staggerTimer || 0, 1.25);
+            applyWeaponDamage(1.35);
+          } else if (['weyland_apex_handler', 'weyland_xeno_tamer_commando', 'weyland_xenoborg_handler'].includes(this.type)) {
+            // Wave 27 : Perche à Arc Neural & Brouilleur Phéromonal Ultrasonique Weyland
+            this.shootCooldown = 2.0;
+            audioManager.playStunBatonZap?.(this.x, this.z);
+            window.HiveSystems?.vfx?.ring?.(combatTarget.x, combatTarget.z, 0xa855f7, 3.6);
+            window.HiveSystems?.vfx?.beam?.(this.x, 2.6, this.z, combatTarget.x, 1.3, combatTarget.z, 0xa855f7, 0.2);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'IMPULSION NEURALE ANTI-XÉNO !', '#a855f7', true);
+            if (combatTarget === playerCreature) playerCreature.staggerTimer = Math.max(playerCreature.staggerTimer || 0, 1.35);
+            applyWeaponDamage(1.3);
+          } else if (['uscm_cn20_nerve_gas_specialist', 'uscm_cbrn_decon_sweeper', 'weyland_black_goo_specialist'].includes(this.type)) {
+            // Wave 27 & 28 : Lanceur Neurotoxique CN-20 / Décontaminant Alcalin CBRN / Aérosol Pathogène
+            this.shootCooldown = 2.25;
+            audioManager.playHazmatFoamSpray?.(this.x, this.z);
+            window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0x84cc16, 24, 0.2, 1.9);
+            window.HiveSystems?.vfx?.ring?.(combatTarget.x, combatTarget.z, 0x84cc16, 3.8);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'AÉROSOL NEUROTOXIQUE CN-20 / CBRN !', '#84cc16', true);
+            applyWeaponDamage(1.4, 'toxic');
           } else {
             // Chantier 133 : Fusil à impulsion M41A avec Lance-Grenades 30mm U1 Intégré (Aliens 1986)
-            this.u1GrenadeCooldown = (this.u1GrenadeCooldown || 0) - safeDelta;
-            if (['marine', 'guard', 'commando'].includes(this.type) && distToPlayer >= 6.5 && distToPlayer <= 22 && this.u1GrenadeCooldown <= 0) {
+            if (['marine', 'guard', 'commando'].includes(this.type) && distToPlayer >= 6.5 && distToPlayer <= 22 && (this.u1GrenadeCooldown || 0) <= 0) {
               this.u1GrenadeCooldown = 8.5;
               this.shootCooldown = 2.4;
               audioManager.playM40GrenadePumpLaunch?.(this.x, this.z);
               audioManager.playPulseRifleU1Grenade?.(this.x, this.z);
               window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf97316, 0.35);
-              // Recul cinétique sur le tireur
+              // Recul cinétique sur le tireur avec vérification de collision murale (Wave 26)
               const recoilAngle = Math.atan2(this.z - combatTarget.z, this.x - combatTarget.x);
-              this.x += Math.cos(recoilAngle) * 0.45;
-              this.z += Math.sin(recoilAngle) * 0.45;
-              this.mesh?.position.set(this.x, 0, this.z);
+              const rx = this.x + Math.cos(recoilAngle) * 0.45;
+              const rz = this.z + Math.sin(recoilAngle) * 0.45;
+              if (!stationMap.checkCollision(rx, rz)) {
+                this.x = rx;
+                this.z = rz;
+                this.mesh?.position.set(this.x, 0, this.z);
+              }
 
               const onU1Impact = () => {
                 audioManager.playPulseRifleU1Grenade?.(combatTarget.x, combatTarget.z);
@@ -27458,6 +34424,19 @@
                 onU1Impact();
               }
             } else {
+              // Wave 22 : Compteur de chargeur M41A Pulse Rifle & fenêtre de rechargement vulnérable (Aliens 1986)
+              const usesM41A = ['marine', 'guard', 'commando'].includes(this.type);
+              if (usesM41A) {
+                if (this.m41aMagBursts === undefined) this.m41aMagBursts = 8;
+                if (this.m41aMagBursts <= 0) {
+                  this.m41aMagBursts = 8;
+                  this.shootCooldown = 2.1;
+                  audioManager.playM41AReloadClack?.(this.x, this.z);
+                  window.HiveSystems?.vfx?.floatingText?.(this.x, 3.05, this.z, 'RECHARGEMENT M41A ! COUVREZ-MOI !', '#38bdf8', false);
+                  return;
+                }
+                this.m41aMagBursts -= 1;
+              }
               this.shootCooldown = ['powerloader', 'exosuit'].includes(this.type) ? 1.9 : 1.35;
               audioManager.playM41APulseBurst?.(this.x, this.z);
               const projectileColor = this.bossId === 'MANTIS_4'
@@ -27471,7 +34450,7 @@
                   startY: 2.72,
                   startZ: this.z,
                   endX: combatTarget.x,
-                  endY: combatTarget.caste === 'queen' ? 3.6 : 1.3,
+                  endY: combatTarget.caste === 'empress' ? 4.3 : (['queen', 'matriarch_queen'].includes(combatTarget.caste) ? 3.5 : 1.3),
                   endZ: combatTarget.z,
                   color: projectileColor,
                   scale: this.bossId === 'MANTIS_4' ? 0.2 : 0.14,
@@ -27486,9 +34465,27 @@
       }
 
       const dist = Math.hypot(this.targetPos.x - this.x, this.targetPos.z - this.z);
-      const shouldHoldAttackPosition = !this.isCyberHound && this.aiState === 'ATTACK' && hasLineOfSight && distToPlayer <= 12;
-      if (dist > 0.5 && !shouldHoldAttackPosition) {
-        const speed = this.isLured ? 0.12 : (this.type === 'powerloader' ? 0.06 : (this.isCyberHound ? 0.16 : 0.08));
+      const isWorkingJoeUnit = this.type.includes('seegson') || this.type.includes('working_joe');
+      const isMeleeSpecialist = ['weyland_security_taser', 'weyland_steel_team_synth', 'seegson_survivor_jack', 'weyland_specimen_trapper'].includes(this.type);
+      const holdMaxDist = this.type === 'powerloader' ? 3.5 : ((isWorkingJoeUnit || isMeleeSpecialist) ? 2.6 : 12);
+      const shouldHoldAttackPosition = !this.isCyberHound && this.aiState === 'ATTACK' && hasLineOfSight && distToPlayer <= holdMaxDist;
+      const isStationaryTurret = ['sentry_turret', 'turret', 'sentry_gun'].includes(this.type);
+      if (dist > 0.5 && !shouldHoldAttackPosition && !isStationaryTurret) {
+        const baseSpeed = isWorkingJoeUnit
+          ? 0.055
+          : (this.isLured ? 0.12 : (this.type === 'powerloader' ? (this.aiState === 'ATTACK' ? 0.078 : 0.06) : (this.isCyberHound ? 0.16 : 0.08)));
+        const onResinSlow = (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0 && !['powerloader', 'exosuit', 'weyland_heavy_mech'].includes(this.type)) ? 0.75 : 1.0;
+        const speed = baseSpeed * onResinSlow;
+        if (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0) {
+          this.resinTremorCooldown = (this.resinTremorCooldown || 0) - safeDelta;
+          if (this.resinTremorCooldown <= 0) {
+            this.resinTremorCooldown = 5.0;
+            window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x9333ea, 8, 0.1, 0.8);
+            if (window.gameInstance?.currentStageIndex >= 4) {
+              appendSensorLog(`[SYNAPSE RUCHE] Frémissement dans la bio-résine : intrus (${this.name}) détecté.`, 'stealth');
+            }
+          }
+        }
         const frameScale = safeDelta * 60;
         const directionX = (this.targetPos.x - this.x) / dist;
         const directionZ = (this.targetPos.z - this.z) / dist;
@@ -27536,12 +34533,24 @@
         if (moved) {
           this.stuckTimer = 0;
           this.mesh.position.set(this.x, 0, this.z);
-          this.mesh.rotation.y = Math.atan2(directionX, directionZ);
+          const targetHeading = Math.atan2(directionX, directionZ);
+          let rotDelta = targetHeading - this.mesh.rotation.y;
+          while (rotDelta < -Math.PI) rotDelta += Math.PI * 2;
+          while (rotDelta > Math.PI) rotDelta -= Math.PI * 2;
+          const turnRate = this.isSynthetic() ? Math.min(1.0, 18.0 * safeDelta) : Math.min(1.0, 14.0 * safeDelta);
+          this.mesh.rotation.y += rotDelta * turnRate;
           this.animationPhase += safeDelta * (this.type === 'labrodent' ? 17 : 8);
           this.footstepCooldown -= safeDelta;
           if (this.footstepCooldown <= 0 && this.type !== 'labrodent') {
-            this.footstepCooldown = ['powerloader', 'exosuit'].includes(this.type) ? 0.62 : 0.38;
-            audioManager.playFootstep?.(this.type, this.x, this.z);
+            this.footstepCooldown = ['powerloader', 'exosuit'].includes(this.type) ? 0.62 : (isWorkingJoeUnit ? 0.54 : 0.38);
+            if (isWorkingJoeUnit) {
+              audioManager.playAutomatonFootstep?.(this.x, this.z);
+            } else {
+              const onResin = (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0);
+              const inWater = (stationMap.waterPuddles || []).some((p) => Math.hypot(p.x - this.x, p.z - this.z) <= (p.radius || 2.0));
+              const surface = onResin ? 'resin' : (inWater ? 'water' : 'metal');
+              audioManager.playMaterialFootstep?.(surface, this.x, this.z, false, ['powerloader', 'exosuit'].includes(this.type));
+            }
           }
         }
       } else if (dist <= 0.5 && this.aiState === 'PATROL') {
@@ -27561,7 +34570,7 @@
         }
       }
 
-      // Chantier 59 : Gestation ultra-rapide et éclosion in-situ d'inoculation oviducte (Alien: Romulus)
+      // Chantier 59 & 97 : Gestation ultra-rapide et éclosion in-situ d'inoculation oviducte (Alien: Romulus / AvP: Requiem)
       if (this.directInoculated && !this.isConsumedByCycle) {
         this.directInoculationTimer -= safeDelta;
         if (Math.random() < 0.15) {
@@ -27572,13 +34581,27 @@
           this.isConsumedByCycle = true;
           this.takeDamage(this.hp || 100);
           audioManager.playBloodbursterErupt?.(this.x, this.z);
-          rendererEngine.addScreenShake?.(0.35, 0.25);
-          window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xef4444, 45, 0.35, 2.5);
-          window.HiveSystems?.vfx?.floatingText?.(this.x, 3.0, this.z, 'ÉMERGENCE DU CHESTBURSTER IN-SITU !', '#ef4444', true);
-          showToast(`CHESTBURSTER NOUVEAU-NÉ : Jaillissement sternal direct sur ${this.name} sans transport au nid !`);
-          appendSensorLog(`[ROMULUS 1:1] Émergence thoracique foudroyante sur ${this.name}. Chestburster opérationnel.`, 'bio');
-          if (window.gameInstance?.currentStage?.spawnChestburster) {
-            window.gameInstance.currentStage.spawnChestburster(this.x, this.z);
+          const embryoCount = this.predalienMultiEmbryos || 1;
+          rendererEngine.addScreenShake?.(embryoCount > 1 ? 0.48 : 0.35, embryoCount > 1 ? 0.35 : 0.25);
+          window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0xef4444, embryoCount > 1 ? 65 : 45, 0.4, 2.8);
+          if (embryoCount > 1) {
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, `ÉMERGENCE TRIPLE BLOODBURSTER (${embryoCount}x) !`, '#f59e0b', true);
+            showToast(`ÉCLOSION MULTIPLE PREDALIEN : ${embryoCount} Chestbursters jaillissent simultanément de la gorge de ${this.name} !`);
+            appendSensorLog(`[AVP: REQUIEM] Éclosion multiple de ${embryoCount} Chestbursters sur ${this.name}.`, 'bio');
+            for (let i = 0; i < embryoCount; i++) {
+              const offX = (Math.random() - 0.5) * 1.6;
+              const offZ = (Math.random() - 0.5) * 1.6;
+              if (window.gameInstance?.currentStage?.spawnChestburster) {
+                window.gameInstance.currentStage.spawnChestburster(this.x + offX, this.z + offZ);
+              }
+            }
+          } else {
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 3.0, this.z, 'ÉMERGENCE DU CHESTBURSTER IN-SITU !', '#ef4444', true);
+            showToast(`CHESTBURSTER NOUVEAU-NÉ : Jaillissement sternal direct sur ${this.name} sans transport au nid !`);
+            appendSensorLog(`[ROMULUS 1:1] Émergence thoracique foudroyante sur ${this.name}. Chestburster opérationnel.`, 'bio');
+            if (window.gameInstance?.currentStage?.spawnChestburster) {
+              window.gameInstance.currentStage.spawnChestburster(this.x, this.z);
+            }
           }
         }
       }
@@ -27587,6 +34610,29 @@
         movement: dist > 0.5 ? (this.type === 'labrodent' ? 1 : 0.78) : 0.06,
         attack: this.attackAnimation,
         crouch: this.isInfected ? 0.18 : 0
+      });
+      this.updateOverheadHealthBar();
+    }
+
+    // Wave 18 : Réactions d'escouade USCM face aux exécutions brutales (Headbite / Kidnapping Plafond)
+    static notifySquadWitness(eventType, originX, originZ, victim = null) {
+      const humans = window.gameInstance?.humans || [];
+      const radius = eventType === 'HEADBITE' ? 16.0 : 14.0;
+      humans.forEach((h) => {
+        if (!h || h === victim || h.isIncapacitated || h.isCocooned || h.isSynthetic?.()) return;
+        const d = Math.hypot(h.x - originX, h.z - originZ);
+        if (d > radius) return;
+        if (!stationMap.hasLineOfSight(h.x, h.z, originX, originZ, 0.2)) return;
+        if (eventType === 'HEADBITE') {
+          h.stress = Math.min(100, (h.stress || 0) + 45);
+          h.aimDisruptTimer = Math.max(h.aimDisruptTimer || 0, 1.5);
+          window.HiveSystems?.vfx?.floatingText?.(h.x, 3.0, h.z, 'MON DIEU, SA TÊTE ! RECULEZ !', '#f87171', false);
+        } else if (eventType === 'CEILING_KIDNAP') {
+          h.stress = Math.min(100, (h.stress || 0) + 35);
+          h.aiState = 'CHASE';
+          h.targetPos = { x: originX, z: originZ };
+          window.HiveSystems?.vfx?.floatingText?.(h.x, 3.0, h.z, 'IL L\'A HISSÉ AU PLAFOND !', '#f59e0b', false);
+        }
       });
     }
   }
@@ -27597,10 +34643,22 @@
       this.caste = caste;
       this.x = x; this.z = z;
       const profiles = {
+        empress: { hp: 1450, speed: 0.34, damage: 135, range: 6.0 },
+        matriarch_queen: { hp: 1350, speed: 0.34, damage: 125, range: 5.8 },
         queen: { hp: 1000, speed: 0, damage: 90, range: 5 },
         palatine: { hp: 580, speed: 0.32, damage: 110, range: 2.4 },
         praetorian: { hp: 460, speed: 0.28, damage: 85, range: 2.2 },
         crusher: { hp: 520, speed: 0.36, damage: 95, range: 2.2 },
+        predalien: { hp: 480, speed: 0.42, damage: 98, range: 2.3 },
+        carrier: { hp: 440, speed: 0.30, damage: 72, range: 2.2 },
+        boiler: { hp: 165, speed: 0.48, damage: 85, range: 8.5 },
+        neomorph: { hp: 210, speed: 0.56, damage: 54, range: 1.9 },
+        deacon: { hp: 260, speed: 0.48, damage: 64, range: 2.0 },
+        lurker: { hp: 195, speed: 0.54, damage: 52, range: 1.9 },
+        stalker: { hp: 200, speed: 0.56, damage: 56, range: 2.0 },
+        alpha: { hp: 450, speed: 0.44, damage: 88, range: 2.2 },
+        raven: { hp: 540, speed: 0.38, damage: 96, range: 2.3 },
+        king: { hp: 680, speed: 0.35, damage: 115, range: 2.6 },
         warrior: { hp: 230, speed: 0.37, damage: 48, range: 1.8 },
         prowler: { hp: 175, speed: 0.52, damage: 55, range: 2.0 },
         runner: { hp: 145, speed: 0.54, damage: 32, range: 1.8 },
@@ -27608,7 +34666,33 @@
         offspring: { hp: 420, speed: 0.44, damage: 92, range: 2.2 },
         spitter: { hp: 150, speed: 0.31, damage: 36, range: 13 },
         drone: { hp: 190, speed: 0.4, damage: 42, range: 1.8 },
-        worker: { hp: 120, speed: 0.34, damage: 14, range: 1.6 }
+        swarmers: { hp: 65, speed: 0.65, damage: 18, range: 1.2 },
+        swarmer: { hp: 65, speed: 0.65, damage: 18, range: 1.2 },
+        worker: { hp: 120, speed: 0.34, damage: 14, range: 1.6 },
+        pathogen_popper: { hp: 90, speed: 0.58, damage: 45, range: 1.5 },
+        pathogen_blight: { hp: 210, speed: 0.44, damage: 48, range: 8.0 },
+        pathogen_mimic: { hp: 230, speed: 0.46, damage: 52, range: 1.8 },
+        harbinger: { hp: 310, speed: 0.40, damage: 65, range: 2.2 },
+        engineer_hybrid: { hp: 420, speed: 0.38, damage: 85, range: 2.4 },
+        arcology_lurker: { hp: 185, speed: 0.50, damage: 46, range: 1.8 },
+        atarax_ripper: { hp: 290, speed: 0.45, damage: 68, range: 2.0 },
+        caravan_stalker: { hp: 200, speed: 0.48, damage: 48, range: 2.0 },
+        dust_runner: { hp: 150, speed: 0.57, damage: 34, range: 1.8 },
+        exploder: { hp: 140, speed: 0.53, damage: 75, range: 2.0 },
+        foundry_crusher: { hp: 540, speed: 0.35, damage: 98, range: 2.2 },
+        foundry_drone: { hp: 195, speed: 0.43, damage: 44, range: 1.8 },
+        k_series_yellow_xenomorph: { hp: 220, speed: 0.44, damage: 50, range: 1.8 },
+        monica_line: { hp: 440, speed: 0.46, damage: 82, range: 2.2 },
+        neuro_xeno_drone: { hp: 185, speed: 0.41, damage: 42, range: 1.8 },
+        pale_crucible_hunter: { hp: 205, speed: 0.47, damage: 49, range: 1.8 },
+        reef_spitter: { hp: 170, speed: 0.41, damage: 40, range: 12.0 },
+        reef_stalker: { hp: 190, speed: 0.49, damage: 48, range: 1.8 },
+        ripper_queen: { hp: 750, speed: 0.30, damage: 105, range: 3.5 },
+        salvage_hive_brute: { hp: 340, speed: 0.36, damage: 72, range: 2.0 },
+        siege_royal: { hp: 560, speed: 0.31, damage: 88, range: 2.2 },
+        specimen_six_line: { hp: 215, speed: 0.54, damage: 56, range: 2.0 },
+        warden: { hp: 360, speed: 0.35, damage: 68, range: 2.0 },
+        ravager: { hp: 370, speed: 0.39, damage: 74, range: 2.0 }
       };
       const profile = profiles[caste] || profiles.drone;
       this.maxHp = profile.hp;
@@ -27642,10 +34726,13 @@
         });
         rendererEngine.scene.add(group);
         this.mesh = group;
+        this.attachOverheadHealthBar(group);
         return;
       }
-      let geo = new THREE.SphereGeometry(this.caste === 'queen' ? 2.5 : (['praetorian', 'palatine', 'crusher'].includes(this.caste) ? 1.6 : 1.0), 12, 12);
+      let geo = new THREE.SphereGeometry(this.caste === 'queen' ? 2.5 : (['praetorian', 'palatine', 'crusher'].includes(this.caste) ? 1.6 : (['swarmers', 'swarmer'].includes(this.caste) ? 0.6 : 1.0)), 12, 12);
       let color = 0x0f172a;
+      if (this.caste === 'drone') color = 0x0f172a;
+      if (this.caste === 'swarmers' || this.caste === 'swarmer') color = 0x64748b;
       if (this.caste === 'runner') color = 0x7c2d12;
       if (this.caste === 'warrior') color = 0x1e1b4b;
       if (this.caste === 'worker') color = 0x14532d;
@@ -27666,6 +34753,84 @@
       group.position.set(this.x, 0, this.z);
       rendererEngine.scene.add(group);
       this.mesh = group;
+      this.attachOverheadHealthBar(group);
+    }
+
+    attachOverheadHealthBar(group) {
+      if (!group || typeof THREE === 'undefined') return;
+      const isRoyal = ['queen', 'empress', 'matriarch_queen'].includes(this.caste);
+      const isHeavy = ['praetorian', 'palatine', 'crusher', 'ravager', 'carrier', 'king', 'abomination'].includes(this.caste);
+      const isTiny = ['swarmer', 'swarmers'].includes(this.caste);
+      const barWidth = this.caste === 'empress' ? 2.4 : (isRoyal ? 2.1 : (isHeavy ? 1.45 : (isTiny ? 0.72 : 1.1)));
+      const barY = this.caste === 'empress' ? 6.2 : (isRoyal ? 5.2 : (isHeavy ? 3.45 : (isTiny ? 1.15 : 2.55)));
+
+      const barGroup = new THREE.Group();
+      barGroup.name = 'hive_overhead_health_bar';
+      barGroup.userData.isHealthBar = true;
+      barGroup.position.set(0, barY, 0);
+      barGroup.visible = isRoyal;
+
+      const bgMat = new THREE.MeshBasicMaterial({
+        color: 0x04070d,
+        transparent: true,
+        opacity: 0.8,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      const bgMesh = new THREE.Mesh(new THREE.PlaneGeometry(barWidth, 0.14), bgMat);
+      bgMesh.castShadow = false;
+      bgMesh.receiveShadow = false;
+      bgMesh.renderOrder = 10;
+      bgMesh.userData.isHealthBar = true;
+      barGroup.add(bgMesh);
+
+      const fillWidth = Math.max(0.1, barWidth - 0.06);
+      const fillMat = new THREE.MeshBasicMaterial({
+        color: isRoyal ? 0xc084fc : 0x39ff14,
+        transparent: true,
+        opacity: 0.95,
+        depthWrite: false,
+        side: THREE.DoubleSide
+      });
+      const fillMesh = new THREE.Mesh(new THREE.PlaneGeometry(fillWidth, 0.09), fillMat);
+      fillMesh.position.z = 0.01;
+      fillMesh.castShadow = false;
+      fillMesh.receiveShadow = false;
+      fillMesh.renderOrder = 11;
+      fillMesh.userData.isHealthBar = true;
+      barGroup.add(fillMesh);
+
+      group.add(barGroup);
+      this.healthBarGroup = barGroup;
+      this.healthBarFill = fillMesh;
+      this.healthBarFillWidth = fillWidth;
+    }
+
+    updateOverheadHealthBar() {
+      const bar = this.healthBarGroup;
+      const fill = this.healthBarFill;
+      if (!bar || !fill) return;
+      if (this.isDestroyed || this.hp <= 0) {
+        bar.visible = false;
+        return;
+      }
+      const isRoyal = ['queen', 'empress', 'matriarch_queen'].includes(this.caste);
+      const isPossessed = window.gameInstance?.currentStage?.possessedUnit === this;
+      const ratio = Math.max(0.01, Math.min(1, this.hp / Math.max(1, this.maxHp || 100)));
+      const shouldShow = isRoyal || isPossessed || this.hp < this.maxHp;
+      bar.visible = shouldShow;
+      if (!shouldShow) return;
+
+      fill.scale.x = ratio;
+      fill.position.x = -((1 - ratio) * this.healthBarFillWidth) * 0.5;
+      if (fill.material?.color) {
+        if (ratio <= 0.25) fill.material.color.setHex(0xef4444);
+        else if (ratio <= 0.55) fill.material.color.setHex(0xf59e0b);
+        else fill.material.color.setHex(isRoyal ? 0xc084fc : 0x39ff14);
+      }
+      if (rendererEngine?.camera) {
+        bar.lookAt(rendererEngine.camera.position);
+      }
     }
 
     destroy() {
@@ -27674,14 +34839,25 @@
       this.isDestroyed = true;
     }
 
-    takeDamage(amount) {
+    takeDamage(amount, attacker = null, damageType = 'ballistic') {
       if (this.isDestroyed) return;
-      const actualDmg = Math.max(0, amount);
+      const armorMult = (this.royalArmorBuffTimer || 0) > 0 ? 0.8 : 1.0;
+      const actualDmg = Math.max(0, amount * armorMult);
       this.hp = Math.max(0, this.hp - actualDmg);
+      this.updateOverheadHealthBar();
+
+      // Wave 19 : Aversion thermique 1:1 des unités RTS face aux lance-flammes (hors Reine/Impératrice & Crusher)
+      const isQueen = ['queen', 'empress', 'matriarch_queen'].includes(this.caste);
+      const isFireHit = damageType === 'fire' || ['cleaner', 'incinerator', 'uscm_heavy_flamer', 'uscm_smartgun_flamer'].includes(attacker?.type);
+      if (isFireHit && !isQueen && this.caste !== 'crusher') {
+        this.fireFleeTimer = Math.max(this.fireFleeTimer || 0, 2.4);
+        this.fireSource = attacker ? { x: attacker.x, z: attacker.z } : { x: this.x + 1, z: this.z };
+        audioManager.playXenoHiss?.(this.x, this.z);
+        window.HiveSystems?.vfx?.floatingText?.(this.x, 2.7, this.z, 'AVERSION THERMIQUE !', '#f97316', false);
+      }
 
       audioManager.playAcidSizzle?.();
-      const isQueen = this.caste === 'queen';
-      const splashRadius = isQueen ? 6.2 : (this.caste === 'burster' ? 5.5 : 3.8);
+      const splashRadius = isQueen ? 6.2 : (['burster', 'boiler', 'exploder'].includes(this.caste) ? 5.5 : 3.8);
       const burstCount = isQueen ? 26 : 12;
 
       window.HiveSystems?.vfx?.burst(this.x, this.z, 0x39ff14, burstCount, 0.12, isQueen ? 2.8 : 1.2);
@@ -27690,6 +34866,18 @@
 
       if (isQueen) {
         setHudBar('vital', 'INTÉGRITÉ REINE', (this.hp / this.maxHp) * 100);
+        const stg = window.gameInstance?.currentStage;
+        if (stg) {
+          stg.queenUnderAttackTimer = 4.0;
+          const nowMs = performance.now();
+          if (!stg._lastQueenAlertAt || nowMs - stg._lastQueenAlertAt > 6000) {
+            stg._lastQueenAlertAt = nowMs;
+            audioManager.playQueenUnderAttackAlert?.(this.x, this.z);
+            showToast('ALERTE MATRIARCAT : La Reine subit des tirs ennemis ! Ralliez la Garde Royale [G] !');
+            stg.log?.(`[ALERTE REINE] Intégrité Matriarche : ${Math.ceil(this.hp)}/${this.maxHp} PV !`);
+          }
+          stg.updateRtsTacticalMonitor?.();
+        }
       }
 
       // Canon 1:1 Lore — Projection de sang acide pressurisé sur les cibles humaines proches
@@ -27700,38 +34888,113 @@
         const acidDmg = isQueen ? 35 : 14;
         human.takeDamage(acidDmg, this);
         human.staggerTimer = 0.45;
+        if (!human.isSynthetic?.()) {
+          audioManager.playXenomorphAcidSplashRecoil?.(human.x, human.z);
+          human.stress = Math.min(100, (human.stress || 0) + 28);
+          const recoilAng = Math.atan2(human.z - this.z, human.x - this.x);
+          const rx = human.x + Math.cos(recoilAng) * 3.5;
+          const rz = human.z + Math.sin(recoilAng) * 3.5;
+          if (!stationMap.checkCollision(rx, rz)) {
+            human.targetPos = { x: rx, z: rz };
+          }
+        }
         window.HiveSystems?.vfx?.floatingText?.(human.x, 2.4, human.z, `-${acidDmg} SANG ACIDE`, '#39ff14', true);
         window.HiveSystems?.vfx?.burst(human.x, human.z, 0x39ff14, 10, 0.1, 1.0);
       });
 
       if (this.hp > 0) return;
 
-      // Détonation cataclysmique du Burster à la mort
-      if (this.caste === 'burster') {
-        window.HiveSystems?.vfx?.burst(this.x, this.z, 0x39ff14, 38, 0.22, 1.4);
-        window.HiveSystems?.vfx?.spawnAcidPool?.(this.x, this.z, 3.8, 12);
+      // Détonation cataclysmique du Burster / Boiler / Exploder à la mort
+      if (['burster', 'boiler', 'exploder'].includes(this.caste)) {
+        const isBoiler = this.caste === 'boiler';
+        const blastRadius = isBoiler ? 6.8 : 5.8;
+        const blastDmg = isBoiler ? 115 : 95;
+        window.HiveSystems?.vfx?.burst(this.x, this.z, 0x39ff14, isBoiler ? 46 : 38, 0.24, 1.6);
+        window.HiveSystems?.vfx?.spawnAcidPool?.(this.x, this.z, isBoiler ? 4.4 : 3.8, 14);
         audioManager.playChestburstScreech?.();
         const blastHumans = (window.gameInstance?.humans || []).filter((h) => (
-          !h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - this.x, h.z - this.z) <= 5.8
+          !h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - this.x, h.z - this.z) <= blastRadius
         ));
         blastHumans.forEach((human) => {
-          human.takeDamage(95, this);
-          human.staggerTimer = 1.2;
-          window.HiveSystems?.vfx?.floatingText?.(human.x, 2.6, human.z, '-95 CATACLYSME', '#39ff14', true);
+          human.takeDamage(blastDmg, this);
+          human.staggerTimer = 1.4;
+          window.HiveSystems?.vfx?.floatingText?.(human.x, 2.6, human.z, `-${blastDmg} CATACLYSME ${this.caste.toUpperCase()} !`, '#39ff14', true);
         });
       }
 
-      if (isQueen && window.gameInstance) {
-        window.gameInstance.showEndModal(
-          'LIGNÉE ROYALE ÉTEINTE',
-          'La dernière Reine a été détruite avant la sécurisation de MNEMOSYNE.'
-        );
+      // Wave 27 : Le Carrier relâche son essaim dorsal de 2 Swarmers à la mort (AvP: Extinction 1:1)
+      if (this.caste === 'carrier') {
+        const stg = window.gameInstance?.currentStage;
+        if (stg && Array.isArray(stg.rtsUnits)) {
+          for (let sIdx = 0; sIdx < 2; sIdx++) {
+            const ang = (sIdx / 2) * Math.PI * 2 + 0.4;
+            const sx = this.x + Math.cos(ang) * 1.4;
+            const sz = this.z + Math.sin(ang) * 1.4;
+            const swarmerUnit = new HiveUnit(Date.now() + sIdx + stg.rtsUnits.length, 'swarmer', sx, sz);
+            swarmerUnit.createMesh();
+            stg.rtsUnits.push(swarmerUnit);
+          }
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 2.8, this.z, 'ESSAIM DORSAL LIBÉRÉ (+2 SWARMERS) !', '#a3e635', true);
+          stg.log?.('[CARRIER] Rupture des crêtes dorsales : 2 Swarmers libérés sur le champ de bataille.');
+          stg.updateStats?.();
+        }
+      }
+
+      // Mission Wave 8 : Trépas Viscéral 1:1, Hitstop, Hurlement & Éruption d'Acide
+      rendererEngine.addHitstop?.(0.24);
+      rendererEngine.addScreenShake?.(0.42, 0.35);
+      rendererEngine.addFloorFluidDecal?.(this.x, this.z, isQueen ? 4.8 : 3.0, 0x84cc16, 45);
+      window.HiveSystems?.vfx?.burst?.(this.x, this.z, 0x84cc16, isQueen ? 45 : 28, 0.22, 2.2);
+      audioManager.playXenoDeathScreech?.();
+
+      if (window.gameInstance) {
+        const stageIndex = window.gameInstance.currentStageIndex;
+        if (isQueen) {
+          window.gameInstance.showEndModal(
+            'LIGNÉE ROYALE ÉTEINTE',
+            'La dernière Reine a été détruite par les forces IRISE / KAPPA avant la sécurisation de MNEMOSYNE.',
+            false
+          );
+        } else if (stageIndex === 5) {
+          // Wave 23 (Fix P0) : La perte d'une unité RTS non-Reine ne termine PAS la campagne
+          const stg = window.gameInstance.currentStage;
+          if (stg) {
+            if (stg.selectedUnit === this) stg.selectedUnit = null;
+            if (stg.possessedUnit === this) {
+              stg.possessedUnit = null;
+              pheromoneSystem.possessionMode = false;
+              pheromoneSystem.updateUI?.();
+            }
+            stg.rtsUnits = (stg.rtsUnits || []).filter((u) => u !== this);
+            stg.log?.(`[PERTE ESSAIM] ${this.caste.toUpperCase()} #${this.id} neutralisé au combat.`);
+            showToast(`Unité ${this.caste.toUpperCase()} tombée au combat !`);
+            stg.updateStats?.();
+          }
+        } else {
+          const defeatTitles = {
+            1: 'SPÉCIMEN OVOMORPHE DÉTRUIT',
+            2: 'SPÉCIMEN PARASITAIRE ÉRADIQUÉ',
+            3: 'REJET DE GESTATION // SUJET PERDU',
+            4: 'PRÉDATEUR ADULTE NEUTRALISÉ'
+          };
+          const defeatDescs = {
+            1: 'L\'ovomorphe a été détruit par les flammes avant éclosion.',
+            2: 'Le Facehugger a succombé aux tirs défensifs avant d\'avoir pu féconder un hôte viable.',
+            3: 'Le Chestburster a été abattu par les forces de confinement avant sa métamorphose adulte.',
+            4: 'Le xénomorphe a succombé aux tirs nourris des forces de sécurité IRISE / KAPPA. La station reste sous contrôle humain.'
+          };
+          window.gameInstance.showEndModal(
+            defeatTitles[stageIndex] || 'SPÉCIMEN NEUTRALISÉ',
+            defeatDescs[stageIndex] || 'L\'organisme biomécanique a succombé aux forces défensives humaines.',
+            false
+          );
+        }
       }
       this.destroy();
     }
 
     moveDirect(dx, dy, deltaSeconds = 1 / 60, maxDistance = Infinity, speedMultiplier = 1) {
-      if (!this.mesh || (this.caste === 'queen' && this.attachedToOvipositor) || this.isDestroyed) return false;
+      if (!this.mesh || (['queen', 'empress', 'matriarch_queen'].includes(this.caste) && this.attachedToOvipositor) || this.isDestroyed) return false;
       if (Math.hypot(dx, dy) <= 1e-4 || maxDistance <= 1e-4) {
         this.movementBlend = 0;
         animateProceduralModel(this.mesh, {
@@ -27746,7 +35009,8 @@
       const scentBonus = (window.pheromoneSystem?.getScentBonus?.(this.x, this.z)) || 1.0;
       const suppressionPenalty = (this.suppressionTimer > 0) ? 0.65 : 1.0;
       if (this.suppressionTimer > 0) this.suppressionTimer -= deltaSeconds;
-      const movementStep = Math.min(this.speed * Math.max(0, speedMultiplier) * resinBonus * scentBonus * suppressionPenalty * frameScale, maxDistance);
+      const royalFuryBonus = (this.royalFuryTimer || 0) > 0 ? 1.35 : 1.0;
+      const movementStep = Math.min(this.speed * Math.max(0, speedMultiplier) * resinBonus * scentBonus * royalFuryBonus * suppressionPenalty * frameScale, maxDistance);
       const nextX = this.x + dx * movementStep;
       const nextZ = this.z + dy * movementStep;
       let moved = false;
@@ -27769,7 +35033,7 @@
       }
       if (moved) {
         this.mesh.position.set(this.x, 0, this.z);
-        this.animationPhase += Math.max(0, deltaSeconds) * (this.caste === 'queen' ? 5.5 : (this.caste === 'runner' ? 13 : 8));
+        this.animationPhase += Math.max(0, deltaSeconds) * (['queen', 'empress', 'matriarch_queen'].includes(this.caste) ? 5.5 : (this.caste === 'runner' ? 13 : (this.caste === 'swarmers' || this.caste === 'swarmer' ? 15 : 8)));
         this.movementBlend = 1;
         animateProceduralModel(this.mesh, {
           phase: this.animationPhase,
@@ -27819,25 +35083,77 @@
       if (!this.mesh || this.isDestroyed) return;
       this.attackCooldown -= deltaSeconds;
       this.supportCooldown -= deltaSeconds;
+      this.royalFuryTimer = Math.max(0, (this.royalFuryTimer || 0) - deltaSeconds);
+      this.royalArmorBuffTimer = Math.max(0, (this.royalArmorBuffTimer || 0) - deltaSeconds);
+      this.broodSpawnCooldown = Math.max(0, (this.broodSpawnCooldown || 0) - deltaSeconds);
       this.attackAnimation = Math.max(0, this.attackAnimation - Math.max(0, deltaSeconds) * 3);
       this.movementBlend = Math.max(0, this.movementBlend - Math.max(0, deltaSeconds) * 4.5);
 
-      // Chantier 7 : Régénération biologique passive sur la bio-résine de la ruche
-      if (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0) {
-        this.health = Math.min(this.maxHealth, this.health + 6 * Math.max(0, deltaSeconds));
+      const isRoyalMatriarch = ['queen', 'empress', 'matriarch_queen'].includes(this.caste);
+
+      // Wave 19 : Fuite thermique 1:1 des unités RTS reculant loin des flammes
+      if ((this.fireFleeTimer || 0) > 0 && !isRoyalMatriarch && this.caste !== 'crusher') {
+        this.fireFleeTimer = Math.max(0, this.fireFleeTimer - deltaSeconds);
+        const src = this.fireSource || { x: this.x + 1, z: this.z };
+        const distSrc = Math.hypot(this.x - src.x, this.z - src.z) || 1;
+        const fleeDx = (this.x - src.x) / distSrc;
+        const fleeDz = (this.z - src.z) / distSrc;
+        this.moveDirect(fleeDx, fleeDz, deltaSeconds, 3.0, 1.25);
+        this.updateOverheadHealthBar();
+        return;
       }
 
-      // Canon Giger — Salive visqueuse perlant continuellement des mâchoires
-      if ((this.caste === 'queen' || this.caste === 'praetorian' || this.caste === 'warrior') && !this.isDestroyed) {
-        this.salivaTimer = (this.salivaTimer || 0) - deltaSeconds;
-        if (this.salivaTimer <= 0) {
-          this.salivaTimer = (this.caste === 'queen' ? 0.95 : 1.7) + Math.random() * 1.5;
-          const jawY = this.caste === 'queen' ? 4.2 : 2.5;
-          window.HiveSystems?.vfx?.salivaDrip(this.x, jawY, this.z, this.caste === 'queen' ? 3 : 2);
+      // Chantier 7 & 109 : Régénération biologique passive sur la bio-résine de la ruche
+      if (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0) {
+        this.hp = Math.min(this.maxHp, this.hp + 6 * Math.max(0, deltaSeconds));
+      }
+
+      // Chantier 109 & Wave 27 : Aura Phéromonale Royale (Reine / Impératrice / Matriarche / Praetorian / Palatine)
+      if ((isRoyalMatriarch || this.caste === 'praetorian' || this.caste === 'palatine') && !this.isDestroyed) {
+        this.royalAuraTimer = (this.royalAuraTimer || 0) - deltaSeconds;
+        if (this.royalAuraTimer <= 0) {
+          this.royalAuraTimer = 2.5;
+          const auraRadius = this.caste === 'empress' ? 14.0 : (isRoyalMatriarch ? 11.5 : 8.0);
+          const healAmount = this.caste === 'empress' ? 22 : (isRoyalMatriarch ? 16 : 10);
+          if (isRoyalMatriarch && this.hp < this.maxHp) {
+            this.hp = Math.min(this.maxHp, this.hp + 8);
+          }
+          const allUnits = window.gameInstance?.currentStage?.rtsUnits || [];
+          allUnits.forEach((ally) => {
+            if (ally !== this && !ally.isDestroyed && Math.hypot(ally.x - this.x, ally.z - this.z) <= auraRadius) {
+              if (ally.hp < ally.maxHp) ally.hp = Math.min(ally.maxHp, ally.hp + healAmount);
+              ally.royalArmorBuffTimer = 3.2;
+            }
+          });
         }
       }
 
-      if (this.caste === 'queen') {
+      // Wave 27 : Déploiement périodique d'un Swarmer dorsal par le Carrier en combat (AvP: Extinction)
+      if (this.caste === 'carrier' && this.broodSpawnCooldown <= 0) {
+        const stg = window.gameInstance?.currentStage;
+        const activeSwarmers = (stg?.rtsUnits || []).filter((u) => !u.isDestroyed && (u.caste === 'swarmer' || u.caste === 'swarmers')).length;
+        const hasNearbyEnemy = humans.some((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - this.x, h.z - this.z) <= 12.0);
+        if (stg && hasNearbyEnemy && activeSwarmers < 6) {
+          this.broodSpawnCooldown = 12.0;
+          const sw = new HiveUnit(Date.now() + stg.rtsUnits.length, 'swarmer', this.x + 1.1, this.z + 0.8);
+          sw.createMesh();
+          stg.rtsUnits.push(sw);
+          window.HiveSystems?.vfx?.floatingText?.(this.x, 2.7, this.z, 'LARGAGE DORSAL : +1 SWARMER !', '#a3e635', false);
+          stg.updateStats?.();
+        }
+      }
+
+      // Canon Giger — Salive visqueuse perlant continuellement des mâchoires
+      if ((isRoyalMatriarch || this.caste === 'praetorian' || this.caste === 'warrior') && !this.isDestroyed) {
+        this.salivaTimer = (this.salivaTimer || 0) - deltaSeconds;
+        if (this.salivaTimer <= 0) {
+          this.salivaTimer = (isRoyalMatriarch ? 0.95 : 1.7) + Math.random() * 1.5;
+          const jawY = isRoyalMatriarch ? 4.2 : 2.5;
+          window.HiveSystems?.vfx?.salivaDrip(this.x, jawY, this.z, isRoyalMatriarch ? 3 : 2);
+        }
+      }
+
+      if (isRoyalMatriarch) {
         const reach = this.attachedToOvipositor ? this.attackRange : 6.5;
         const nearbyThreats = humans.filter((human) => (
           !human.isCocooned &&
@@ -27849,7 +35165,7 @@
         if (nearbyThreat && this.attackCooldown <= 0) {
           this.attackCooldown = this.attachedToOvipositor ? 1.35 : 0.95;
           this.attackAnimation = 1;
-          const queenDmg = this.attachedToOvipositor ? this.damage : 180;
+          const queenDmg = this.attachedToOvipositor ? this.damage : (this.caste === 'empress' ? 235 : Math.max(180, this.damage));
 
           // Balayage royal dévastateur touchant l'ensemble des cibles proches
           nearbyThreats.forEach((threat) => {
@@ -27890,9 +35206,7 @@
           if (targetX !== null) {
             const dist = Math.hypot(targetX - this.x, targetZ - this.z);
             if (dist > 3.0) {
-              const dirX = (targetX - this.x) / dist;
-              const dirZ = (targetZ - this.z) / dist;
-              this.moveDirect(dirX, dirZ, deltaSeconds);
+              this.moveTowards(targetX, targetZ, deltaSeconds, 1.0);
             }
           }
         }
@@ -27903,6 +35217,7 @@
           movement: this.attachedToOvipositor ? 0.08 : this.movementBlend,
           pulse: 0.45
         });
+        this.updateOverheadHealthBar();
         return;
       }
 
@@ -27929,39 +35244,61 @@
             human.isIncapacitated &&
             !human.isCocooned &&
             human.hostEligibility !== 'none'
-          )) || activeZone;
-        } else if (activeZone.command === 'DEFEND') {
+          )) || nearestInZone((human) => !human.isCocooned && !human.isIncapacitated) || activeZone;
+        } else if (activeZone.command === 'DEFEND' || activeZone.command === 'ROYAL_GUARD' || (activeZone.command === 'INFEST' && this.caste !== 'worker')) {
           target = nearestInZone((human) => !human.isCocooned && !human.isIncapacitated) || activeZone;
         }
 
+        const isRangedCaste = ['spitter', 'reef_spitter', 'pathogen_blight'].includes(this.caste) || this.caste === 'boiler';
         const dist = Math.hypot(target.x - this.x, target.z - this.z);
         const isRush = activeZone.command === 'RUSH';
-        const isAttackOrder = activeZone.command === 'HUNT' || activeZone.command === 'DEFEND' || isRush;
+        const isRoyalGuard = activeZone.command === 'ROYAL_GUARD';
+        const isAttackOrder = activeZone.command === 'HUNT' || activeZone.command === 'DEFEND' || isRush || isRoyalGuard || (activeZone.command === 'CAPTURE' && target.human && !target.human.isIncapacitated) || (activeZone.command === 'INFEST' && this.caste !== 'worker' && Boolean(target.human));
+        const hasTargetLoS = !target.human || !isRangedCaste || stationMap.hasLineOfSight(this.x, this.z, target.human.x, target.human.z, 0.3);
         const stopRadius = target.human && isAttackOrder
-          ? this.attackRange
-          : (activeZone.command === 'DEFEND' ? 4 : (activeZone.command === 'CAPTURE' ? 1.5 : 2));
+          ? (hasTargetLoS ? this.attackRange : 2.0)
+          : (isRoyalGuard ? 5.5 : (activeZone.command === 'DEFEND' ? 4 : (activeZone.command === 'CAPTURE' ? 1.5 : 2)));
         if (dist > stopRadius) {
-          const speedMultiplier = isRush ? 1.45 : (activeZone.command === 'HUNT' ? 1.15 : (activeZone.command === 'DEFEND' ? 0.75 : 1));
-          this.moveDirect(
-            (target.x - this.x) / dist,
-            (target.z - this.z) / dist,
-            deltaSeconds,
-            dist,
-            speedMultiplier
-          );
+          // Chantier 109 & Wave 27 : Bond Prédateur du Prowler / Lurker / Stalker à moyenne portée
+          this.leapCooldown = Math.max(0, (this.leapCooldown || 0) - deltaSeconds);
+          if (['prowler', 'lurker', 'stalker'].includes(this.caste) && target.human && isAttackOrder && dist <= 5.8 && dist >= 2.4 && this.leapCooldown <= 0 && stationMap.hasLineOfSight(this.x, this.z, target.human.x, target.human.z, 0.3)) {
+            this.leapCooldown = 4.2;
+            this.attackCooldown = 0.75;
+            this.attackAnimation = 1;
+            const landX = target.human.x - ((target.human.x - this.x) / dist) * 1.1;
+            const landZ = target.human.z - ((target.human.z - this.z) / dist) * 1.1;
+            if (!stationMap.checkCollision(landX, landZ)) {
+              this.x = landX;
+              this.z = landZ;
+              this.mesh?.position.set(this.x, 0, this.z);
+            }
+            const leapDmg = Math.round(this.damage * 1.35);
+            target.human.takeDamage(leapDmg, this);
+            target.human.staggerTimer = 1.0;
+            audioManager.playLeapAttack?.();
+            window.HiveSystems?.vfx?.burst(target.human.x, target.human.z, 0xef4444, 16, 0.14, 1.3);
+            window.HiveSystems?.vfx?.floatingText?.(target.human.x, 2.7, target.human.z, `-${leapDmg} BOND PRÉDATEUR ${this.caste.toUpperCase()} !`, '#ef4444', true);
+          } else {
+            const speedMultiplier = isRush ? 1.45 : (isRoyalGuard ? 1.30 : (activeZone.command === 'HUNT' ? 1.15 : (activeZone.command === 'DEFEND' ? 0.75 : 1)));
+            this.moveTowards(target.x, target.z, deltaSeconds, speedMultiplier);
+          }
         } else if (target.human) {
           if (activeZone.command === 'CAPTURE' && target.human.isIncapacitated) {
             if (target.human.cocoonInResin()) resinGrid.addResinPatch(target.human.x, target.human.z);
           } else if (isAttackOrder) {
             if (this.attackCooldown <= 0) {
-              const baseCooldown = this.caste === 'runner' ? 0.62 : (this.caste === 'spitter' ? 1.45 : 0.86);
+              const baseCooldown = (this.caste === 'swarmers' || this.caste === 'swarmer') ? 0.45 : (this.caste === 'runner' ? 0.62 : (isRangedCaste ? 1.45 : 0.86));
               this.attackCooldown = isRush ? baseCooldown * 0.68 : baseCooldown;
               this.attackAnimation = 1;
-              const bonusDmg = isRush ? Math.round(this.damage * 1.35) : this.damage;
-              const color = this.caste === 'spitter' ? 0xa3e635 : (isRush ? 0xdc2626 : 0x39ff14);
-              if (this.caste === 'spitter') {
+              const furyMult = ((this.royalFuryTimer || 0) > 0 ? 1.30 : 1.0) * ((this.royalArmorBuffTimer || 0) > 0 ? 1.15 : 1.0);
+              const bonusDmg = Math.round((isRush ? this.damage * 1.35 : this.damage) * furyMult);
+              const color = isRangedCaste ? 0xa3e635 : (isRush ? 0xdc2626 : 0x39ff14);
+              if (isRangedCaste) {
                 const applyAcidHit = () => {
                   target.human?.takeDamage(bonusDmg, this);
+                  if (this.caste === 'boiler' && target.human) {
+                    window.HiveSystems?.vfx?.spawnAcidPool?.(target.human.x, target.human.z, 2.4, 8);
+                  }
                   audioManager.playAcidSizzle();
                 };
                 const projectileVfx = window.HiveSystems?.vfx;
@@ -27984,6 +35321,22 @@
                 }
               } else {
                 target.human.takeDamage(bonusDmg, this);
+                // Chantier 109 : Charge Bélier Sismique du Crusher & Siphon Métabolique Z-01 de l'Offspring
+                if (this.caste === 'crusher') {
+                  target.human.staggerTimer = 1.1;
+                  rendererEngine.addScreenShake?.(0.26, 0.16);
+                  humans.forEach((extraH) => {
+                    if (extraH !== target.human && !extraH.isCocooned && !extraH.isIncapacitated && Math.hypot(extraH.x - this.x, extraH.z - this.z) <= 3.2) {
+                      extraH.takeDamage(Math.round(bonusDmg * 0.6), this);
+                      extraH.staggerTimer = 0.8;
+                    }
+                  });
+                  window.HiveSystems?.vfx?.floatingText?.(target.human.x, 2.7, target.human.z, `-${bonusDmg} CHARGE BÉLIER CRUSHER !`, '#f59e0b', true);
+                } else if (this.caste === 'offspring') {
+                  this.hp = Math.min(this.maxHp, this.hp + 18);
+                  if (!target.human.isSynthetic?.()) target.human.stress = Math.min(100, (target.human.stress || 0) + 25);
+                  window.HiveSystems?.vfx?.floatingText?.(this.x, 2.8, this.z, '+18 PV SIPHON Z-01 OFFSPRING !', '#39ff14', false);
+                }
                 window.HiveSystems?.vfx?.organicTrail(
                   this.x,
                   this.caste === 'praetorian' ? 2.8 : 1.4,
@@ -28010,12 +35363,18 @@
             }
           }
         } else if (activeZone.command === 'INFEST' && this.caste === 'worker' && this.supportCooldown <= 0) {
-          this.supportCooldown = 3.2;
+          this.supportCooldown = 3.8;
           this.attackAnimation = 0.65;
           resinGrid.addResinPatch(this.x, this.z, 3.4);
           audioManager.playCocoonWeave?.(this.x, this.z);
           window.HiveSystems?.vfx?.ring(this.x, this.z, 0x9d4edd, 2.4);
-          const activeCycle = window.gameInstance?.currentStage?.incubationCycles
+          const stg = window.gameInstance?.currentStage;
+          if (stg && typeof stg.biomass === 'number') {
+            stg.biomass = Math.min(220, stg.biomass + 5);
+            window.HiveSystems?.vfx?.floatingText?.(this.x, 2.5, this.z, '+5 BIOMASSE RÉSINE', '#84cc16', false);
+            stg.updateStats?.();
+          }
+          const activeCycle = stg?.incubationCycles
             ?.find((cycle) => cycle.isActive && Math.hypot(cycle.x - this.x, cycle.z - this.z) <= 8);
           activeCycle?.reinforce?.(8);
         }
@@ -28029,22 +35388,46 @@
           .sort((a, b) => Math.hypot(a.x - this.x, a.z - this.z) - Math.hypot(b.x - this.x, b.z - this.z))[0];
 
         if (localThreat) {
+          const isRangedAuto = ['spitter', 'boiler', 'reef_spitter', 'pathogen_blight'].includes(this.caste);
           const distThreat = Math.hypot(localThreat.x - this.x, localThreat.z - this.z);
-          if (distThreat > this.attackRange) {
-            this.moveDirect(
-              (localThreat.x - this.x) / distThreat,
-              (localThreat.z - this.z) / distThreat,
-              deltaSeconds,
-              distThreat,
-              1.1
-            );
+          const canShoot = !isRangedAuto || stationMap.hasLineOfSight(this.x, this.z, localThreat.x, localThreat.z, 0.3);
+          if (distThreat > this.attackRange || !canShoot) {
+            this.moveTowards(localThreat.x, localThreat.z, deltaSeconds, 1.1);
           } else if (this.attackCooldown <= 0) {
-            this.attackCooldown = this.caste === 'runner' ? 0.65 : 0.9;
+            this.attackCooldown = (this.caste === 'swarmers' || this.caste === 'swarmer') ? 0.45 : (this.caste === 'runner' ? 0.65 : (isRangedAuto ? 1.45 : 0.9));
             this.attackAnimation = 1;
-            localThreat.takeDamage(this.damage, this);
-            audioManager.playBoneCrunch?.();
-            audioManager.playWetImpact?.(localThreat.x, localThreat.z);
-            window.HiveSystems?.vfx?.burst(localThreat.x, localThreat.z, 0xef4444, 12, 0.1, 1.2);
+            const autoDmg = Math.round(this.damage * ((this.royalArmorBuffTimer || 0) > 0 ? 1.15 : 1.0));
+            if (isRangedAuto && window.HiveSystems?.vfx?.projectile) {
+              window.HiveSystems.vfx.projectile({
+                startX: this.x, startY: 1.55, startZ: this.z,
+                endX: localThreat.x, endY: 1.1, endZ: localThreat.z,
+                color: 0xa3e635, scale: 0.2, speed: 17, acid: true,
+                onImpact: () => {
+                  localThreat.takeDamage(autoDmg, this);
+                  if (this.caste === 'boiler') {
+                    window.HiveSystems?.vfx?.spawnAcidPool?.(localThreat.x, localThreat.z, 2.4, 8);
+                  }
+                  audioManager.playAcidSizzle?.();
+                }
+              });
+            } else {
+              const strikeDmg = this.caste === 'ravager' ? Math.round(autoDmg * 1.35) : autoDmg;
+              localThreat.takeDamage(strikeDmg, this);
+              if (this.caste === 'crusher' || this.caste === 'ravager') {
+                localThreat.staggerTimer = 1.0;
+                humans.forEach((extraH) => {
+                  if (extraH !== localThreat && !extraH.isCocooned && !extraH.isIncapacitated && Math.hypot(extraH.x - this.x, extraH.z - this.z) <= 3.2) {
+                    extraH.takeDamage(Math.round(strikeDmg * 0.6), this);
+                    extraH.staggerTimer = 0.7;
+                  }
+                });
+              } else if (this.caste === 'offspring') {
+                this.hp = Math.min(this.maxHp, this.hp + 18);
+              }
+              audioManager.playBoneCrunch?.();
+              audioManager.playWetImpact?.(localThreat.x, localThreat.z);
+              window.HiveSystems?.vfx?.burst(localThreat.x, localThreat.z, 0xef4444, 12, 0.1, 1.2);
+            }
           }
         } else {
           // 2. Garde d'élite & ralliement automatique autour de la Reine ou du nid
@@ -28052,13 +35435,7 @@
           if (queenUnit && queenUnit !== this && !queenUnit.isDestroyed) {
             const distToQueen = Math.hypot(queenUnit.x - this.x, queenUnit.z - this.z);
             if (distToQueen > (['praetorian', 'palatine'].includes(this.caste) ? 6.5 : 12)) {
-              this.moveDirect(
-                (queenUnit.x - this.x) / distToQueen,
-                (queenUnit.z - this.z) / distToQueen,
-                deltaSeconds,
-                distToQueen,
-                0.85
-              );
+              this.moveTowards(queenUnit.x, queenUnit.z, deltaSeconds, 0.85);
             }
           }
         }
@@ -28069,6 +35446,7 @@
         attack: this.attackAnimation,
         pulse: this.caste === 'praetorian' ? 0.25 : 0
       });
+      this.updateOverheadHealthBar();
     }
   }
 
@@ -28206,7 +35584,9 @@
 
     update(deltaSeconds = 1 / 60) {
       if (!this.isActive) return;
-      this.progress = Math.min(100, this.progress + (Math.max(0, deltaSeconds) / this.duration) * 100);
+      // Chantier 112 : Bonus d'incubation +25% sur nappe de bio-résine synaptique
+      const onResinBoost = (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0) ? 1.25 : 1.0;
+      this.progress = Math.min(100, this.progress + ((Math.max(0, deltaSeconds) * onResinBoost) / this.duration) * 100);
       const nextIndex = Math.min(
         this.states.length - 1,
         Math.floor((this.progress / 100) * this.states.length)
@@ -28484,13 +35864,34 @@
       this.isCompleted = false;
     }
     init() {
+      const origin = window.gameInstance?.activeOrigin || STARTING_CAMPAIGN_ORIGINS.starship;
+      this.activeOrigin = origin;
       playerCreature.setAdultCaste('drone');
       if (window.gameInstance) window.gameInstance.hostProfile = null;
       playerCreature.setForm('egg');
       alarmSystem.setLevel(0);
+      this.derelictLaserPlane = null;
+      if (origin.id === 'juggernaut' && typeof THREE !== 'undefined' && rendererEngine.scene) {
+        const planeGeo = new THREE.PlaneGeometry(14, 14);
+        const planeMat = new THREE.MeshBasicMaterial({
+          color: 0x38bdf8,
+          transparent: true,
+          opacity: 0.22,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide,
+          depthWrite: false
+        });
+        this.derelictLaserPlane = new THREE.Mesh(planeGeo, planeMat);
+        this.derelictLaserPlane.rotation.x = -Math.PI / 2;
+        this.derelictLaserPlane.position.set(playerCreature.x, 1.15, playerCreature.z);
+        rendererEngine.scene.add(this.derelictLaserPlane);
+      }
       this.updateHUD();
-      this.log('[OVOMORPHE] La coquille perçoit chaleur, pression et vibrations.');
+      this.log(`[OVOMORPHE] La coquille perçoit chaleur et vibrations : ${origin.locationName}.`);
       window.HiveSystems?.setMission(1, 0, 'Calibrer les sens biologiques sur trois sources.');
+      if (origin.prologueNarrativeSpeaker && origin.prologueNarrativeText) {
+        window.HiveSystems?.narrative(origin.prologueNarrativeSpeaker, origin.prologueNarrativeText);
+      }
     }
     updateHUD() {
       document.getElementById('stage-badge').textContent = 'PHASE 1 : OVOMORPHE (INCUBATEUR)';
@@ -28499,8 +35900,13 @@
       setHudBar('sec', 'LECTURE SENSORIELLE', (this.senseCalibrations / 3) * 100);
       const inst = document.getElementById('stage-instructions');
       const actionsContainer = document.getElementById('action-buttons-container');
+      const origin = this.activeOrigin || window.gameInstance?.activeOrigin;
+      const targetType = origin?.hostType || 'scientist';
+      const host = window.gameInstance?.humans?.find((h) => (h.type === targetType || h.id === 1) && !h.isIncapacitated);
+      const distStr = host ? `${Math.hypot(host.x - playerCreature.x, host.z - playerCreature.z).toFixed(1)}m` : '--.-m';
+      const tempStr = host ? `${(host.getTemperature?.() || 37.0).toFixed(1)}°C` : '37.0°C';
       if (this.step === 'CLOSED') {
-        inst.innerHTML = '<strong>Incubateur scellé :</strong><br><br>• Analysez trois signatures.<br>• Émettez ensuite un stimulus de proximité.<br>• N’ouvrez qu’une fois l’hôte à portée.';
+        inst.innerHTML = `<strong>Incubateur scellé :</strong><br><em>THERMOSENSOR : ${distStr} — ${tempStr}</em><br><br>• Analysez trois signatures.<br>• Émettez ensuite un stimulus de proximité.<br>• N’ouvrez qu’une fois l’hôte à portée.`;
         actionsContainer.innerHTML = `
           <button type="button" id="btn-calibrate-senses" class="act-btn" ${this.senseCalibrations >= 3 ? 'disabled' : ''}>1. CALIBRER LES SENS — ${this.senseCalibrations}/3</button>
           <button type="button" id="btn-lure" class="act-btn" ${this.senseCalibrations < 3 || this.luredScientist ? 'disabled' : ''}>2. ÉMETTRE UN STIMULUS DE PROXIMITÉ</button>
@@ -28511,6 +35917,9 @@
           this.senseCalibrations++;
           audioManager.playMotionTrackerPing(12 - this.senseCalibrations * 2);
           this.log(`[SENS] Signature ${this.senseCalibrations}/3 identifiée.`);
+          if (this.senseCalibrations >= 3) {
+            window.HiveSystems?.narrative?.('M.U.T.H.U.R. 6000 // BIO-SCAN', 'Calibration thermique achevée : signature cardiaque 37.0°C verrouillée dans le couloir.', 4200);
+          }
           window.HiveSystems?.updateObjective(1, this.senseCalibrations >= 3 ? 1 : 0);
           this.updateHUD();
         };
@@ -28519,12 +35928,14 @@
           audioManager.playHeartbeat();
           this.luredScientist = true;
           this.hostArrived = false;
-          this.log('[STIMULUS] La xénobiologiste Imani Kade s’approche de l’incubateur.');
-          if (window.gameInstance && window.gameInstance.humans[0]) {
-            window.gameInstance.humans[0].lureTowards(playerCreature.x, playerCreature.z + 1.2);
+          const origin = this.activeOrigin || window.gameInstance?.activeOrigin || STARTING_CAMPAIGN_ORIGINS.starship;
+          this.log(origin.lureLog || '[STIMULUS] L’hôte s’approche de l’incubateur.');
+          const targetHost = window.gameInstance?.humans?.find((h) => (h.type === (origin?.hostType || 'scientist') || h.id === 1) && !h.isIncapacitated) || window.gameInstance?.humans?.[0];
+          if (targetHost) {
+            targetHost.lureTowards(playerCreature.x, playerCreature.z);
           }
           window.HiveSystems?.updateObjective(1, 2, 'Attendre que la cible entre dans la fenêtre d’éclosion.');
-          window.HiveSystems?.narrative('IMANI KADE', 'Le capteur détecte un changement de pression. Je vais vérifier la chambre.');
+          window.HiveSystems?.narrative(origin.lureNarrativeSpeaker || 'HÔTE', origin.lureNarrativeText || 'Le capteur détecte un changement de pression.');
           this.updateHUD();
         };
         document.getElementById('btn-open-egg').onclick = () => {
@@ -28532,8 +35943,18 @@
           audioManager.playEggOpen();
           this.step = 'OPENED';
           playerCreature.openEgg();
-          window.HiveSystems?.vfx?.ring(playerCreature.x, playerCreature.z, 0xf59e0b, 2.5);
+          const origin = this.activeOrigin || window.gameInstance?.activeOrigin || STARTING_CAMPAIGN_ORIGINS.starship;
+          if (this.derelictLaserPlane) {
+            audioManager.playLaserFieldDisturbance?.(playerCreature.x, playerCreature.z);
+            rendererEngine.removeObject(this.derelictLaserPlane);
+            this.derelictLaserPlane = null;
+            appendSensorLog('[CHAMP LASER] Rupture du faisceau de confinement Space Jockey.', 'bio');
+          }
+          const ringColor = origin.id === 'juggernaut' ? 0x38bdf8 : (origin.id === 'hive' ? 0xa855f7 : 0xf59e0b);
+          window.HiveSystems?.vfx?.ring(playerCreature.x, playerCreature.z, ringColor, 2.5);
+          window.HiveSystems?.narrative?.(origin.lureNarrativeSpeaker || 'HÔTE', '« Attendez… la membrane supérieure vient de s’ouvrir ! Quelque chose bouge à l’intérieur ! »', 4200);
           window.HiveSystems?.updateObjective(1, 2, 'Libérer le Facehugger lorsque l’hôte est à portée.');
+          this.log(origin.hatchLog || '[ÉCLOSION] Les pétales s’ouvrent.');
           this.updateHUD();
           requestAnimationFrame(() => document.getElementById('btn-expel-facehugger')?.focus({ preventScroll: true }));
         };
@@ -28543,19 +35964,61 @@
         document.getElementById('btn-expel-facehugger').onclick = () => {
           if (this.isCompleted) return;
           this.isCompleted = true;
+          if (this.derelictLaserPlane) {
+            rendererEngine.removeObject(this.derelictLaserPlane);
+            this.derelictLaserPlane = null;
+          }
           window.HiveSystems?.updateObjective(1, 3);
           if (window.gameInstance) window.gameInstance.advanceStage(this);
           audioManager.playHatch();
           audioManager.playFacehuggerLeap();
         };
       }
+      enrichActionButtonsWithSquareIcons(actionsContainer);
+    }
+    handleKeyDown(key) {
+      if (key === '1') document.getElementById('btn-calibrate-senses')?.click();
+      else if (key === '2') document.getElementById('btn-lure')?.click();
+      else if (key === '3') document.getElementById('btn-open-egg')?.click();
+      else if (key === '4' || key === ' ') {
+        const expel = document.getElementById('btn-expel-facehugger');
+        if (expel && !expel.disabled) expel.click();
+        else if (this.step === 'CLOSED') {
+          if (this.senseCalibrations < 3) document.getElementById('btn-calibrate-senses')?.click();
+          else if (!this.luredScientist) document.getElementById('btn-lure')?.click();
+          else if (this.hostArrived) document.getElementById('btn-open-egg')?.click();
+        }
+      }
     }
     log(msg) { appendSensorLog(msg, 'bio'); }
+    getCameraOverride() {
+      const fovTarget = this.step === 'OPENED' ? 34 : 38;
+      return {
+        position: { x: playerCreature.x + 2.6, y: 2.35, z: playerCreature.z + 3.8 },
+        target: { x: playerCreature.x, y: 0.72, z: playerCreature.z },
+        fov: fovTarget
+      };
+    }
+    destroy() {
+      if (this.derelictLaserPlane) {
+        rendererEngine.removeObject(this.derelictLaserPlane);
+        this.derelictLaserPlane = null;
+      }
+    }
     update() {
+      if (this.derelictLaserPlane && Math.random() < 0.04) {
+        window.HiveSystems?.vfx?.derelictMist?.(playerCreature.x, playerCreature.z);
+      }
       if (!this.luredScientist || this.hostArrived || this.step !== 'CLOSED') return;
-      const host = window.gameInstance?.humans.find((human) => human.type === 'scientist');
+      const origin = this.activeOrigin || window.gameInstance?.activeOrigin;
+      const targetType = origin?.hostType || 'scientist';
+      const host = window.gameInstance?.humans.find((human) => (human.type === targetType || human.id === 1) && !human.isIncapacitated);
       if (!host) return;
       const distance = Math.hypot(host.x - playerCreature.x, host.z - playerCreature.z);
+      if (distance <= 7.0 && playerCreature.detailedModel?.userData?.setOpenProgress) {
+        // Wave 28 : Frémissement pré-éclosion de l'ovomorphe sur detailedModel.userData
+        playerCreature.detailedModel.userData.setOpenProgress(0.14);
+      }
       if (
         distance <= 4.2 &&
         stationMap.hasLineOfSight(host.x, host.z, playerCreature.x, playerCreature.z, 0.12)
@@ -28582,10 +36045,16 @@
       this.isBonding = false;
       this.implantProgress = 0;
       this.lastImplantPercent = -1;
+      this.isRoyal = false;
+      this.royalImplantCount = 0;
     }
     init() {
       playerCreature.setForm('facehugger');
       alarmSystem.setLevel(1);
+      this.isRoyal = window.gameInstance?.activeOrigin?.id === 'hive' || window.gameInstance?.activeOrigin?.id === 'juggernaut';
+      if (this.isRoyal) {
+        this.applyRoyalMutation(true);
+      }
       if (window.gameInstance) {
         const asterState = window.gameInstance.campaignCharacters.asterRho;
         if (
@@ -28608,7 +36077,20 @@
         serviceAnimal.createMesh();
         window.gameInstance.humans.push(serviceAnimal);
       }
+      // Wave 24 : Civils spécialisés en patrouille dans les secteurs techniques (Acte II)
+      if (window.gameInstance && !window.gameInstance.humans.some((human) => human.type === 'maintenance_technician')) {
+        const eng = new HumanAI(13, 'maintenance_technician', 24, 16, 'Ingénieur Maintenance O. Vance');
+        eng.hp = eng.maxHp = 85;
+        eng.hostEligibility = 'viable';
+        eng.createMesh();
+        const xenoBio = new HumanAI(14, 'xenobiologist', -16, 26, 'Xénobiologiste Dr M. Vance-Sato');
+        xenoBio.hp = xenoBio.maxHp = 80;
+        xenoBio.hostEligibility = 'viable';
+        xenoBio.createMesh();
+        window.gameInstance.humans.push(eng, xenoBio);
+      }
       this.updateHUD();
+      this.updateAsterTelemetry();
       appendSensorLog('[FACEHUGGER] Rejoignez une cible viable, bondissez puis maintenez l’agrippement.', 'bio');
       window.HiveSystems?.setMission(2, 0, 'Approcher un hôte viable sans toucher les équipes de capture.');
     }
@@ -28637,10 +36119,115 @@
           : `<strong>Choix d’hôte :</strong><br><br>• Imani Kade produit un Drone polyvalent.<br>• L’animal de service produit un Runner quadrupède.<br>• Un commando blindé produit un Warrior.<br>• Masque d’Aster Rho : ${maskStatus}. Chaque bond arrache une attache avant toute implantation.<br>• Déplacez-vous puis bondissez à courte portée.`);
       const actionsContainer = document.getElementById('action-buttons-container');
       actionsContainer.innerHTML = this.isAttacking
-        ? `<button type="button" id="btn-action-leap" class="act-btn" style="border-color: #f59e0b;">RESSERRER L’ÉTREINTE — ${Math.round(this.implantProgress)}% [ESPACE]</button>`
-        : `<button type="button" id="btn-action-leap" class="act-btn" ${this.isBonding ? 'disabled' : ''} style="border-color: #39ff14;">${this.isBonding ? 'BOND EN COURS…' : 'BONDIR SUR LE VISAGE [ESPACE]'}</button>`;
+        ? `<button type="button" id="btn-action-leap" class="act-btn" style="border-color: #f59e0b;"><span class="act-btn-label">RESSERRER L’ÉTREINTE — ${Math.round(this.implantProgress)}% [ESPACE]</span></button>`
+        : `
+          <button type="button" id="btn-action-leap" class="act-btn" ${this.isBonding ? 'disabled' : ''} style="border-color: #39ff14;"><span class="act-btn-label">${this.isBonding ? 'BOND EN COURS…' : 'BONDIR SUR LE VISAGE [ESPACE]'}</span></button>
+          <button type="button" id="btn-thermal-vision" class="act-btn" style="border-color: #06b6d4; background: rgba(6,182,212,0.15);"><span class="key-badge">I</span>VISION THERMIQUE</button>
+          ${!this.isRoyal ? '<button type="button" id="btn-royal-mutate" class="act-btn" style="border-color: #9333ea; background: rgba(147,51,234,0.18);"><span class="key-badge">R</span>MUTATION ROYALE (Alien 3)</button>' : '<button type="button" class="act-btn" disabled style="border-color: #a855f7; color: #c084fc;">FACEHUGGER ROYAL ACTIF</button>'}
+        `;
       document.getElementById('btn-action-leap').onclick = () => this.isAttacking ? this.tightenGrip() : this.attemptLeap();
+      const btnThermal = document.getElementById('btn-thermal-vision');
+      if (btnThermal) btnThermal.onclick = () => visionSystem.toggleThermal();
+      const btnRoyal = document.getElementById('btn-royal-mutate');
+      if (btnRoyal) btnRoyal.onclick = () => this.applyRoyalMutation();
+      enrichActionButtonsWithSquareIcons(actionsContainer);
     }
+
+    updateImplantProgressUI() {
+      setHudBar('sec', 'IMPLANTATION', this.implantProgress);
+      const btn = document.getElementById('btn-action-leap');
+      if (!btn) return;
+      const label = btn.querySelector('.act-btn-label') || btn.querySelector('span:not(.action-sq-icon):not(.key-badge)');
+      const text = `RESSERRER L’ÉTREINTE — ${Math.round(this.implantProgress)}% [ESPACE]`;
+      if (label) label.textContent = text;
+      else btn.textContent = text;
+    }
+
+    updateAsterTelemetry() {
+      const hud = document.getElementById('boss-telemetry-hud');
+      if (!hud) return;
+      const secHud = document.getElementById('boss-telemetry-secondary');
+      secHud?.classList.add('hidden');
+      const aster = (window.gameInstance?.humans || []).find((h) => h.characterKey === 'asterRho');
+      if (!aster || aster.isIncapacitated || aster.isCocooned || aster.usedAsHost || this.isCompleted) {
+        hud.classList.add('hidden');
+        return;
+      }
+      hud.classList.remove('hidden');
+      const nameEl = document.getElementById('boss-hud-name');
+      const phaseEl = document.getElementById('boss-hud-phase');
+      const hpValEl = document.getElementById('boss-hud-hp-val');
+      const shieldFill = document.getElementById('boss-hud-shield-fill');
+      const hpFill = document.getElementById('boss-hud-hp-fill');
+      const attaches = Math.max(0, Math.min(2, Number(aster.maskAttachments) || 0));
+      if (nameEl) nameEl.textContent = 'SURVEILLANTE ASTER RHO // CIBLE KAPPA';
+      if (phaseEl) phaseEl.textContent = attaches > 0 ? `VISIÈRE ${attaches}/2` : 'VISAGE EXPOSÉ';
+      if (hpValEl) hpValEl.textContent = `${Math.ceil(aster.hp)}/${aster.maxHp} PV`;
+      if (shieldFill) shieldFill.style.width = `${(attaches / 2) * 100}%`;
+      if (hpFill) hpFill.style.width = `${Math.max(0, Math.min(100, (aster.hp / Math.max(1, aster.maxHp)) * 100))}%`;
+    }
+
+    applyRoyalMutation(silent = false) {
+      this.isRoyal = true;
+      playerCreature.maxHealth = 220;
+      playerCreature.health = 220;
+      if (playerCreature.mesh) {
+        rendererEngine.removeObject(playerCreature.mesh);
+      }
+      const royalModel = window.HiveModelFactory?.createRoyalFacehugger?.();
+      if (royalModel) {
+        playerCreature.mesh = royalModel;
+        playerCreature.detailedModel = royalModel;
+        playerCreature.mesh.position.set(playerCreature.x, 0.35, playerCreature.z);
+        rendererEngine.scene.add(playerCreature.mesh);
+      }
+      window.HiveSystems?.unlockCodex?.(['royal_facehugger']);
+      if (!silent) {
+        audioManager.playXenoRoar?.();
+        audioManager.playAcidSizzle?.();
+        window.HiveSystems?.vfx?.burst?.(playerCreature.x, playerCreature.z, 0x9333ea, 26, 0.16, 1.4);
+        window.HiveSystems?.vfx?.ring?.(playerCreature.x, playerCreature.z, 0xa855f7, 3.2);
+        window.HiveSystems?.narrative?.('PALIMPSESTE // ALERTE BIO', 'Anomalie parasitaire majeure : spécimen Facehugger Royal détecté (lignée Matriarche / double-inoculation).', 4500);
+        showToast('MUTATION FACEHUGGER ROYAL (Alien 3) : Palmures chitineuses blindées, portée de bond +35% et inoculation embryonnaire Royale !');
+        appendSensorLog('[MUTATION ROYALE] Facehugger surdéveloppé à palmures d\'acier. Porteur de l\'embryon Prétorien/Reine.', 'bio');
+      }
+      this.updateHUD();
+    }
+    // Chantier 117 : Chute Verticale Directe du Facehugger depuis la Bouche de Ventilation (Alien 1979 / Isolation)
+    executeVentDropAmbush(target) {
+      if (!target || target.isIncapacitated || target.isCocooned) return;
+      playerCreature.isInVent = false;
+      playerCreature.currentVent = null;
+      playerCreature.x = target.x;
+      playerCreature.z = target.z;
+      if (playerCreature.mesh) playerCreature.mesh.position.set(target.x, 0.35, target.z);
+
+      audioManager.playFacehuggerLeap?.();
+      audioManager.playWetImpact?.(target.x, target.z);
+      rendererEngine.addScreenShake?.(0.35, 0.22);
+      window.HiveSystems?.vfx?.burst?.(target.x, target.z, 0xef4444, 24, 0.18, 1.4);
+      window.HiveSystems?.vfx?.floatingText?.(target.x, 2.8, target.z, 'CHUTE VERTICALE DEPUIS LE CONDUIT !', '#ef4444', true);
+      showToast(`CHUTE VERTICALE : Le Facehugger tombe directement du plafond sur le visage de ${target.name} !`);
+      appendSensorLog(`[EMBUSCADE VERTICALE] Descente par gravité depuis le conduit sur ${target.name}. Latch immédiat.`, 'stealth');
+
+      if (target.hostEligibility === 'protected' && target.maskAttachments > 0) {
+        target.maskAttachments = Math.max(0, target.maskAttachments - (this.isRoyal ? 2 : 1));
+        audioManager.playAcidSizzle?.();
+        window.HiveSystems?.vfx?.burst?.(target.x, target.z, 0x39ff14, 20, 0.15, 1.6);
+        if (target.maskAttachments <= 0) target.hostEligibility = 'viable';
+        window.gameInstance?.syncCampaignCharacter?.(target);
+        this.updateHUD();
+      } else {
+        this.targetHost = target;
+        this.isAttacking = playerCreature.attachToFace(target);
+        this.implantProgress = this.isAttacking ? 25 : 0;
+        audioManager.playFacehuggerGrip?.(target.x, target.z);
+        window.HiveSystems?.vfx?.burst(target.x, target.z, 0xd97706, 20, 0.12, 2.4);
+        window.HiveSystems?.updateObjective(2, 1, 'Maintenir l’agrippement jusqu’à implantation complète.');
+        this.updateHUD();
+      }
+    }
+
     attemptLeap() {
       if (this.isAttacking || this.isBonding || this.isCompleted) return;
       const humans = window.gameInstance ? window.gameInstance.humans : [];
@@ -28655,9 +36242,15 @@
         }
       }
 
+      // Chantier 117 : Si le Facehugger est dans un conduit et qu'une proie passe sous lui, attaque verticale immédiate
+      if (playerCreature.isInVent && closestHost && closestDistance <= 4.2) {
+        this.executeVentDropAmbush(closestHost);
+        return;
+      }
+
       // Canon 1:1 Lore — Détection et rejet absolu des androïdes / synthétiques (fluide blanc / pas d'appareil respiratoire)
       const nearbySynth = humans.find((h) => (
-        ['synthetic', 'android'].includes(h.type) &&
+        (['synthetic', 'android'].includes(h.type) || h.isSynthetic?.()) &&
         !h.isIncapacitated &&
         Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 7.0
       ));
@@ -28677,7 +36270,16 @@
         return;
       }
 
-      if (!closestHost || closestDistance > 16) {
+      // Chantier 93 : Détection Thermique Canon Romulus (Pit Organs Thermorécepteurs)
+      const hostTemp = closestHost?.getTemperature ? closestHost.getTemperature() : 37.0;
+      if (hostTemp < 20.0 && closestDistance > 4.5) {
+        showToast(`TEMPÉRATURE CRYOGÉNIQUE : ${closestHost.name} est trop froid (${hostTemp}°C) pour être détecté à distance. Rapprochez-vous !`);
+        appendSensorLog(`[THERMORÉCEPTION] Signature thermique de ${closestHost.name} inférieure à 20°C. Les fossettes thermiques du Facehugger ne peuvent le verrouiller de loin.`, 'alert');
+        return;
+      }
+
+      const maxDistanceLeap = this.isRoyal ? 21.6 : 16;
+      if (!closestHost || closestDistance > maxDistanceLeap) {
         showToast('Aucun hôte à portée : rapprochez-vous du secteur ciblé.');
         appendSensorLog('[FACEHUGGER] Bond impossible : aucun visage à portée.', 'alert');
         return;
@@ -28687,26 +36289,44 @@
         return;
       }
 
-      // Le masque d'Aster doit perdre ses deux attaches avant de rendre le visage viable.
+      // Chantier 105 : Perforation Caustique de Casque / Visière Scaphandre par Sécrétion Acide (Alien 1979 — Casque de Kane)
+      // Le masque d'Aster doit perdre ses deux attaches avant de rendre le visage viable (dissoutes d'un coup si Facehugger Royal).
       if (closestHost.hostEligibility === 'protected' && closestHost.maskAttachments > 0) {
         this.isBonding = true;
         audioManager.playFacehuggerLeap();
         this.updateHUD();
         playerCreature.startLeapTo(closestHost, () => {
-          closestHost.maskAttachments--;
-          playerCreature.x = closestHost.x + 2.4;
-          playerCreature.z = closestHost.z + 1.4;
+          const attachmentsMelted = this.isRoyal ? 2 : 1;
+          closestHost.maskAttachments = Math.max(0, closestHost.maskAttachments - attachmentsMelted);
+          let safeX = closestHost.x;
+          let safeZ = closestHost.z;
+          for (let step = 0; step < 8; step++) {
+            const ang = (step / 8) * Math.PI * 2 + 0.5;
+            const cx = closestHost.x + Math.cos(ang) * 2.5;
+            const cz = closestHost.z + Math.sin(ang) * 2.5;
+            if (!stationMap.checkCollision(cx, cz)) {
+              safeX = cx;
+              safeZ = cz;
+              break;
+            }
+          }
+          playerCreature.x = safeX;
+          playerCreature.z = safeZ;
           playerCreature.mesh?.position.set(playerCreature.x, 0.35, playerCreature.z);
           playerCreature.mesh?.rotation.set(0, 0, 0);
           playerCreature.isLeaping = false;
           this.isBonding = false;
           audioManager.playMetalImpact?.(closestHost.x, closestHost.z);
-          window.HiveSystems?.vfx?.burst(closestHost.x, closestHost.z, 0x38bdf8, 14, 0.1, 1.4);
+          audioManager.playAcidSizzle?.();
+          window.HiveSystems?.vfx?.burst(closestHost.x, closestHost.z, 0x39ff14, 18, 0.12, 1.5);
+          window.HiveSystems?.vfx?.floatingText?.(closestHost.x, 2.7, closestHost.z, 'FUSION ACIDE DE LA VISIÈRE (ALIEN 1979) !', '#39ff14', true);
           if (closestHost.maskAttachments <= 0) {
             closestHost.hostEligibility = 'viable';
-            appendSensorLog('[MASQUE] Deuxième attache arrachée : Aster est désormais implantable.', 'alert');
+            window.HiveSystems?.narrative?.('ASTER RHO // CANAL KAPPA', '« Ma visière vient de céder ! L’acide a rongé les attaches du respirateur — reculez ! »', 4200);
+            appendSensorLog('[VISIÈRE CORRODÉE] Le casque respiratoire a fondu sous l\'acide moléculaire : l\'hôte est désormais implantable.', 'alert');
           } else {
-            appendSensorLog('[MASQUE] Première attache arrachée : une fixation protège encore Aster.', 'bio');
+            window.HiveSystems?.narrative?.('ASTER RHO // CANAL KAPPA', '« Contact acide sur le masque ! Une sangle vient de lâcher — maintenez le feu ! »', 4000);
+            appendSensorLog('[MASQUE] Première attache dissoute à l\'acide : une fixation protège encore Aster.', 'bio');
           }
           window.gameInstance?.syncCampaignCharacter?.(closestHost);
           this.updateHUD();
@@ -28717,10 +36337,14 @@
       this.targetHost = closestHost;
       if (window.gameInstance) {
         window.gameInstance.hostProfile = closestHost.type;
-        const armoredHostTypes = ['commando', 'smartgunner', 'gyro', 'marine'];
-        const adultCaste = closestHost.type === 'labhound'
+        let adultCaste = closestHost.type === 'labhound'
           ? 'runner'
-          : (armoredHostTypes.includes(closestHost.type) ? 'warrior' : 'drone');
+          : (ARMORED_HOST_TYPES.includes(closestHost.type) ? 'warrior' : 'drone');
+        if (this.isRoyal) {
+          adultCaste = 'praetorian';
+          window.gameInstance.hostProfile = 'royal_host';
+          appendSensorLog(`[LIGNÉE ROYALE] Embryon royal inoculé dans ${closestHost.name} : émergence garantie d'un Prétorien de la Ruche !`, 'bio');
+        }
         playerCreature.setAdultCaste(adultCaste);
       }
       this.isBonding = true;
@@ -28733,7 +36357,13 @@
         this.isAttacking = playerCreature.attachToFace(closestHost);
         this.implantProgress = this.isAttacking ? 15 : 0;
         audioManager.playFacehuggerGrip?.(closestHost.x, closestHost.z);
+        rendererEngine.triggerCameraFovPunch?.(6.5);
+        rendererEngine.triggerScreenFlash?.('#d97706', 0.2);
         window.HiveSystems?.vfx?.burst(closestHost.x, closestHost.z, 0xd97706, 16, 0.11, 2.4);
+        const origin = window.gameInstance?.activeOrigin;
+        if (origin && closestHost.id === 1 && origin.leapLog) {
+          appendSensorLog(origin.leapLog, 'alert');
+        }
         window.HiveSystems?.updateObjective(2, 1, 'Maintenir l’agrippement jusqu’à implantation complète.');
         this.updateHUD();
       });
@@ -28741,9 +36371,10 @@
 
     tightenGrip() {
       if (!this.isAttacking || this.isCompleted) return;
-      this.implantProgress = Math.min(100, this.implantProgress + 14);
+      const gripPower = this.isRoyal ? 24 : 14;
+      this.implantProgress = Math.min(100, this.implantProgress + gripPower);
       audioManager.playHeartbeat(1.2);
-      this.updateHUD();
+      this.updateImplantProgressUI();
       this.finishImplantationIfReady();
     }
 
@@ -28754,6 +36385,23 @@
       this.targetHost.usedAsHost = true;
       this.targetHost.isRestrained = false;
       window.gameInstance?.syncCampaignCharacter?.(this.targetHost, { alive: true });
+
+      // Double-implantation canonique du Facehugger Royal (Alien 3) — Wave 28 Fix NaN (.health/.maxHealth)
+      if (this.isRoyal && this.royalImplantCount < 1) {
+        this.royalImplantCount++;
+        playerCreature.detachFromHost({ releaseHost: true, hide: false });
+        playerCreature.health = Math.max(40, Math.floor(playerCreature.maxHealth * 0.5));
+        this.isAttacking = false;
+        this.implantProgress = 0;
+        this.targetHost = null;
+        audioManager.playAcidSizzle();
+        showToast('EMBRYON ROYAL INOCULÉ (1/2) — Le Facehugger Royal survit pour un 2e hôte !');
+        appendSensorLog('[DOUBLE IMPLANTATION ALIEN 3] Premier embryon implanté. Le Facehugger Royal cherche un second hôte.', 'bio');
+        window.HiveSystems?.updateObjective(2, 1, 'Facehugger Royal (1/2) : implanter un second hôte pour la lignée.');
+        this.updateHUD();
+        return;
+      }
+
       playerCreature.detachFromHost({ releaseHost: true, hide: true });
 
       // Canon 1:1 Lore — Le Facehugger se détache, meurt et son cadavre desséché reste au sol (Alien 1979 / Medlab)
@@ -28771,6 +36419,14 @@
     }
 
     handleKeyDown(key) {
+      if (key === 'i') {
+        visionSystem.toggleThermal();
+        return;
+      }
+      if (key === 'r' && !this.isRoyal && !this.isAttacking && !this.isBonding) {
+        this.applyRoyalMutation();
+        return;
+      }
       if (key === 'c') {
         const vent = stationMap.findClosestVent(playerCreature.x, playerCreature.z);
         if (vent) {
@@ -28792,14 +36448,16 @@
     }
     destroy() {
       if (playerCreature.attachedHost) playerCreature.detachFromHost({ releaseHost: true, hide: true });
+      document.getElementById('boss-telemetry-hud')?.classList.add('hidden');
     }
     update(deltaSeconds = 1 / 60) {
+      this.updateAsterTelemetry();
       if (!this.isAttacking || this.isCompleted) return;
       this.implantProgress = Math.min(100, this.implantProgress + (6 / 0.42) * Math.max(0, deltaSeconds));
       const displayedPercent = Math.floor(this.implantProgress);
       if (displayedPercent !== this.lastImplantPercent) {
         this.lastImplantPercent = displayedPercent;
-        this.updateHUD();
+        this.updateImplantProgressUI();
       }
       this.finishImplantationIfReady();
     }
@@ -28824,6 +36482,10 @@
       this.huntRepathCooldown = 0;
       this.rations = [];
       this.thoracicView = new ThoracicView();
+      this.sternumPressure = 10;
+      this.sternumCreak70Played = false;
+      this.sternumCreak90Played = false;
+      this.hostHeartbeatTimer = 0;
     }
 
     setInternalViewUI(active, bursting = false) {
@@ -28831,18 +36493,90 @@
       const controls = document.getElementById('thoracic-controls');
       const button = document.getElementById('btn-thoracic-erupt');
       const status = document.getElementById('thoracic-status');
+      const pressureFill = document.getElementById('sternum-pressure-fill');
       app?.classList.toggle('is-internal-view', active);
       controls?.classList.toggle('hidden', !active);
       controls?.setAttribute('aria-hidden', String(!active));
+      if (pressureFill) {
+        pressureFill.style.width = `${Math.min(100, Math.max(10, this.sternumPressure || 10))}%`;
+      }
       if (status) {
         status.textContent = bursting
           ? 'Les plaques sternales cèdent sous la poussée.'
-          : 'Les contractions convergent vers le sternum.';
+          : (this.sternumPressure >= 85
+            ? 'RUPTURE IMMINENTE ! PERFORATION CRITIQUE ! [ESPACE]'
+            : (this.sternumPressure >= 60
+              ? 'Fissuration costale imminente ! Poussez ! [ESPACE]'
+              : 'Les contractions convergent vers le sternum. [ESPACE]'));
       }
       if (button) {
         button.disabled = bursting;
-        button.textContent = bursting ? 'RUPTURE DU STERNUM…' : 'PERFORER LE STERNUM [ESPACE]';
-        button.onclick = active && !bursting ? () => this.perforateSternum() : null;
+        button.textContent = bursting ? 'RUPTURE DU STERNUM…' : `PERFORER LE STERNUM [ESPACE] (${Math.round(this.sternumPressure || 10)}%)`;
+        button.onclick = active && !bursting ? () => this.pumpSternumPressure() : null;
+      }
+    }
+
+    pumpSternumPressure(increment = 24) {
+      if (this.step !== 'READY_TO_BURST') return;
+      this.sternumPressure = Math.min(100, (this.sternumPressure || 10) + increment);
+      const pressure = this.sternumPressure;
+      const pressureFill = document.getElementById('sternum-pressure-fill');
+      if (pressureFill) {
+        pressureFill.style.width = `${pressure}%`;
+        pressureFill.style.boxShadow = `0 0 ${Math.round(pressure * 0.25)}px rgba(239, 68, 68, 0.9)`;
+      }
+      const status = document.getElementById('thoracic-status');
+      if (status) {
+        if (pressure >= 90) {
+          status.textContent = 'RUPTURE IMMINENTE ! PERFORATION DU CARTILAGE ! [ESPACE]';
+          status.style.color = '#ef4444';
+        } else if (pressure >= 65) {
+          status.textContent = 'Fissuration costale imminente ! Contractions critiques ! [ESPACE]';
+          status.style.color = '#f59e0b';
+        } else {
+          status.textContent = 'Les contractions convergent vers le sternum. Poussez ! [ESPACE]';
+          status.style.color = '#38bdf8';
+        }
+      }
+      const button = document.getElementById('btn-thoracic-erupt');
+      if (button) {
+        button.textContent = `PERFORER LE STERNUM [ESPACE] (${Math.round(pressure)}%)`;
+      }
+      const btnEruptNow = document.getElementById('btn-erupt-now');
+      if (btnEruptNow) {
+        const eruptLabel = btnEruptNow.querySelector('.act-btn-label') || btnEruptNow.querySelector('span:not(.action-sq-icon):not(.key-badge)');
+        const eruptText = `PERFORER LE STERNUM [ESPACE] (${Math.round(pressure)}%)`;
+        if (eruptLabel) eruptLabel.textContent = eruptText;
+        else btnEruptNow.textContent = eruptText;
+      }
+
+      // Heartbeat arrhythmia acceleration
+      const heartRate = 1.0 + (pressure / 100) * 1.6;
+      const heartIntensity = 0.8 + (pressure / 100) * 1.2;
+      audioManager.playHostHeartbeatArrhythmia?.(heartRate, heartIntensity);
+
+      // Micro camera shake on thoracic strain
+      rendererEngine.addScreenShake?.(0.08 + (pressure / 100) * 0.14, 0.14);
+
+      // Organic creak at 70% and 90%
+      if (pressure >= 70 && !this.sternumCreak70Played) {
+        this.sternumCreak70Played = true;
+        audioManager.playSternumBoneCreak?.();
+        rendererEngine.addScreenShake?.(0.22, 0.2);
+        window.HiveSystems?.vfx?.burst(playerCreature.x, playerCreature.z, 0xef4444, 14, 0.1, 0.7);
+      }
+      if (pressure >= 90 && !this.sternumCreak90Played) {
+        this.sternumCreak90Played = true;
+        audioManager.playSternumBoneCreak?.();
+        rendererEngine.addScreenShake?.(0.32, 0.25);
+        window.HiveSystems?.vfx?.burst(playerCreature.x, playerCreature.z, 0xef4444, 22, 0.14, 0.9);
+      }
+
+      // Update ThoracicView deformation
+      this.thoracicView?.setBurstProgress(pressure / 100 * 0.75);
+
+      if (pressure >= 100) {
+        this.perforateSternum();
       }
     }
 
@@ -28882,7 +36616,14 @@
       this.updateHUD();
       appendSensorLog('[GESTATION] L’hôte reprend connaissance. La croissance demeure entièrement interne.', 'bio');
       window.HiveSystems?.setMission(3, 0, 'Maturer sans révéler la présence du parasite à l’extérieur.');
-      window.HiveSystems?.narrative('IMANI KADE', 'Je… je vais bien. Le sédatif doit se dissiper.');
+      const hostIsAnimal = this.infectedHost?.type === 'labhound';
+      const hostSpeaker = hostIsAnimal
+        ? 'CAPTEUR VÉTÉRINAIRE'
+        : String(this.infectedHost?.name || 'HÔTE EN QUARANTAINE').toUpperCase();
+      const hostLine = hostIsAnimal
+        ? `${this.infectedHost?.name || 'L’animal de service'} gémit et reprend connaissance. Rythme cardiaque instable.`
+        : 'Je… je vais bien. Le sédatif doit se dissiper, j’ai juste la poitrine serrée.';
+      window.HiveSystems?.narrative(hostSpeaker, hostLine);
     }
 
     updateHUD() {
@@ -28914,12 +36655,28 @@
       const actionsContainer = document.getElementById('action-buttons-container');
       const instructions = document.getElementById('stage-instructions');
       if (this.step === 'INTERNAL_GESTATION') {
-        instructions.innerHTML = '<strong>Incubation silencieuse :</strong><br><br>• Aucun organisme n’est visible sur l’hôte.<br>• L’hôte se réveille et recommence à circuler.<br>• À maturité, la perception basculera dans sa cage thoracique.';
-        actionsContainer.innerHTML = `<button type="button" class="act-btn" disabled>GESTATION INTERNE — ${Math.floor(this.gestationProgress)}%</button>`;
+        const activeMut = playerCreature.embryoMutation || 'carapace';
+        instructions.innerHTML = '<strong>Incubation silencieuse & Adaptation génétique :</strong><br><br>• Aucun organisme n’est visible sur l’hôte.<br>• Sélectionnez la mutation embryonnaire active.<br>• À maturité, la perception basculera dans la cage thoracique.';
+        actionsContainer.innerHTML = `
+          <button type="button" class="act-btn" disabled><span class="act-btn-label">GESTATION INTERNE — ${Math.floor(this.gestationProgress)}%</span></button>
+          <div style="display:flex;gap:6px;margin-top:6px;width:100%;justify-content:center;flex-wrap:wrap;">
+            <button type="button" class="act-btn btn-mut" data-mutation="agility" style="font-size:11px;padding:4px 8px;border-color:${activeMut === 'agility' ? '#38bdf8' : '#334155'};background:${activeMut === 'agility' ? 'rgba(56,189,248,0.22)' : 'transparent'};">AGILITÉ (+18% VIT)</button>
+            <button type="button" class="act-btn btn-mut" data-mutation="acid" style="font-size:11px;padding:4px 8px;border-color:${activeMut === 'acid' ? '#84cc16' : '#334155'};background:${activeMut === 'acid' ? 'rgba(132,204,22,0.22)' : 'transparent'};">SANG ACIDE (+40% DEG)</button>
+            <button type="button" class="act-btn btn-mut" data-mutation="carapace" style="font-size:11px;padding:4px 8px;border-color:${activeMut === 'carapace' ? '#f59e0b' : '#334155'};background:${activeMut === 'carapace' ? 'rgba(245,158,11,0.22)' : 'transparent'};">CHITINE (+45 PV, -25%)</button>
+          </div>
+        `;
+        actionsContainer.querySelectorAll('.btn-mut').forEach((btn) => {
+          btn.onclick = () => {
+            const mut = btn.getAttribute('data-mutation');
+            playerCreature.setEmbryoMutation(mut);
+            showToast(`MUTATION EMBRYONNAIRE : ${mut.toUpperCase()} active !`);
+            this.updateHUD();
+          };
+        });
       } else if (this.step === 'READY_TO_BURST') {
-        instructions.innerHTML = '<strong>Vue intra-thoracique :</strong><br><br>• Le sternum remplit le champ de vision.<br>• Déclenchez la poussée lorsque les contractions culminent.';
-        actionsContainer.innerHTML = '<button type="button" id="btn-erupt-now" class="act-btn" style="border-color: #ef4444;">PERFORER LE STERNUM [ESPACE]</button>';
-        document.getElementById('btn-erupt-now').onclick = () => this.perforateSternum();
+        instructions.innerHTML = `<strong>Vue intra-thoracique :</strong><br><br>• Le sternum remplit le champ de vision.<br>• Déclenchez la poussée en martelant [ESPACE] ou le bouton d'éruption.<br>• Pression costale : <strong>${Math.round(this.sternumPressure || 10)}%</strong>.`;
+        actionsContainer.innerHTML = `<button type="button" id="btn-erupt-now" class="act-btn" style="border-color: #ef4444;"><span class="act-btn-label">PERFORER LE STERNUM [ESPACE] (${Math.round(this.sternumPressure || 10)}%)</span></button>`;
+        document.getElementById('btn-erupt-now').onclick = () => this.pumpSternumPressure();
       } else if (this.step === 'BURST_SEQUENCE') {
         instructions.innerHTML = '<strong>Perforation :</strong><br><br>• La poussée fracture progressivement les plaques sternales.';
         actionsContainer.innerHTML = '<button type="button" class="act-btn" disabled>RUPTURE DU STERNUM…</button>';
@@ -28946,10 +36703,27 @@
       } else if (this.step === 'CHRYSALIS') {
         const isMature = this.chrysalisTimer >= 100;
         const adultLabel = playerCreature.getAdultProfile().label;
-        instructions.innerHTML = '<strong>Chrysalide métamorphique (Cocon Romulus) :</strong><br><br>• Le juvénile tisse un cocon biomécanique ancré aux conduits et parois métalliques.<br>• À travers la membrane amniotique translucide, le crâne adulte et les côtes se structurent.<br>• À 100%, la suture longitudinale se déchire pour libérer le prédateur adulte.';
-        actionsContainer.innerHTML = `<button type="button" id="btn-emerge-drone" class="act-btn" ${!isMature ? 'disabled' : ''} style="border-color: #39ff14; ${isMature ? 'background: rgba(57,255,20,0.22); box-shadow: 0 0 16px rgba(57,255,20,0.5);' : ''}">${isMature ? `DÉCHIRER LE COCON ROMULUS & ÉMERGER EN ${adultLabel} [ESPACE]` : `MATURATION DU COCON ROMULUS... (${Math.round(this.chrysalisTimer)}%)`}</button>`;
+        const activeMut = playerCreature.embryoMutation || 'carapace';
+        instructions.innerHTML = `<strong>Chrysalide métamorphique (Cocon Romulus) :</strong><br><br>• Le juvénile tisse un cocon biomécanique ancré aux conduits et parois.<br>• Mutation active : <strong>${activeMut.toUpperCase()}</strong>.<br>• À 100%, la suture longitudinale se déchire pour libérer le prédateur adulte.`;
+        actionsContainer.innerHTML = `
+          <button type="button" id="btn-emerge-drone" class="act-btn" ${!isMature ? 'disabled' : ''} style="border-color: #39ff14; ${isMature ? 'background: rgba(57,255,20,0.22); box-shadow: 0 0 16px rgba(57,255,20,0.5);' : ''}"><span class="act-btn-label">${isMature ? `DÉCHIRER LE COCON ROMULUS & ÉMERGER EN ${adultLabel} [ESPACE]` : `MATURATION DU COCON ROMULUS... (${Math.round(this.chrysalisTimer)}%)`}</span></button>
+          <div style="display:flex;gap:6px;margin-top:6px;width:100%;justify-content:center;flex-wrap:wrap;">
+            <button type="button" class="act-btn btn-mut" data-mutation="agility" style="font-size:11px;padding:4px 8px;border-color:${activeMut === 'agility' ? '#38bdf8' : '#334155'};background:${activeMut === 'agility' ? 'rgba(56,189,248,0.22)' : 'transparent'};">AGILITÉ</button>
+            <button type="button" class="act-btn btn-mut" data-mutation="acid" style="font-size:11px;padding:4px 8px;border-color:${activeMut === 'acid' ? '#84cc16' : '#334155'};background:${activeMut === 'acid' ? 'rgba(132,204,22,0.22)' : 'transparent'};">ACIDE</button>
+            <button type="button" class="act-btn btn-mut" data-mutation="carapace" style="font-size:11px;padding:4px 8px;border-color:${activeMut === 'carapace' ? '#f59e0b' : '#334155'};background:${activeMut === 'carapace' ? 'rgba(245,158,11,0.22)' : 'transparent'};">CHITINE</button>
+          </div>
+        `;
+        actionsContainer.querySelectorAll('.btn-mut').forEach((btn) => {
+          btn.onclick = () => {
+            const mut = btn.getAttribute('data-mutation');
+            playerCreature.setEmbryoMutation(mut);
+            showToast(`MUTATION SOUCHE : ${mut.toUpperCase()} active !`);
+            this.updateHUD();
+          };
+        });
         if (isMature) document.getElementById('btn-emerge-drone').onclick = () => this.emergeAdultForm();
       }
+      enrichActionButtonsWithSquareIcons(actionsContainer);
     }
 
     perforateSternum() {
@@ -28958,7 +36732,11 @@
       this.burstTimer = 0;
       this.burstCrackStage = 0;
       this.setInternalViewUI(true, true);
+      audioManager.playSternumBoneCreak?.();
       audioManager.playSternumPressure?.();
+      rendererEngine.addScreenShake?.(0.45, 0.35);
+      rendererEngine.triggerScreenFlash?.('#ef4444', 0.22);
+      rendererEngine.triggerCameraFovPunch?.(6.0);
       this.updateHUD();
     }
 
@@ -28984,12 +36762,25 @@
       }
       this.step = 'HUNT_FAUNA';
       rendererEngine.snapCameraTarget(playerCreature.x, playerCreature.z);
+      rendererEngine.addScreenShake?.(0.65, 0.45);
+      rendererEngine.addHitstop?.(0.18);
+      rendererEngine.triggerScreenFlash?.('#b91c1c', 0.32);
+      rendererEngine.triggerCameraFovPunch?.(8.5);
       audioManager.playBoneCrunch();
       audioManager.playChestburstScreech();
       audioManager.playWetImpact?.(playerCreature.x, playerCreature.z);
       window.HiveSystems?.vfx?.burst(playerCreature.x, playerCreature.z, 0xef334f, 34, 0.16, 1.2);
       window.HiveSystems?.vfx?.ring(playerCreature.x, playerCreature.z, 0xef334f, 2.2);
+      const nearVent = stationMap.findClosestVent(playerCreature.x, playerCreature.z);
+      if (nearVent) {
+        window.HiveSystems?.vfx?.ring?.(nearVent.x, nearVent.z, 0x38bdf8, 2.6);
+        appendSensorLog(`[ÉVASION] Conduit de fuite le plus proche à ${nearVent.distance.toFixed(1)}m ([C]).`, 'stealth');
+      }
+      window.HiveSystems?.vfx?.fleshImpact?.(playerCreature.x, playerCreature.z, 0xb91c1c, 45);
+      rendererEngine.addFloorFluidDecal?.(playerCreature.x, playerCreature.z, 2.2, 0x7f1d1d, 35);
       this.spawnRodents();
+      this.investigationTimer = 14.0;
+      this.investigatorSpawned = false;
       window.HiveSystems?.updateObjective(3, 1, 'Traquer et mordre directement trois rongeurs de laboratoire.');
       window.HiveSystems?.narrative('ELIAN TORV', 'Rupture biologique au bloc médical. Confinement KAPPA immédiat.');
       this.updateHUD();
@@ -29021,11 +36812,12 @@
       audioManager.playRodentSqueak?.(playerCreature.x + 5, playerCreature.z);
       appendSensorLog('[FAUNE] Cinq petits rongeurs fuient entre les équipements du bloc médical.', 'bio');
 
-      // Chantier 1 : Rations nutritives de laboratoire (Alien 1979)
+      // Chantier 1 : Rations nutritives de laboratoire (Alien 1979) — placement anti-collision (Wave 29)
       const rationOffsets = [[-4, 5], [5, -4]];
       rationOffsets.forEach(([roX, roZ], rIdx) => {
-        const rx = playerCreature.x + roX;
-        const rz = playerCreature.z + roZ;
+        const safePos = this.findRodentSpawn(playerCreature.x + roX, playerCreature.z + roZ, 10 + rIdx);
+        const rx = safePos.x;
+        const rz = safePos.z;
         const mesh = window.HiveModelFactory?.createIndustrialProp?.('ration');
         if (mesh) {
           mesh.position.set(rx, 0.05, rz);
@@ -29074,6 +36866,7 @@
         window.HiveSystems?.vfx?.burst?.(playerCreature.x, playerCreature.z, 0xf59e0b, 16, 0.12, 1.2);
         window.HiveSystems?.vfx?.floatingText?.(playerCreature.x, 2.2, playerCreature.z, '+1 BIOMASSE (RATION)', '#39ff14', true);
         this.biomassHunted++;
+        this.applyJuvenileGrowth();
         showToast('Ration nutritive de laboratoire dévorée par le juvénile !');
         this.log(`[CROISSANCE] Ration nutritive ${this.biomassHunted}/3 consommée et assimilée.`);
         window.HiveSystems?.updateObjective(3, this.biomassHunted >= 3 ? 2 : 1);
@@ -29150,23 +36943,39 @@
       rodent.isIncapacitated = true;
       rodent.destroy();
       this.biomassHunted++;
+      this.applyJuvenileGrowth();
       this.log(`[CROISSANCE] Rongeur ${this.biomassHunted}/3 capturé et assimilé.`);
       window.HiveSystems?.updateObjective(3, this.biomassHunted >= 3 ? 2 : 1);
       this.updateHUD();
     }
 
+    applyJuvenileGrowth() {
+      // Wave 27 : Croissance physique progressive du Chestburster à chaque repas assimilé (1:1 Alien 1979 / Romulus)
+      const growthScale = 1 + Math.min(3, this.biomassHunted) * 0.14;
+      playerCreature.detailedModel?.scale.setScalar(growthScale);
+      playerCreature.maxHealth += 15;
+      playerCreature.health = Math.min(playerCreature.maxHealth, playerCreature.health + 20);
+      window.HiveSystems?.vfx?.ring?.(playerCreature.x, playerCreature.z, 0x39ff14, 1.4);
+    }
+
     emergeAdultForm() {
       if (this.isCompleted) return;
       this.isCompleted = true;
+      if (this.chrysalisRingMesh) {
+        rendererEngine.removeObject(this.chrysalisRingMesh);
+        this.chrysalisRingMesh = null;
+      }
       window.HiveSystems?.updateObjective(3, 3);
       audioManager.playBoneCrunch();
       audioManager.playXenoRoar();
       audioManager.playChestburstScreech();
       window.HiveSystems?.vfx?.burst(playerCreature.x, playerCreature.z, 0x39ff14, 28, 0.16, 1.8);
-      window.HiveSystems?.vfx?.burst(playerCreature.x, playerCreature.z, 0x9d4edd, 24, 0.12, 1.2);
+      window.HiveSystems?.vfx?.burst(playerCreature.x, playerCreature.z, 0x4c1d95, 24, 0.12, 1.2);
       window.HiveSystems?.vfx?.ring(playerCreature.x, playerCreature.z, 0x39ff14, 3.8);
       window.HiveSystems?.vfx?.transformation();
       rendererEngine.addScreenShake?.(0.35);
+      rendererEngine.triggerScreenFlash?.('#39ff14', 0.25);
+      rendererEngine.triggerCameraFovPunch?.(7.0);
 
       if (window.HiveModelFactory?.createDiscardedExuvia) {
         const exuvia = window.HiveModelFactory.createDiscardedExuvia();
@@ -29178,16 +36987,24 @@
       const adultProfile = playerCreature.getAdultProfile();
       appendSensorLog(`[RÉFLEXE ADN 1:1] Métamorphose achevée selon le génome de l'hôte : émergence d'un ${adultProfile.label}.`, 'bio');
       appendSensorLog('[MUE ROMULUS] La chrysalide se déchire le long de la suture centrale. Le prédateur adulte émerge des fluides amniotiques en laissant son exuvie vide.', 'bio');
+      window.HiveSystems?.narrative?.('M.U.T.H.U.R. 6000 // ALERTE BIO', `Rupture de la chrysalide ! Spécimen adulte de phénotype ${adultProfile.label} détecté en liberté dans MNEMOSYNE.`, 4800);
       if (window.gameInstance) window.gameInstance.advanceStage(this);
     }
     handleKeyDown(key) {
+      if (key === 'i') {
+        visionSystem.toggleThermal();
+        return;
+      }
       if (key === 'c') {
+        // Wave 28 : Bloquer l'accès aux conduits pendant la gestation interne, l'éruption ou la chrysalide
+        if (this.step !== 'HUNT_FAUNA') return;
         const closestVent = stationMap?.findClosestVent?.(playerCreature.x, playerCreature.z);
         if (closestVent) {
+          const ventObj = closestVent.vent || closestVent;
           if (playerCreature.isInVent) {
-            playerCreature.exitVent(closestVent.vent);
+            playerCreature.exitVent(ventObj);
           } else if (closestVent.distance <= 4.8) {
-            playerCreature.enterVent(closestVent.vent);
+            playerCreature.enterVent(ventObj);
           } else {
             showToast(`Conduit trop éloigné (${Math.round(closestVent.distance)}m) pour infiltration [C].`);
           }
@@ -29195,9 +37012,14 @@
         return;
       }
       if (key !== ' ') return;
-      if (this.step === 'READY_TO_BURST') this.perforateSternum();
-      else if (this.step === 'HUNT_FAUNA') this.attackNearbyRodent();
-      else if (this.step === 'CHRYSALIS' && this.chrysalisTimer >= 100) this.emergeAdultForm();
+      if (this.step === 'READY_TO_BURST') this.pumpSternumPressure();
+      else if (this.step === 'HUNT_FAUNA') {
+        if (this.biomassHunted >= 3) {
+          document.getElementById('btn-start-chrysalis')?.click();
+        } else {
+          this.attackNearbyRodent();
+        }
+      } else if (this.step === 'CHRYSALIS' && this.chrysalisTimer >= 100) this.emergeAdultForm();
     }
     log(message) { appendSensorLog(message, 'bio'); }
     getCameraTarget() {
@@ -29224,11 +37046,55 @@
         if (ration.mesh) rendererEngine.removeObject(ration.mesh);
       }
       this.rations = [];
+      if (this.chrysalisRingMesh) {
+        rendererEngine.removeObject(this.chrysalisRingMesh);
+        this.chrysalisRingMesh = null;
+      }
     }
+
+    spawnInvestigator() {
+      if (!window.gameInstance || this.investigator) return;
+      const prefX = playerCreature.x > 0 ? playerCreature.x - 14 : playerCreature.x + 14;
+      const prefZ = playerCreature.z > 0 ? playerCreature.z - 12 : playerCreature.z + 12;
+      const techPos = this.findRodentSpawn(prefX, prefZ, 20);
+      const medPos = this.findRodentSpawn(techPos.x + 3.2, techPos.z - 2.4, 21);
+      const tech = new HumanAI(340, 'scientist', techPos.x, techPos.z, 'Technicien de garde Brett');
+      tech.hp = tech.maxHp = 60;
+      tech.hostEligibility = 'viable';
+      tech.patrolOrigin = { x: techPos.x, z: techPos.z };
+      tech.createMesh();
+      tech.lureTowards(playerCreature.x, playerCreature.z);
+      const med = new HumanAI(341, 'civilian_medic', medPos.x, medPos.z, 'Médecin MedBay Dr Clara Solis');
+      med.hp = med.maxHp = 65;
+      med.hostEligibility = 'viable';
+      med.patrolOrigin = { x: medPos.x, z: medPos.z };
+      med.createMesh();
+      this.investigator = tech;
+      window.gameInstance.humans.push(tech, med);
+      audioManager.playRadioChatter?.();
+      showToast('INTRUSION AUDITIVE : Un technicien s\'approche du laboratoire médical !');
+      appendSensorLog('[ÉCOUTEURS] Pas précipités dans le couloir d\'accès. Un membre d\'équipage investigue les bruits.', 'bio');
+      const hostName = this.infectedHost?.name || 'Sujet de quarantaine';
+      const brettLine = this.infectedHost?.type === 'labhound'
+        ? `Le collier biométrique de ${hostName} vient de passer à zéro... Hé, qu'est-ce que c'est que cette flaque ?! Mon dieu...`
+        : `${hostName} ? Votre transpondeur clignote en anomalie... Hé, qu'est-ce que c'est que cette flaque ?! Mon dieu...`;
+      window.HiveSystems?.narrative('TECHNICIEN BRETT', brettLine);
+    }
+
     update(deltaSeconds = 1 / 60) {
       const safeDelta = Math.max(0, deltaSeconds);
       this.biteCooldown = Math.max(0, this.biteCooldown - safeDelta);
       this.huntRepathCooldown = Math.max(0, this.huntRepathCooldown - safeDelta);
+
+      if (this.step === 'HUNT_FAUNA') {
+        if (this.investigationTimer > 0) {
+          this.investigationTimer -= safeDelta;
+          if (this.investigationTimer <= 0 && !this.investigatorSpawned) {
+            this.investigatorSpawned = true;
+            this.spawnInvestigator();
+          }
+        }
+      }
 
       if (this.step === 'HUNT_FAUNA' && this.huntedRodentTarget && !this.biteTarget) {
         const target = this.huntedRodentTarget;
@@ -29256,15 +37122,32 @@
           }
         }
         this.gestationProgress = Math.min(100, this.gestationProgress + safeDelta * 12.5);
+        if (this.gestationProgress >= 60) {
+          this.earlyHeartbeatTimer = (this.earlyHeartbeatTimer || 0) - safeDelta;
+          if (this.earlyHeartbeatTimer <= 0) {
+            this.earlyHeartbeatTimer = 1.05;
+            audioManager.playInternalHeartbeat?.();
+            rendererEngine.addScreenShake?.(0.08, 0.12);
+          }
+        }
         const displayedPercent = Math.min(100, Math.floor(this.gestationProgress));
         if (displayedPercent !== this.lastDisplayedPercent) {
           this.lastDisplayedPercent = displayedPercent;
           const progressButton = document.querySelector('#action-buttons-container .act-btn');
-          if (progressButton) progressButton.textContent = `GESTATION INTERNE — ${displayedPercent}%`;
+          if (progressButton) {
+            const progLabel = progressButton.querySelector('.act-btn-label') || progressButton.querySelector('span:not(.action-sq-icon):not(.key-badge)');
+            const progText = `GESTATION INTERNE — ${displayedPercent}%`;
+            if (progLabel) progLabel.textContent = progText;
+            else progressButton.textContent = progText;
+          }
           setHudBar('sec', 'GESTATION INTERNE', this.gestationProgress);
         }
         if (this.gestationProgress >= 100) {
           this.step = 'READY_TO_BURST';
+          this.sternumPressure = 10;
+          this.sternumCreak70Played = false;
+          this.sternumCreak90Played = false;
+          this.hostHeartbeatTimer = 0.2;
           if (this.infectedHost) {
             this.infectedHost.isRestrained = true;
             this.thoracicView.activate(this.infectedHost.x, this.infectedHost.z);
@@ -29275,11 +37158,19 @@
           if (internalCamera) rendererEngine.snapCinematicCamera(internalCamera);
           this.setInternalViewUI(true);
           audioManager.playSternumPressure?.();
-          window.HiveSystems?.updateObjective(3, 1, 'Perforer le sternum depuis la vue intra-thoracique.');
+          audioManager.playHostHeartbeatArrhythmia?.(1.0, 1.0);
+          window.HiveSystems?.updateObjective(3, 1, 'Perforer le sternum depuis la vue intra-thoracique [ESPACE].');
           this.updateHUD();
         }
       } else if (this.step === 'READY_TO_BURST') {
         this.thoracicView.update(safeDelta);
+        this.hostHeartbeatTimer = (this.hostHeartbeatTimer || 0) - safeDelta;
+        if (this.hostHeartbeatTimer <= 0) {
+          const rate = 1.0 + ((this.sternumPressure || 10) / 100) * 1.5;
+          const interval = Math.max(0.38, 1.25 / rate);
+          this.hostHeartbeatTimer = interval;
+          audioManager.playHostHeartbeatArrhythmia?.(rate, 0.8 + ((this.sternumPressure || 10) / 100) * 0.8);
+        }
       } else if (this.step === 'BURST_SEQUENCE') {
         this.burstTimer += safeDelta;
         const progress = Math.min(1, this.burstTimer / 1.25);
@@ -29294,6 +37185,20 @@
         if (progress >= 1) this.finishBurstSequence();
       } else if (this.step === 'CHRYSALIS' && this.chrysalisTimer < 100) {
         this.chrysalisTimer = Math.min(100, this.chrysalisTimer + safeDelta * 25);
+        if (!this.chrysalisRingMesh && typeof THREE !== 'undefined' && rendererEngine.scene) {
+          this.chrysalisRingMesh = new THREE.Mesh(
+            new THREE.RingGeometry(0.9, 1.35, 32),
+            new THREE.MeshBasicMaterial({ color: 0x4c1d95, transparent: true, opacity: 0.78, side: THREE.DoubleSide })
+          );
+          this.chrysalisRingMesh.rotation.x = -Math.PI / 2;
+          this.chrysalisRingMesh.position.set(playerCreature.x, 0.08, playerCreature.z);
+          rendererEngine.scene.add(this.chrysalisRingMesh);
+        }
+        if (this.chrysalisRingMesh) {
+          const s = 0.65 + (this.chrysalisTimer / 100) * 1.15;
+          this.chrysalisRingMesh.scale.set(s, s, 1);
+          this.chrysalisRingMesh.material.opacity = 0.45 + (this.chrysalisTimer / 100) * 0.45;
+        }
         const displayedPercent = this.chrysalisTimer >= 100 ? 100 : Math.min(99, Math.floor(this.chrysalisTimer));
         if (displayedPercent !== this.lastDisplayedPercent) {
           this.lastDisplayedPercent = displayedPercent;
@@ -29301,16 +37206,19 @@
           if (emergeButton) {
             const isMature = this.chrysalisTimer >= 100;
             const adultLabel = playerCreature.getAdultProfile().label;
-            emergeButton.textContent = isMature
+            const emergeTxt = isMature
               ? `ÉMERGER EN ${adultLabel} ADULTE [ESPACE]`
               : `MATURATION ${adultLabel}... (${displayedPercent}%)`;
+            const emergeSpan = emergeButton.querySelector('.act-btn-label') || emergeButton.querySelector('span:not(.action-sq-icon):not(.key-badge)');
+            if (emergeSpan) emergeSpan.textContent = emergeTxt;
+            else emergeButton.textContent = emergeTxt;
             emergeButton.disabled = !isMature;
             if (isMature) emergeButton.onclick = () => this.emergeAdultForm();
           }
           setHudBar('sec', 'MATURATION', this.chrysalisTimer);
           if (displayedPercent > 0 && displayedPercent % 25 === 0) {
             audioManager.playCocoonPulse?.(playerCreature.x, playerCreature.z);
-            window.HiveSystems?.vfx?.ring(playerCreature.x, playerCreature.z, 0xa855f7, 2.7);
+            window.HiveSystems?.vfx?.ring(playerCreature.x, playerCreature.z, 0x4c1d95, 2.7);
           }
         }
       }
@@ -29339,28 +37247,21 @@
 
       if (window.gameInstance) {
         window.gameInstance.clearHumans();
-        const enemies = [
-          new HumanAI(98, 'smartgunner', -14, -12, 'Artilleuse Lena Ortiz'),
-          new HumanAI(97, 'incinerator', 24, -2, 'Opérateur thermique Juno Pike'),
+        // Échelonnement narratif cohérent (Spawn progressif par vagues tactiques)
+        // Patrouille initiale restreinte : le secteur n'est pas encore en état de siège total
+        const initialOccupants = [
           new HumanAI(96, 'guard', -30, 18, 'Agent Arden Cole'),
           new HumanAI(95, 'synthetic', 28, 25, 'Synthétique de sécurité Rook-7'),
-          new HumanAI(94, 'labhound', 36, -22, 'Animal de service Q-4'),
-          new HumanAI(93, 'weyland_security_taser', 12, -26, 'Garde Taser Weyland-Yutani Briggs'),
-          new HumanAI(92, 'powerloader', -45, 35, 'Chef de pont Jansen - Caterpillar P-5000 Power Loader'),
-          new HumanAI(91, 'weyland_commando_mk2', -35, -20, 'Commando Lourd Weyland-Yutani Vance - Armure MK-II & XM99'),
-          new HumanAI(90, 'weyland_steel_team_synth', -40, 40, 'Synthétique Steel Team T-01 - Lame Plasma & Concussion'),
-          new HumanAI(89, 'weyland_steel_team_synth', 38, -32, 'Synthétique Steel Team T-02 - Lame Plasma & Concussion'),
-          new HumanAI(88, 'weyland_cyber_hound', -22, -30, 'Molosse Cybernétique Weyland-Yutani Cerberus-1'),
           new HumanAI(87, 'uscm_hazmat_tech', -18, 15, 'Technicien Hazmat USCM Perez - Mousse Ignifuge & Neutralisante'),
-          new HumanAI(86, 'weyland_drone_operator', 16, -10, 'Opérateur Drones Weyland Giger - Scan Sonar Skimmer & EMP'),
-          new HumanAI(85, 'uscm_sniper', 35, 25, 'Tireur d\'Élite USCM Dietrich - Fusil Sniper M42A Laser'),
-          new HumanAI(84, 'weyland_containment_squad', -25, -15, 'Commando Confinement Miller - Filets Cryogéniques Weyland'),
-          new HumanAI(83, 'uscm_heavy_flamer', -10, 20, 'Sergent-Chef Ferro - Heavy Flamer M240A1'),
-          new HumanAI(82, 'uscm_combat_engineer', -6, 16, 'Caporal-Chef Vance - Ingénieur de Combat USCM')
+          new HumanAI(94, 'labhound', 36, -22, 'Animal de service Q-4'),
+          new HumanAI(101, 'working_joe', 10, 28, 'Automate Seegson Working Joe #412'),
+          new HumanAI(102, 'weyland_director_officer', -12, -24, 'Représentant Exécutif C. Burke-IRISE')
         ];
-        enemies[4].hp = enemies[4].maxHp = 80;
-        enemies.forEach((enemy) => enemy.createMesh());
-        window.gameInstance.humans.push(...enemies);
+        initialOccupants[3].hp = initialOccupants[3].maxHp = 80;
+        initialOccupants.forEach((occupant) => occupant.createMesh());
+        window.gameInstance.humans.push(...initialOccupants);
+        this.spawnedWaves = { wave1Security: false, wave2USCM: false, wave3HeavyPurge: false };
+        this.waveTimer = 0;
       }
 
       this.updateHUD();
@@ -29385,13 +37286,16 @@
       const casteActions = {
         drone: { jaw: 'MÂCHOIRE INTERNE', tail: 'FRAPPE DE QUEUE' },
         runner: { jaw: 'MORSURE À L’ÉLAN', tail: 'FOUET DE QUEUE' },
+        prowler: { jaw: 'EMBUSCADE FURTIVE', tail: 'LACÉRATION CAUDALE' },
         warrior: { jaw: 'BRISE-BLINDAGE', tail: 'BALAYAGE LOURD' },
+        palatine: { jaw: 'MÂCHOIRE PALATINE', tail: 'FRAPPE ROYALE' },
+        offspring: { jaw: 'SIPHON MÉTABOLIQUE Z-01', tail: 'BROYAGE HYBRIDE' },
         deacon: { jaw: 'MÂCHOIRE PRÉMAXILLAIRE', tail: 'COUP DE FOUET' },
-        deacon_adult: { jaw: 'SUCCION ARCHON PRÉMAXILLAIRE', tail: 'SECTION SPINAIL AU FOUET' },
+        deacon_adult: { jaw: 'SUCCION ARCHON PRÉMAXILLAIRE', tail: 'SECTION SPINALE AU FOUET' },
         alpha: { jaw: 'BROYAGE DE CRÂNE', tail: 'FOUET BIFIDE SUPERSONIQUE' },
         spitter: { jaw: 'MORSURE CAUSTIQUE', tail: 'FOUET GLANDULAIRE' },
         crusher: { jaw: 'BROYAGE FRONTAL', tail: 'MASSUE CERVICALE' },
-        boiler: { jaw: 'MORSURE DÉCHELONNÉE', tail: 'PULVÉRISATION ACIDE' },
+        boiler: { jaw: 'MORSURE CAUSTIQUE', tail: 'PULVÉRISATION ACIDE' },
         carrier: { jaw: 'MORSURE MATRICIELLE', tail: 'PINCE CAUDALE' },
         newborn: { jaw: 'ÉTREINTE BROYEUSE', tail: 'FRAPPE BRACHIALE' },
         raven: { jaw: 'CHARGE SISMIQUE', tail: 'MASSUE CAUDALE HÉRISSÉE' },
@@ -29402,7 +37306,25 @@
         deaconess: { jaw: 'TRIPLE MÂCHOIRE PRIMITIVE', tail: 'DARD ROYAL OSSEUX' },
         red_drone: { jaw: 'FRÉNÉSIE DE GRIFFAGE DOUBLE', tail: 'FOUET TRANCHANT CRAMOISI' },
         flying_drone: { jaw: 'PIQUÉ AÉRIEN PLONGEANT', tail: 'TRANSFIXION CAUDALE SUSPENDUE' },
-        snake_drone: { jaw: 'MORSURE CONSTRICTIVE OPHIDIENNE', tail: 'SECTION CAUDALE EN ÉPINGLE' }
+        snake_drone: { jaw: 'MORSURE CONSTRICTIVE OPHIDIENNE', tail: 'SECTION CAUDALE EN ÉPINGLE' },
+        ravager: { jaw: 'FAUCHAGE AUX LAMES BRACHIALES', tail: 'BALAYAGE ACÉRÉ' },
+        lurker: { jaw: 'BOND SILENCIEUX D’OMBRE', tail: 'PERFORATION FURTIVE' },
+        stalker: { jaw: 'EMBUSCADE DE TRAQUEUR', tail: 'DARD DE TRAQUE' },
+        burster: { jaw: 'PROJECTION ACIDE INSTABLE', tail: 'ÉCLAT CAUSTIQUE' },
+        empress: { jaw: 'DOMINANCE IMPÉRATRICE SUPRÊME', tail: 'BALAYAGE MATRIARCAL' },
+        matriarch_queen: { jaw: 'DOMINANCE DE MATRIARCHE', tail: 'FRAPPE ROYALE' },
+        praetorian: { jaw: 'RUGISSEMENT PRÉTORIEN', tail: 'LANCE ROYALE' },
+        predalien: { jaw: 'IMPLANTATION ORALE YAUTJA', tail: 'FOUET DE PRÉDATEUR' },
+        neomorph: { jaw: 'FRÉNÉSIE SANGUINE NÉOMORPHE', tail: 'LACÉRATION SPINALE' },
+        mantis_drone: { jaw: 'FAUCHAGE FALCIFORME', tail: 'ESTOC DE MANTE' },
+        bull_drone: { jaw: 'CHARGE CORNE TAUREAU', tail: 'COUP DE BÉLIER' },
+        gorilla_drone: { jaw: 'FRAPPE SISMIQUE QUADRUMANE', tail: 'PROJECTION LOURDE' },
+        boar_drone: { jaw: 'CHARGE SANGLIER', tail: 'DÉFENSE CAUDALE' },
+        scorpion_drone: { jaw: 'PIQÛRE DARD VENIMEUX', tail: 'AIGUILLON ARACHNOÏDE' },
+        cougar_drone: { jaw: 'BOND FÉLIN LACÉRANT', tail: 'FOUET AGILE' },
+        worker_drone: { jaw: 'PROJECTION DE RÉSINE', tail: 'ENTRAVE DE RUCHE' },
+        rhino_drone: { jaw: 'BÉLIER JUGGERNAUT RHINO', tail: 'CHOC DE CARAPACE' },
+        crab_drone: { jaw: 'BROYAGE AUX PINCES', tail: 'PINCE DORSALE' }
       };
       const actionLabels = casteActions[profile.key] || casteActions.drone;
       document.getElementById('stage-badge').textContent = `PHASE 4 : ${adultLabel} — CHASSE ET NURSERIE`;
@@ -29428,9 +37350,13 @@
         : `<strong>Prédateur ${adultLabel} :</strong><br><br>• ${profile.huntAction} consomme ${profile.huntCost} points de chasse.<br>• [Q] Escalade plafond / [E] Kidnapping vertical ou Éventration sternale.<br>• [C] Conduits d'aération.<br>• [Z] Posture basse / Camouflage mural de résine.<br>• [X] Crachat acide balistique / Détonation thermique Boiler.<br>• [R] Étreinte broyeuse Newborn / Charge sismique Raven.<br>• [T] Empalement ou Décapitation nette au dard de queue.<br>• [ESPACE] Griffes ou Pièges (Sas Décon, Grue Seegson, Réacteur, MUTHUR).`;
       const activeCaste = playerCreature.adultCaste || playerCreature.caste || 'drone';
       const actionsContainer = document.getElementById('action-buttons-container');
+      const iconPredation = '<svg class="btn-sq-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor"><path d="M4 16 L10 4 L16 16 M6 13 L14 13" stroke-width="1.6" stroke-linecap="round"/><circle cx="10" cy="9" r="1.5" fill="currentColor"/></svg>';
+      const iconStealth = '<svg class="btn-sq-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor"><path d="M2 10 C5 5 15 5 18 10 C15 15 5 15 2 10 Z" stroke-width="1.6"/><circle cx="10" cy="10" r="3" stroke-width="1.4"/></svg>';
+      const iconEnvironment = '<svg class="btn-sq-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor"><circle cx="10" cy="10" r="4" stroke-width="1.6"/><path d="M10 2 L10 5 M10 15 L10 18 M2 10 L5 10 M15 10 L18 10" stroke-width="1.6"/></svg>';
+      const iconAll = '<svg class="btn-sq-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor"><rect x="3" y="3" width="6" height="6" stroke-width="1.5"/><rect x="11" y="3" width="6" height="6" stroke-width="1.5"/><rect x="3" y="11" width="6" height="6" stroke-width="1.5"/><rect x="11" y="11" width="6" height="6" stroke-width="1.5"/></svg>';
       actionsContainer.innerHTML = `
         <div class="caste-selector-box" style="margin-bottom: 8px; padding: 6px; background: rgba(15,23,42,0.85); border: 1px solid #38bdf8; border-radius: 4px;">
-          <label for="select-adult-caste" style="font-size: 10px; color: #38bdf8; display: block; margin-bottom: 4px; letter-spacing: 1px;">MORPHOLOGIE XÉNOMORPHE (QA AUDIT #1) :</label>
+          <label for="select-adult-caste" style="font-size: 10px; color: #38bdf8; display: block; margin-bottom: 4px; letter-spacing: 1px;">PHÉNOTYPE XÉNOMORPHE ACTIF :</label>
           <select id="select-adult-caste" style="width: 100%; background: #020617; color: #39ff14; border: 1px solid #22c55e; padding: 4px 6px; font-family: var(--font-hud); font-size: 11px;">
             <option value="drone" ${activeCaste === 'drone' ? 'selected' : ''}>Drone (Alien 1979 / Isolation)</option>
             <option value="warrior" ${activeCaste === 'warrior' ? 'selected' : ''}>Guerrier (Aliens 1986)</option>
@@ -29464,6 +37390,15 @@
             <option value="worker_drone" ${activeCaste === 'worker_drone' ? 'selected' : ''}>Ouvrière de Ruche Oviducte (Genocide / AvP)</option>
             <option value="rhino_drone" ${activeCaste === 'rhino_drone' ? 'selected' : ''}>Rhino / Juggernaut Alien de Charon (Kenner 1992 / Genocide)</option>
             <option value="crab_drone" ${activeCaste === 'crab_drone' ? 'selected' : ''}>Killer Crab Alien de Charon (Kenner 1992 / Dark Horse)</option>
+            <option value="prowler" ${activeCaste === 'prowler' ? 'selected' : ''}>Prowler — Traqueur d'Embuscade (Fireteam Elite)</option>
+            <option value="palatine" ${activeCaste === 'palatine' ? 'selected' : ''}>Palatine — Garde Royale Élite (Dark Descent)</option>
+            <option value="offspring" ${activeCaste === 'offspring' ? 'selected' : ''}>Offspring — Hybride Z-01 (Alien: Romulus)</option>
+            <option value="ravager" ${activeCaste === 'ravager' ? 'selected' : ''}>Ravager — Faucheur à Lames Brachiales (AvP Extinction)</option>
+            <option value="lurker" ${activeCaste === 'lurker' ? 'selected' : ''}>Lurker — Rôdeur Silencieux (Colonial Marines)</option>
+            <option value="stalker" ${activeCaste === 'stalker' ? 'selected' : ''}>Stalker — Traqueur Furtif d'Ombre (AvP / Dark Descent)</option>
+            <option value="burster" ${activeCaste === 'burster' ? 'selected' : ''}>Burster — Sapeur Caustique (Fireteam Elite)</option>
+            <option value="empress" ${activeCaste === 'empress' ? 'selected' : ''}>Impératrice — Reine Mère Suprême (5.8m)</option>
+            <option value="matriarch_queen" ${activeCaste === 'matriarch_queen' ? 'selected' : ''}>Matriarche Souveraine de la Ruche</option>
           </select>
         </div>
         <!-- Audit QA #21 & #26 : Badges de raccourcis visuels & Indicateurs de Cooldown dynamiques -->
@@ -29505,10 +37440,10 @@
           }
         </style>
         <div class="hud-action-tabs" style="display: flex; gap: 4px; margin-bottom: 8px;">
-          <button type="button" class="hud-tab-btn" data-tab="all" style="flex: 1; font-size: 10px; padding: 4px; background: #1e293b; border: 1px solid #38bdf8; color: #e2e8f0; cursor: pointer; border-radius: 3px;">[TOUT]</button>
-          <button type="button" class="hud-tab-btn" data-tab="predation" style="flex: 1; font-size: 10px; padding: 4px; background: #020617; border: 1px solid #334155; color: #ef4444; cursor: pointer; border-radius: 3px;">[PRÉDATION]</button>
-          <button type="button" class="hud-tab-btn" data-tab="environment" style="flex: 1; font-size: 10px; padding: 4px; background: #020617; border: 1px solid #334155; color: #06b6d4; cursor: pointer; border-radius: 3px;">[ENVIRONNEMENT]</button>
-          <button type="button" class="hud-tab-btn" data-tab="stealth" style="flex: 1; font-size: 10px; padding: 4px; background: #020617; border: 1px solid #334155; color: #22c55e; cursor: pointer; border-radius: 3px;">[TACTIQUE & STEALTH]</button>
+          <button type="button" class="hud-tab-btn" data-tab="all" style="flex: 1; font-size: 10px; padding: 4px; background: #1e293b; border: 1px solid #38bdf8; color: #e2e8f0; cursor: pointer; border-radius: 3px;">${iconAll} [TOUT]</button>
+          <button type="button" class="hud-tab-btn" data-tab="predation" style="flex: 1; font-size: 10px; padding: 4px; background: #020617; border: 1px solid #334155; color: #ef4444; cursor: pointer; border-radius: 3px;">${iconPredation} [PRÉDATION]</button>
+          <button type="button" class="hud-tab-btn" data-tab="environment" style="flex: 1; font-size: 10px; padding: 4px; background: #020617; border: 1px solid #334155; color: #06b6d4; cursor: pointer; border-radius: 3px;">${iconEnvironment} [ENVIRONNEMENT]</button>
+          <button type="button" class="hud-tab-btn" data-tab="stealth" style="flex: 1; font-size: 10px; padding: 4px; background: #020617; border: 1px solid #334155; color: #22c55e; cursor: pointer; border-radius: 3px;">${iconStealth} [TACTIQUE & STEALTH]</button>
         </div>
         <button type="button" id="btn-drone-ambush" class="act-btn" data-tab-cat="predation"><span class="key-badge">1/E</span>${profile.huntAction}</button>
         <button type="button" id="btn-inner-jaw" class="act-btn" data-tab-cat="predation"><span class="key-badge">2/R</span>${actionLabels.jaw}</button>
@@ -29525,7 +37460,7 @@
         <button type="button" id="btn-tail-decapitation" class="act-btn" data-tab-cat="predation" style="border-color: #ef4444; background: rgba(239,68,68,0.22);"><span class="key-badge">T</span>DÉCAPITATION AU DARD</button>
         <button type="button" id="btn-deacon-archon" class="act-btn" data-tab-cat="predation" data-caste-only="deacon_adult" style="border-color: #38bdf8; background: rgba(56,189,248,0.22); display: ${activeCaste === 'deacon_adult' ? 'inline-block' : 'none'};"><span class="key-badge">R</span>SUCCION BIOMASSE ARCHON</button>
         <button type="button" id="btn-deaconess-roar" class="act-btn" data-tab-cat="predation" data-caste-only="deaconess" style="border-color: #1e3a8a; background: rgba(30,58,138,0.28); display: ${activeCaste === 'deaconess' ? 'inline-block' : 'none'};"><span class="key-badge">R</span>HURLEMENT INFRASONIQUE PRIMITIF</button>
-        <button type="button" id="btn-spinal-whip" class="act-btn" data-tab-cat="predation" style="border-color: #ef4444; background: rgba(239,68,68,0.22);"><span class="key-badge">T</span>SECTION SPINAIL AU FOUET</button>
+        <button type="button" id="btn-spinal-whip" class="act-btn" data-tab-cat="predation" style="border-color: #ef4444; background: rgba(239,68,68,0.22);"><span class="key-badge">T</span>SECTION SPINALE AU FOUET</button>
         <button type="button" id="btn-predalien-implant" class="act-btn" data-tab-cat="predation" data-caste-only="predalien" style="border-color: #f59e0b; background: rgba(245,158,11,0.22); display: ${activeCaste === 'predalien' ? 'inline-block' : 'none'};"><span class="key-badge">G/R</span>IMPLANTATION ORALE DIRECTE</button>
         <button type="button" id="btn-abomination-crush" class="act-btn" data-tab-cat="predation" data-caste-only="abomination" style="border-color: #f1f5f9; background: rgba(241,245,249,0.25); display: ${activeCaste === 'abomination' ? 'inline-block' : 'none'};"><span class="key-badge">R</span>BROYAGE STERNAL & PROJECTION</button>
         <button type="button" id="btn-belugamorph-frenzy" class="act-btn" data-tab-cat="predation" data-caste-only="belugamorph" style="border-color: #f8fafc; background: rgba(248,250,252,0.25); display: ${activeCaste === 'belugamorph' ? 'inline-block' : 'none'};"><span class="key-badge">R</span>MORSURES VORACES BELUGAMORPH</button>
@@ -29541,13 +37476,15 @@
         <button type="button" id="btn-drone-prowl" class="act-btn" data-tab-cat="stealth"><span class="key-badge">Z</span>POSTURE BASSE TRAQUE</button>
         <button type="button" id="btn-wall-mimicry" class="act-btn" data-tab-cat="stealth" style="border-color: #22c55e; background: rgba(34,197,94,0.18);"><span class="key-badge">Z</span>CAMOUFLAGE MURAL DE RÉSINE</button>
         <button type="button" id="btn-crusher-charge" class="act-btn" data-tab-cat="predation" data-caste-only="crusher" style="border-color: #f97316; background: rgba(249,115,22,0.22); display: ${activeCaste === 'crusher' ? 'inline-block' : 'none'};"><span class="key-badge">R</span>CHARGE BÉLIER CRUSHER</button>
-        <button type="button" id="btn-hive-submission" class="act-btn" data-tab-cat="predation" style="border-color: #a855f7; background: rgba(168,85,247,0.22); display: ${['alpha', 'queen', 'praetorian'].includes(activeCaste) ? 'inline-block' : 'none'};"><span class="key-badge">H</span>ONDE DE SOUMISSION DE RUCHE</button>
+        <button type="button" id="btn-hive-submission" class="act-btn" data-tab-cat="predation" style="border-color: #a855f7; background: rgba(168,85,247,0.22); display: ${['alpha', 'queen', 'praetorian', 'palatine', 'empress', 'matriarch_queen'].includes(activeCaste) ? 'inline-block' : 'none'};"><span class="key-badge">H</span>ONDE DE SOUMISSION DE RUCHE</button>
+        <button type="button" id="btn-prowler-ambush" class="act-btn" data-tab-cat="predation" data-caste-only="prowler" style="border-color: #c084fc; background: rgba(192,132,252,0.25); display: ${activeCaste === 'prowler' ? 'inline-block' : 'none'};"><span class="key-badge">R</span>EMBUSCADE FURTIVE PROWLER</button>
+        <button type="button" id="btn-offspring-siphon" class="act-btn" data-tab-cat="predation" data-caste-only="offspring" style="border-color: #a855f7; background: rgba(168,85,247,0.28); display: ${activeCaste === 'offspring' ? 'inline-block' : 'none'};"><span class="key-badge">R</span>SIPHON MÉTABOLIQUE Z-01</button>
         <button type="button" id="btn-drone-prowl-leap" class="act-btn" data-tab-cat="predation" style="border-color: #39ff14; background: rgba(57,255,20,0.18);"><span class="key-badge">K</span>BOND DE TRAQUE</button>
         <button type="button" id="btn-drone-vent" class="act-btn" data-tab-cat="stealth"><span class="key-badge">C</span>CONDUITS D'AÉRATION</button>
         <button type="button" id="btn-sabotage-power" class="act-btn" data-tab-cat="environment" style="border-color: #eab308; background: rgba(234,179,8,0.18);"><span class="key-badge">B</span>COUPER LE COURANT</button>
         <button type="button" id="btn-acoustic-decoy" class="act-btn" data-tab-cat="stealth" style="border-color: #38bdf8; background: rgba(56,189,248,0.22);"><span class="key-badge">N</span>ÉCHO RADAR FANTÔME</button>
         <button type="button" id="btn-neomorph-frenzy" class="act-btn" data-tab-cat="predation" data-caste-only="neomorph" style="border-color: #f1f5f9; background: rgba(241,245,249,0.25); display: ${activeCaste === 'neomorph' ? 'inline-block' : 'none'};"><span class="key-badge">B</span>FRINGALE FRÉNÉTIQUE</button>
-        <button type="button" id="btn-praetorian-roar" class="act-btn" data-tab-cat="predation" data-caste-only="praetorian" style="border-color: #c084fc; background: rgba(192,132,252,0.25); display: ${activeCaste === 'praetorian' ? 'inline-block' : 'none'};"><span class="key-badge">R</span>RUGISSEMENT BÉLIER</button>
+        <button type="button" id="btn-praetorian-roar" class="act-btn" data-tab-cat="predation" style="border-color: #c084fc; background: rgba(192,132,252,0.25); display: ${['praetorian', 'palatine'].includes(activeCaste) ? 'inline-block' : 'none'};"><span class="key-badge">R</span>RUGISSEMENT BÉLIER</button>
         <button type="button" id="btn-alpha-psychic" class="act-btn" data-tab-cat="predation" style="border-color: #dc2626; background: rgba(220,38,38,0.25);"><span class="key-badge">T</span>IMPULSION PSYCHIQUE ALPHA</button>
         <button type="button" id="btn-supersonic-tail" class="act-btn" data-tab-cat="predation" style="border-color: #ef4444; background: rgba(239,68,68,0.22);"><span class="key-badge">Y</span>FOUET BIFIDE SUPERSONIQUE</button>
         <button type="button" id="btn-spawn-swarmers" class="act-btn" data-tab-cat="predation" style="border-color: #090d16; background: rgba(15,23,42,0.45);"><span class="key-badge">U</span>NUÉE DE SWARMERS</button>
@@ -29596,14 +37533,27 @@
         <button type="button" id="btn-resin-meld" class="act-btn" data-tab-cat="stealth" style="border-color: #22c55e; background: rgba(34,197,94,0.25); display: ${playerCreature.isProwling || playerCreature.isCeilingProwling ? 'inline-block' : 'none'};"><span class="key-badge">Z</span>FUSION CAMOUFLAGE PAROI DE RÉSINE</button>
         <button type="button" id="btn-launch-magcart" class="act-btn" data-tab-cat="environment" style="border-color: #eab308; background: rgba(234,179,8,0.22);"><span class="key-badge">K</span>PROPULSION WAGONNET TRANSIT MAG-LEV</button>
         <button type="button" id="btn-trigger-halon" class="act-btn" data-tab-cat="environment" style="border-color: #ef4444; background: rgba(239,68,68,0.22);"><span class="key-badge">K</span>PURGE EXTINCTEUR GAZ HALON 1301</button>
-        <button type="button" id="btn-found-queen-hive" class="act-btn" data-tab-cat="stealth" style="border-color: #9d4edd; background: rgba(157,78,221,0.22);">ÉTABLIR LA NURSERIE ROYALE</button>
+        <button type="button" id="btn-found-queen-hive" class="act-btn" data-tab-cat="stealth" style="border-color: #9d4edd; background: rgba(157,78,221,0.22);"><span class="act-btn-label">ÉTABLIR LA NURSERIE ROYALE</span></button>
       `;
+
+      // Injection dynamique des icônes vectorielles .btn-sq-icon sur chaque bouton d'action selon sa catégorie
+      actionsContainer.querySelectorAll('.act-btn').forEach((btn) => {
+        if (!btn.querySelector('.btn-sq-icon')) {
+          const cat = btn.getAttribute('data-tab-cat');
+          const iconHtml = cat === 'predation' ? iconPredation : (cat === 'stealth' ? iconStealth : iconEnvironment);
+          const badge = btn.querySelector('.key-badge');
+          if (badge) {
+            badge.insertAdjacentHTML('afterend', ` ${iconHtml} `);
+          } else {
+            btn.insertAdjacentHTML('afterbegin', `${iconHtml} `);
+          }
+        }
+      });
 
       const selectCaste = document.getElementById('select-adult-caste');
       if (selectCaste) {
         selectCaste.onchange = (e) => {
           playerCreature.setAdultCaste(e.target.value);
-          playerCreature.createMesh();
           this.updateHUD();
           showToast(`MORPHOLOGIE MODIFIÉE : ${playerCreature.getAdultProfile().label.toUpperCase()}`);
         };
@@ -29621,18 +37571,29 @@
       if (btnVentSnatch) {
         btnVentSnatch.onclick = () => {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 4.5);
-          if (target) playerCreature.executeVentSnatchAndDrag(target);
-          else showToast('Aucune cible à portée d\'aspiration sous conduit (4.5m).');
+          if (target) {
+            if (playerCreature.isInVent && Math.hypot(target.x - playerCreature.x, target.z - playerCreature.z) <= 4.2) {
+              playerCreature.executeCeilingVentDropAmbush(target);
+            } else {
+              playerCreature.executeVentSnatchAndDrag(target);
+            }
+          } else {
+            showToast('Aucune cible à portée d\'aspiration sous conduit (4.5m).');
+          }
         };
       }
 
       document.getElementById('btn-drone-ambush').onclick = () => this.executeAmbush();
-      document.getElementById('btn-inner-jaw').onclick = () => this.executeInnerJaw();
-      document.getElementById('btn-tail-impale').onclick = () => this.executeTailImpale();
+      document.getElementById('btn-inner-jaw').onclick = () => this.handleKeyDown('2');
+      document.getElementById('btn-tail-impale').onclick = () => this.handleKeyDown('3');
       document.getElementById('btn-claw-swipe').onclick = () => this.executeClawSwipe();
-      document.getElementById('btn-drone-hiss').onclick = () => this.executeTerrifyingHiss();
-      document.getElementById('btn-acid-spit').onclick = () => this.executeAcidSpit();
+      document.getElementById('btn-drone-hiss').onclick = () => this.handleKeyDown('h');
+      document.getElementById('btn-acid-spit').onclick = () => this.handleKeyDown('x');
       document.getElementById('btn-drone-ceiling').onclick = () => this.toggleCeilingProwl();
+      const btnProwlerAmbush = document.getElementById('btn-prowler-ambush');
+      if (btnProwlerAmbush) btnProwlerAmbush.onclick = () => playerCreature.executeProwlerAmbush();
+      const btnOffspringSiphon = document.getElementById('btn-offspring-siphon');
+      if (btnOffspringSiphon) btnOffspringSiphon.onclick = () => playerCreature.executeOffspringZ01Siphon();
       document.getElementById('btn-drone-prowl').onclick = () => playerCreature.toggleProwlStance();
       const btnWallMimic = document.getElementById('btn-wall-mimicry');
       if (btnWallMimic) btnWallMimic.onclick = () => playerCreature.toggleResinWallMimicry();
@@ -30078,11 +38039,13 @@
         };
       });
       filterActionButtons(this.activeActionTab || 'all');
+      enrichActionButtonsWithSquareIcons(actionsContainer);
     }
 
     executeAcidSpit() {
       if (!this.canUseAbility('acidSpit', 1100)) return;
-      const { human: target } = this.findClosestHuman((human) => !human.isCocooned && !human.isIncapacitated && Math.hypot(human.x - playerCreature.x, human.z - playerCreature.z) <= 15);
+      const spitRange = playerCreature.adultCaste === 'spitter' ? 22 : 15;
+      const { human: target } = this.findClosestHuman((human) => !human.isCocooned && !human.isIncapacitated && Math.hypot(human.x - playerCreature.x, human.z - playerCreature.z) <= spitRange);
       playerCreature.executeAcidSpit(target);
 
       // Chantier 84, 85, 88 : Le crachat acide balistique dissout câbles d'ascenseur, cuves cryo et attaches de creuset à distance
@@ -30108,6 +38071,8 @@
       // Chantiers 112, 113, 114, 115, 117, 118, 120 : Crachat acide balistique sur props Vague 12
       const distCryoPod = (stationMap.cryoStasisPods || []).find((cp) => !cp.isShattered && Math.hypot(cp.x - playerCreature.x, cp.z - playerCreature.z) <= 15);
       if (distCryoPod) stationMap.shatterCryoStasisPod(distCryoPod);
+      const distCryoPodOld = (stationMap.cryoPods || []).find((cp) => !cp.isBroken && Math.hypot(cp.x - playerCreature.x, cp.z - playerCreature.z) <= 15);
+      if (distCryoPodOld) stationMap.shatterCryoPod(distCryoPodOld, playerCreature);
       const distSpore = (stationMap.hivePheromoneSpores || []).find((sp) => !sp.isTriggered && Math.hypot(sp.x - playerCreature.x, sp.z - playerCreature.z) <= 15);
       if (distSpore) stationMap.triggerHivePheromoneSpore(distSpore);
       const distBarbed = (stationMap.barbedWireSpools || []).find((bw) => !bw.isCut && Math.hypot(bw.x - playerCreature.x, bw.z - playerCreature.z) <= 15);
@@ -30406,6 +38371,10 @@
       // Chantiers 301 à 310 : Crachat acide balistique sur props Vague 31
       const distWave31 = (stationMap.wave31Props || []).find((wp) => !wp.isTriggered && Math.hypot(wp.x - playerCreature.x, wp.z - playerCreature.z) <= 15);
       if (distWave31) stationMap.triggerWave31Prop(distWave31);
+
+      // Wave 27 : Crachat acide sur les véhicules stationnés (Cheyenne, Transit Seegson, P-5000, Daihotai, Weyland Loader, ÉCHO-12, Seegson Tug)
+      const distVehicle = (stationMap.stationedVehicles || []).find((v) => !v.isSabotaged && Math.hypot(v.x - playerCreature.x, v.z - playerCreature.z) <= 15);
+      if (distVehicle) stationMap.sabotageStationedVehicle(distVehicle);
 
       // Audit QA #83 : Dégradation Structurelle de la Résine Organique sous Impact Acide
       resinGrid.damageResinNodes?.(playerCreature.x, playerCreature.z, 14.0, 'acid');
@@ -31321,6 +39290,56 @@
         stationMap.triggerWave31Prop(nearWave31);
         return true;
       }
+      // Chantier 120 : Réservoir de Décontamination Sas Quarantaine KAPPA
+      if (stationMap.kappaQuarantineHub && !stationMap.kappaQuarantineHub.isPunctured) {
+        const hub = stationMap.kappaQuarantineHub;
+        if (Math.hypot(hub.x - playerCreature.x, hub.z - playerCreature.z) <= 5.5) {
+          stationMap.punctureQuarantineTank();
+          return true;
+        }
+      }
+      // Chantier 121 : Projecteur Industriel Orientable
+      const nearSearchlight = (stationMap.industrialSearchlights || []).find((s) => !s.isBroken && Math.hypot(s.x - playerCreature.x, s.z - playerCreature.z) <= 5.5);
+      if (nearSearchlight) {
+        stationMap.shatterSearchlight(nearSearchlight);
+        return true;
+      }
+      // Chantier 122 : Caisse de Munitions M41A Explosive
+      const nearAmmoCrate = (stationMap.m41aAmmoCrates || []).find((c) => !c.isDestroyed && Math.hypot(c.x - playerCreature.x, c.z - playerCreature.z) <= 5.5);
+      if (nearAmmoCrate) {
+        stationMap.detonateAmmoCrate(nearAmmoCrate);
+        return true;
+      }
+      // Chantier 123 : Cuve Transgénique Z-01 Auriga/Romulus
+      const nearTransgenicIncubator = (stationMap.transgenicIncubators || []).find((i) => !i.isRuptured && Math.hypot(i.x - playerCreature.x, i.z - playerCreature.z) <= 5.5);
+      if (nearTransgenicIncubator) {
+        stationMap.ruptureTransgenicIncubator(nearTransgenicIncubator);
+        return true;
+      }
+      // Chantier 125 : Buse de Décharge Cryogénique LN2
+      const nearMistVent = (stationMap.cryoCoolingMistVents || []).find((v) => !v.isPunctured && Math.hypot(v.x - playerCreature.x, v.z - playerCreature.z) <= 5.5);
+      if (nearMistVent) {
+        stationMap.punctureCryoMistVent(nearMistVent);
+        return true;
+      }
+      // Chantier 126 : Bobine Magnétique Mag-Lev
+      const nearMaglev = (stationMap.maglevCoilStations || []).find((s) => (!s.cooldown || s.cooldown <= 0) && Math.hypot(s.x - playerCreature.x, s.z - playerCreature.z) <= 5.5);
+      if (nearMaglev) {
+        stationMap.overchargeMaglevCoil(nearMaglev);
+        return true;
+      }
+      // Chantier 129 : Capsule de Survie Cryogénique EEV Type 37
+      const nearEEV = (stationMap.eevEscapePods || []).find((p) => !p.isSabotaged && !p.isEjected && Math.hypot(p.x - playerCreature.x, p.z - playerCreature.z) <= 5.5);
+      if (nearEEV) {
+        stationMap.sabotageEEVPod(nearEEV);
+        return true;
+      }
+      // Wave 27 : Véhicules du lore stationnés (Cheyenne, Transit Seegson, P-5000, Daihotai, Weyland Loader, ÉCHO-12, Seegson Tug)
+      const nearVehicle = (stationMap.stationedVehicles || []).find((v) => !v.isSabotaged && Math.hypot(v.x - playerCreature.x, v.z - playerCreature.z) <= 6.5);
+      if (nearVehicle) {
+        stationMap.sabotageStationedVehicle(nearVehicle);
+        return true;
+      }
       showToast('Aucun piège environnemental (cuve LN2, creuset, câble, sas décon, grue, réacteur, MUTHUR, vapeur, barricade, Medibot, Zero-G, caisson cryo, spore, barbelé, boîte noire, générateur aux, désignateur, verrou orbital, chariot élévateur, sprinkler, trémie toxique, mortier M40, sas Narcissus, blindé M577, condensation eau, défibrillateur 5000V, purge C-30, caméra thermique, pupitre réacteur, coolant sub-zero, sniper M42A, trappe sol, volets anti-souffle, alcôve Seegson, leurre holo, purge atmo, sadar, huile hydraulique, laser decon, conteneur 10t, râtelier zx76, halon, radio uscm, extincteur co2, incinérateur fiorina, bras eva, mine claymore, fréon glacial, bio-scan muthur, rideau eau, sas étanches weyland, turbine géothermique, tourelle m24, gel cryo ln2, synthétique working joe, smoke m94, cryo purge c44, station fusion, collecteur huile, télémétrie muthur, berceau ovipositeur, fumigène ir m47, cryo-flow c50, tokamak hyperdyne, argon manifold, épurateur muthur, sarcophage ingénieur, brouilleur m56, cryo c60, arc-furnace weyland, torche éthylène, casai seegson, bio-stasis pathogène noir, transit mag-lev, halon 1301, mine claymore m20, échangeur ap14, camouflage résine, sevastopol jack, charge 15kv working joe, sas bio-alpha, réacteur nostromo, vapeur géothermique, éjection pyrotechnique, plomb fiorina, gondole sevastopol, cellule synthétique, rotor ventilation, épurateur atmo, inversion gravité, barricade uscm, serveur apollo, théâtre dissection, matrice cryo nostromo, passerelle chasm, bassin trempe fiorina, baie sans tain auriga, centrifugeuse cryo, rail 750v sevastopol, incinérateur medlab, grue atelier uscm, antenne lorenz, sas corbel, rampe narcissus, piston sismique, soufflet fonderie, sarcophage stasique, siphon propergol, rideau roulant, puisard chimique, palette munitions, alcôve synthétique, treuil fonderie, sas cryo nostromo, flume caloporteur, contrepoids fiorina, bioréacteur auriga, portique remus, cabine seegson, couveuse medlab, bunker sandbags, persiennes sevastopol, déversoir fiorina, soufflerie cryo, table holo-tactique, rigole plomb, cage spécimen, carrousel romulus, butoir monorail, surchauffeur vapeur, râtelier uscm, banc seegson, prise venturi, palan nostromo, batterie hadley, trempe fiorina, centrifugeuse auriga, manifold romulus, scanner sevastopol, turbogénérateur hadley, banc balistique uscm, bus apollo, tuyère fiorina) à portée immédiate.');
       return false;
     }
@@ -31338,12 +39357,15 @@
     executeAirlockPurge() {
       if (!this.canUseAbility('purge', 9000)) return;
       stationMap.triggerDepressurizationAirlock?.();
+      audioManager.playAirlockOuterSealRupture?.(playerCreature.x, playerCreature.z);
+      audioManager.playVacuumWhoosh?.(playerCreature.x, playerCreature.z);
       audioManager.playDepressurizationRoar?.(playerCreature.x, playerCreature.z);
-      rendererEngine.addScreenShake?.(0.48, 0.4);
+      rendererEngine.addScreenShake?.(0.65, 0.45);
       showToast('DÉPRESSURISATION D\'URGENCE DU SAS [Y] : Onde de souffle explosive sous vide !');
       appendSensorLog('[SAS] Décompression explosive du sas de coursive. Éjection et onde de choc.', 'alert');
-      window.HiveSystems?.vfx?.ring?.(playerCreature.x, playerCreature.z, 0x06b6d4, 18);
-      window.HiveSystems?.vfx?.burst?.(playerCreature.x, playerCreature.z, 0x38bdf8, 36, 0.35, 3.2);
+      window.HiveSystems?.vfx?.ring?.(playerCreature.x, playerCreature.z, 0xf8fafc, 18);
+      window.HiveSystems?.vfx?.burst?.(playerCreature.x, 1.6, playerCreature.z, 0xffffff, 42, 0.45, 3.2);
+      window.HiveSystems?.vfx?.burst?.(playerCreature.x, 1.2, playerCreature.z, 0x38bdf8, 36, 0.35, 2.6);
 
       const humans = window.gameInstance?.humans || [];
       humans.forEach((h) => {
@@ -31375,6 +39397,7 @@
 
     toggleCeilingProwl() {
       playerCreature.toggleCeilingProwl();
+      this.updateHUD();
     }
 
     executeDragOrWallCocoon() {
@@ -31468,7 +39491,8 @@
         if (playerCreature.caste === 'carrier' || playerCreature.adultCaste === 'carrier') {
           playerCreature.executeCarrierFacehuggerSwarm();
         } else {
-          playerCreature.toggleAquaticImmersion();
+          // Chantier 119 : Ancrage des griffes au pont (résistance décompression du vide)
+          playerCreature.toggleClawDeckAnchor();
         }
       }
       if (key === 'j') playerCreature.executeSubfloorAmbush();
@@ -31487,7 +39511,10 @@
         }
       }
       if (key === 'b') {
-        if (playerCreature.caste === 'neomorph') {
+        const nearHost = (window.gameInstance?.humans || []).some((h) => (h.directInoculated || h.isCocooned) && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 6.0);
+        if (nearHost) {
+          playerCreature.triggerAcceleratedBirth?.();
+        } else if (playerCreature.adultCaste === 'neomorph' || playerCreature.caste === 'neomorph') {
           playerCreature.executeNeomorphFrenzy();
         } else {
           const nearEnemy = (window.gameInstance?.humans || []).some((h) => !h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 7.5);
@@ -31506,7 +39533,7 @@
         }
       }
       if (key === 'h' || key === '5') {
-        if (['alpha', 'queen', 'praetorian'].includes(playerCreature.adultCaste || playerCreature.caste)) {
+        if (['alpha', 'queen', 'praetorian', 'palatine', 'empress', 'matriarch_queen'].includes(playerCreature.adultCaste || playerCreature.caste)) {
           playerCreature.executeHiveSubmissionWave?.();
         } else {
           this.executeTerrifyingHiss();
@@ -31549,6 +39576,15 @@
         if (playerCreature.isInVent || (stationMap?.findClosestVent?.(playerCreature.x, playerCreature.z)?.distance <= 4.0)) {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 4.5);
           if (target) {
+            // Chantier 117 : Priorité à l'attaque descendante directe si le joueur est dans un conduit de plafond
+            if (playerCreature.isInVent && Math.hypot(target.x - playerCreature.x, target.z - playerCreature.z) <= 4.2) {
+              const dropped = playerCreature.executeCeilingVentDropAmbush(target);
+              if (dropped) {
+                this.updateCooldownBadges();
+                this.updateRoyalButton();
+                return;
+              }
+            }
             const snatched = playerCreature.executeVentSnatchAndDrag(target);
             if (snatched) {
               this.updateCooldownBadges();
@@ -31587,74 +39623,124 @@
         }
       }
       if (key === '2' || key === 'r') {
+        // Wave 27 : Suppression du filtre redondant key === 'r' afin que [2] et [R] déclenchent les capacités spéciales de caste
         const caste = playerCreature.adultCaste || playerCreature.caste;
-        if (key === 'r' && caste === 'king') {
+        if (caste === 'king' || caste === 'empress' || caste === 'matriarch_queen') {
           playerCreature.executeKingRoyalDominance();
-        } else if (key === 'r' && caste === 'deacon_adult') {
+        } else if (caste === 'deaconess') {
+          playerCreature.executeDeaconessInfrasonicRoar?.();
+        } else if (caste === 'red_drone') {
+          const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 4.2);
+          if (target) playerCreature.executeRedDroneFrenzySwipe?.(target);
+          else showToast('Aucune cible à portée de frénésie de griffage (4.2m).');
+        } else if (caste === 'deacon_adult' || caste === 'deacon') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 4.2);
           if (target) playerCreature.executeDeaconArchonPredation(target);
           else showToast('Aucune cible à portée de succion Archon (4.2m).');
-        } else if (key === 'r' && (caste === 'predalien' || playerCreature.adultCaste === 'predalien')) {
+        } else if (caste === 'predalien' || playerCreature.adultCaste === 'predalien') {
           playerCreature.executeOralImplantation();
-        } else if (key === 'r' && caste === 'bodyburster') {
+        } else if (caste === 'neomorph') {
+          playerCreature.executeNeomorphFrenzy?.();
+        } else if (caste === 'spitter') {
+          this.executeAcidSpit?.();
+        } else if (caste === 'carrier') {
+          if (playerCreature.executeCarrierFacehuggerSwarm) playerCreature.executeCarrierFacehuggerSwarm();
+          else playerCreature.executePraetorianRoar();
+        } else if (caste === 'ravager') {
+          const scytheTargets = (window.gameInstance?.humans || []).filter((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 4.6);
+          if (scytheTargets.length) {
+            playerCreature.triggerAttack('melee');
+            audioManager.playBoneCrunch?.();
+            rendererEngine.addScreenShake?.(0.36, 0.22);
+            scytheTargets.forEach((st) => {
+              st.takeDamage(155, playerCreature);
+              st.staggerTimer = 1.1;
+              window.HiveSystems?.vfx?.burst?.(st.x, st.z, 0xef4444, 24, 0.16, 1.8);
+              window.HiveSystems?.vfx?.floatingText?.(st.x, 2.7, st.z, '-155 LAMES BRACHIALES RAVAGER !', '#ef4444', true);
+            });
+            showToast('FAUCHAGE AUX LAMES BRACHIALES DU RAVAGER !');
+          } else {
+            showToast('Aucune cible à portée des lames brachiales du Ravager (4.6m).');
+          }
+        } else if (caste === 'bodyburster') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 12.0);
           playerCreature.executeBodybursterSpinalLunge(target);
-        } else if (key === 'r' && caste === 'newborn') {
+        } else if (caste === 'newborn') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 3.8);
           if (target) playerCreature.executeNewbornSkullCrush(target);
           else showToast('Aucune cible à portée d\'étreinte broyeuse (3.8m).');
-        } else if (key === 'r' && caste === 'raven') {
+        } else if (caste === 'raven') {
           playerCreature.executeRavenSeismicCharge();
-        } else if (key === 'r' && caste === 'crusher') {
+        } else if (caste === 'crusher') {
           playerCreature.executeCrusherCharge?.();
-        } else if (key === 'r' && caste === 'praetorian') {
+        } else if (caste === 'praetorian' || caste === 'palatine') {
           playerCreature.executePraetorianRoar();
-        } else if (key === 'r' && caste === 'abomination') {
+        } else if (caste === 'prowler' || caste === 'lurker' || caste === 'stalker') {
+          playerCreature.executeProwlerAmbush();
+        } else if (caste === 'burster' || caste === 'boiler') {
+          if (playerCreature.executeAcidicBackSpray) playerCreature.executeAcidicBackSpray();
+          else this.executeAcidSpit?.();
+        } else if (caste === 'offspring') {
+          playerCreature.executeOffspringZ01Siphon();
+        } else if (caste === 'abomination') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 4.5);
           if (target) playerCreature.executeAbominationSternalCrush(target);
           else showToast('Aucune cible à portée de broyage sternal (4.5m).');
-        } else if (key === 'r' && caste === 'belugamorph') {
+        } else if (caste === 'belugamorph') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 3.8);
           if (target) playerCreature.executeBelugamorphFrenzyBite(target);
           else showToast('Aucune cible à portée de morsures voraces (3.8m).');
-        } else if (key === 'r' && caste === 'flying_drone') {
+        } else if (caste === 'flying_drone') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 12.0);
           playerCreature.executeFlyingDiveSwoop(target);
-        } else if (key === 'r' && caste === 'snake_drone') {
+        } else if (caste === 'snake_drone') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 10.0);
           if (target) playerCreature.executeSnakeConstrictionCoil(target);
           else showToast('Aucune cible à portée d\'enroulement serpentin (10m).');
-        } else if (key === 'r' && caste === 'mantis_drone') {
+        } else if (caste === 'mantis_drone') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 5.2);
           if (target) playerCreature.executeMantisScytheDecapitation(target);
           else showToast('Aucune cible à portée de fauchage falciforme (5.2m).');
-        } else if (key === 'r' && caste === 'bull_drone') {
+        } else if (caste === 'bull_drone') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 12.0);
           playerCreature.executeBullHornImpaleCharge(target);
-        } else if (key === 'r' && caste === 'gorilla_drone') {
+        } else if (caste === 'gorilla_drone') {
           playerCreature.executeGorillaGroundPound();
-        } else if (key === 'r' && caste === 'boar_drone') {
+        } else if (caste === 'boar_drone') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 12.0);
           playerCreature.executeBoarGoreCharge(target);
-        } else if (key === 'r' && caste === 'scorpion_drone') {
+        } else if (caste === 'scorpion_drone') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 4.5);
           if (target) playerCreature.executeScorpionVenomSting(target);
           else showToast('Aucune cible à portée de piqûre de dard caudal (4.5m).');
-        } else if (key === 'r' && caste === 'cougar_drone') {
+        } else if (caste === 'cougar_drone') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 14.0);
           playerCreature.executeCougarPounceSlash(target);
-        } else if (key === 'r' && caste === 'worker_drone') {
+        } else if (caste === 'worker_drone') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 6.5);
           if (target) playerCreature.executeWorkerResinSpray(target);
           else showToast('Aucune cible à portée de projection de résine (6.5m).');
-        } else if (key === 'r' && caste === 'rhino_drone') {
+        } else if (caste === 'rhino_drone') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 14.0);
           playerCreature.executeRhinoBatteringRam(target);
-        } else if (key === 'r' && caste === 'crab_drone') {
+        } else if (caste === 'crab_drone') {
           const { human: target } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - playerCreature.x, h.z - playerCreature.z) <= 5.5);
           if (target) playerCreature.executeCrabClawPincerCrush(target);
           else showToast('Aucune cible à portée de broyage aux pinces (5.5m).');
         } else {
+          // Mission Wave 10 : Ciblage des caméras et props avec la frappe [2] même hors de portée d'un humain
+          const { human: target, distance } = this.findClosestHuman((h) => !h.isCocooned && !h.isIncapacitated);
+          if (!target || distance > 5.5) {
+            const envHit = stationMap.triggerEnvironmentalDestruction?.(playerCreature.x, playerCreature.z, 5.5, 'claw');
+            if (envHit) {
+              playerCreature.triggerAttack('melee');
+              audioManager.playBoneCrunch?.();
+              showToast('FRAPPE DE GRIFFES [2] : Cible environnementale ou caméra neutralisée !');
+              this.updateCooldownBadges();
+              this.updateRoyalButton();
+              return;
+            }
+          }
           this.executeInnerJaw();
         }
       }
@@ -31672,6 +39758,21 @@
         } else if (playerCreature.adultCaste === 'alpha') {
           playerCreature.executeAlphaPsychicCommand();
         } else {
+          // Mission Wave 10 : Ciblage des caméras et props avec la queue [3] même hors de portée d'un humain
+          if (!target) {
+            const envHit = stationMap.triggerEnvironmentalDestruction?.(playerCreature.x, playerCreature.z, 6.5, 'tail');
+            if (envHit) {
+              if (this.canUseAbility('tail', 650)) {
+                playerCreature.triggerAttack('tail');
+                audioManager.playTailWhip?.(playerCreature.x, playerCreature.z);
+                audioManager.playBoneCrunch?.();
+                showToast('ATTAQUE CAUDALE [3] : Élément environnemental ou caméra détruite !');
+                this.updateCooldownBadges();
+                this.updateRoyalButton();
+              }
+              return;
+            }
+          }
           this.executeTailImpale();
         }
       }
@@ -31762,8 +39863,25 @@
         playerCreature.mesh?.position.set(playerCreature.x, 0, playerCreature.z);
         target.takeDamage(profile.huntDamage);
         audioManager.playWetImpact?.(target.x, target.z);
-        window.HiveSystems?.vfx?.ring(target.x, target.z, 0x39ff14, 2.4);
-        window.HiveSystems?.vfx?.burst(target.x, target.z, 0x39ff14, 18, 0.1, 1.4);
+
+        const caste = playerCreature.adultCaste || playerCreature.caste || 'drone';
+        const isHeavyCaste = ['queen', 'empress', 'king', 'raven', 'palatine', 'alpha', 'abomination', 'carrier', 'rhino_drone', 'bull_drone', 'gorilla_drone', 'crusher', 'goliath_siege_crusher', 'titan_crusher_berserker', 'predalien', 'newborn', 'praetorian', 'bone_crusher_ravager', 'ancient_progenitor_queen', 'magma_crust_crusher', 'queen_mother', 'flying_queen', 'matriarch_queen', 'ravager'].includes(caste);
+        if (isHeavyCaste) {
+          audioManager.playGroundSlamImpact?.(landing.x, landing.z);
+          rendererEngine.addFloorCraterDecal?.(landing.x, landing.z, 3.2);
+          rendererEngine.addScreenShake?.(0.65, 0.45);
+          window.HiveSystems?.vfx?.groundSlamShockwave?.(landing.x, landing.z, 6.2, 0x39ff14);
+          const nearbyHumans = (window.gameInstance?.humans || []).filter((h) => h !== target && !h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - landing.x, h.z - landing.z) <= 5.8);
+          nearbyHumans.forEach((h) => {
+            h.staggerTimer = 1.6;
+            h.takeDamage?.(28, playerCreature);
+            window.HiveSystems?.vfx?.floatingText?.(h.x, 2.6, h.z, '-28 CHOC SISMIQUE !', '#ef4444', true);
+          });
+        } else {
+          window.HiveSystems?.vfx?.ring(target.x, target.z, 0x39ff14, 2.4);
+          window.HiveSystems?.vfx?.burst(target.x, target.z, 0x39ff14, 18, 0.1, 1.4);
+        }
+
         this.log(`[${profile.huntAction}] ${target.name} désorienté — ${Math.max(0, target.hp)} PV.`);
         this.updateCooldownBadges();
       this.updateRoyalButton();
@@ -31784,20 +39902,13 @@
       if (!this.canUseAbility('claw', 380)) return;
       const { human: target, distance } = this.findClosestHuman((human) => !human.isCocooned && !human.isIncapacitated);
       if (!target || distance > 6.5) {
-        const closeDoor = (stationMap.sealedHydraulicDoors || []).find((d) => !d.isPried && Math.hypot(d.x - playerCreature.x, d.z - playerCreature.z) <= 3.8);
-        if (closeDoor) {
-          stationMap.pryHydraulicDoor(closeDoor, playerCreature);
+        const envHit = stationMap.triggerEnvironmentalDestruction?.(playerCreature.x, playerCreature.z, 5.5, 'claw');
+        if (envHit) {
           playerCreature.triggerAttack('melee');
+          audioManager.playBoneCrunch?.();
+          showToast('FRAPPE DE GRIFFES : Caméra ou élément saboté !');
           this.updateCooldownBadges();
-      this.updateRoyalButton();
-          return;
-        }
-        const closeVent = (stationMap.steamVents || []).find((v) => !v.isRuptured && Math.hypot(v.x - playerCreature.x, v.z - playerCreature.z) <= 3.8);
-        if (closeVent) {
-          stationMap.ruptureSteamVent(closeVent, playerCreature);
-          playerCreature.triggerAttack('melee');
-          this.updateCooldownBadges();
-      this.updateRoyalButton();
+          this.updateRoyalButton();
           return;
         }
         this.executeInnerJaw();
@@ -31827,16 +39938,7 @@
       window.HiveSystems?.vfx?.burst(target.x, target.z, 0xef4444, 12, 0.08, 1.2);
       this.log(`[GRIFFES] Lacération sur ${target.name} — ${Math.max(0, target.hp)} PV.`);
 
-      const closePod = (stationMap.cryoPods || []).find((p) => !p.isBroken && Math.hypot(p.x - playerCreature.x, p.z - playerCreature.z) <= 3.8);
-      if (closePod) stationMap.shatterCryoPod(closePod, playerCreature);
-      const closeGoo = (stationMap.blackGooCanisters || []).find((g) => !g.isBroken && Math.hypot(g.x - playerCreature.x, g.z - playerCreature.z) <= 3.8);
-      if (closeGoo) stationMap.shatterBlackGoo(closeGoo, playerCreature);
-      const closeDoor = (stationMap.sealedHydraulicDoors || []).find((d) => !d.isPried && Math.hypot(d.x - playerCreature.x, d.z - playerCreature.z) <= 3.8);
-      if (closeDoor) stationMap.pryHydraulicDoor(closeDoor, playerCreature);
-      const closeVent = (stationMap.steamVents || []).find((v) => !v.isRuptured && Math.hypot(v.x - playerCreature.x, v.z - playerCreature.z) <= 3.8);
-      if (closeVent) stationMap.ruptureSteamVent(closeVent, playerCreature);
-      const closeNapalm = (stationMap.napalmBarrels || []).find((b) => !b.isDetonated && Math.hypot(b.x - playerCreature.x, b.z - playerCreature.z) <= 3.8);
-      if (closeNapalm) stationMap.detonateNapalmBarrel(closeNapalm, playerCreature);
+      stationMap.triggerEnvironmentalDestruction?.(playerCreature.x, playerCreature.z, 5.5, 'claw');
 
       this.updateCooldownBadges();
       this.updateRoyalButton();
@@ -31846,8 +39948,17 @@
       const profile = playerCreature.getAdultProfile();
       const { human: target, distance } = this.findClosestHuman((human) => !human.isCocooned && !human.isIncapacitated);
       if (!target || distance > 8.5) {
-        showToast(target ? `Cible trop éloignée (${Math.round(distance)}m) — Approchez-vous [1: Embuscade].` : 'Aucune cible vivante en vue.');
-        this.log('[MÂCHOIRE] Cible hors de portée.');
+        const envHit = stationMap.triggerEnvironmentalDestruction?.(playerCreature.x, playerCreature.z, 5.5, 'melee');
+        if (envHit) {
+          playerCreature.triggerAttack('melee');
+          audioManager.playBoneCrunch?.();
+          showToast('FRAPPE EN MÊLÉE [2] : Caméra ou installation détruite !');
+          this.updateCooldownBadges();
+          this.updateRoyalButton();
+          return;
+        }
+        showToast(target ? `Cible trop éloignée (${Math.round(distance)}m) — Approchez-vous [1: Embuscade].` : 'Aucune cible vivante ou caméra à portée.');
+        this.log('[MÂCHOIRE/GRIFFES] Cible hors de portée.');
         return;
       }
       if (!stationMap.hasLineOfSight(playerCreature.x, playerCreature.z, target.x, target.z)) {
@@ -31887,9 +39998,13 @@
       rendererEngine.addScreenShake?.(0.44, 0.26);
 
       const isVulnerable = (target.staggerTimer > 0) || ((target.stress || 0) >= 70) || (target.hp <= profile.jawDamage * 1.5);
-      if (isVulnerable && target.bossId !== 'MANTIS_4') {
+      if (isVulnerable && !target.bossId) {
         // Exécution fatale instantanée avec perforation crânienne 1:1
+        rendererEngine.addHitstop?.(0.14);
+        rendererEngine.triggerCameraFovPunch?.(7.5);
+        rendererEngine.triggerScreenFlash?.('#ef4444', 0.24);
         target.takeDamage(target.hp + 50, playerCreature);
+        HumanAI.notifySquadWitness?.('HEADBITE', target.x, target.z, target);
         window.HiveSystems?.vfx?.fleshImpact?.(target.x, target.z, 0xb91c1c, 32);
         window.HiveSystems?.vfx?.burst?.(target.x, target.z, 0xb91c1c, 24, 0.16, 1.8);
         window.HiveSystems?.vfx?.floatingText?.(target.x, 3.4, target.z, 'PERFORATION CRÂNIENNE (FATAL 1:1)', '#ef4444', true);
@@ -31920,7 +40035,18 @@
       const profile = playerCreature.getAdultProfile();
       const { human: target, distance } = this.findClosestHuman((human) => !human.isCocooned && !human.isIncapacitated);
       if (!target || distance > 10.5) {
-        showToast(target ? `Cible hors de portée (${Math.round(distance)}m).` : 'Aucune cible vivante.');
+        if (!this.canUseAbility('tail', 650)) return;
+        const envHit = stationMap.triggerEnvironmentalDestruction?.(playerCreature.x, playerCreature.z, 6.5, 'tail');
+        if (envHit) {
+          playerCreature.triggerAttack('tail');
+          audioManager.playTailWhip?.(playerCreature.x, playerCreature.z);
+          audioManager.playBoneCrunch?.();
+          showToast('EMPALEMENT CAUDAL [3] : Éléments environnementaux sabotés !');
+          this.updateCooldownBadges();
+          this.updateRoyalButton();
+          return;
+        }
+        showToast(target ? `Cible hors de portée (${Math.round(distance)}m).` : 'Aucune cible vivante ou caméra à portée.');
         this.log('[QUEUE] Cible hors de portée.');
         return;
       }
@@ -31944,7 +40070,21 @@
         playerCreature.mesh.rotation.y = Math.atan2(target.x - playerCreature.x, target.z - playerCreature.z);
       }
       playerCreature.triggerAttack('tail');
+      const willDie = target.hp <= profile.tailDamage;
       target.takeDamage(profile.tailDamage, playerCreature);
+      if (willDie && target.bossId !== 'MANTIS_4') {
+        rendererEngine.addHitstop?.(0.12);
+        if (target.mesh) {
+          target.mesh.position.y = 1.35;
+          setTimeout(() => {
+            if (target.mesh && target.isIncapacitated) target.mesh.position.y = 0.3;
+          }, 320);
+        }
+        window.HiveSystems?.vfx?.burst?.(target.x, target.z, target.isSynthetic?.() ? 0xf8fafc : 0xb91c1c, 28, 0.18, 2.0);
+        window.HiveSystems?.vfx?.floatingText?.(target.x, 3.4, target.z, 'EMPALEMENT CAUDAL (FATAL 1:1)', '#ef4444', true);
+        showToast(`EMPALEMENT CAUDAL 1:1 ! La lame caudale a transpercé et soulevé ${target.name} !`);
+        appendSensorLog(`[EMPALEMENT 1:1] ${target.name} empalé par la queue barbelée et soulevé au-dessus du sol.`, 'bio');
+      }
       stationMap.feedGarbageChute?.(target);
       audioManager.playTailWhip?.(target.x, target.z);
       audioManager.playBoneCrunch();
@@ -31960,8 +40100,16 @@
       );
       window.HiveSystems?.vfx?.burst(target.x, target.z, 0xa855f7, 18, 0.12, 1.4);
       this.log(`[FRAPPE DE QUEUE] ${target.name} empalé — ${Math.max(0, target.hp)} PV.`);
+
+      stationMap.triggerEnvironmentalDestruction?.(target.x, target.z, 4.5, 'tail');
+      stationMap.triggerEnvironmentalDestruction?.(playerCreature.x, playerCreature.z, 6.5, 'tail');
+
       this.updateCooldownBadges();
       this.updateRoyalButton();
+    }
+
+    executeTailWhip() {
+      return this.executeTailImpale();
     }
 
     executeCocoonHost() {
@@ -32113,12 +40261,8 @@
     }
 
     getActiveThreats() {
-      const combatantTypes = [
-        'guard', 'marine', 'smartgunner', 'gyro', 'cleaner', 'incinerator',
-        'commando', 'android', 'synthetic', 'powerloader', 'exosuit'
-      ];
       return (window.gameInstance?.humans || []).filter((human) => (
-        combatantTypes.includes(human.type) &&
+        (human.isCombatant?.() || human.isSynthetic?.() || human.isCyberHound) &&
         !human.isCocooned &&
         !human.isIncapacitated
       ));
@@ -32186,13 +40330,18 @@
     updateRoyalButton() {
       const button = document.getElementById('btn-found-queen-hive');
       if (!button) return;
+      const setBtnLabel = (txt) => {
+        const lbl = button.querySelector('.act-btn-label') || button.querySelector('span:not(.action-sq-icon):not(.key-badge)');
+        if (lbl) lbl.textContent = txt;
+        else button.textContent = txt;
+      };
       const activeThreatCount = this.getActiveThreats().length;
       const threatStatus = activeThreatCount === 0 ? 'SECTEUR SÛR' : `${activeThreatCount} MENACE(S)`;
       if (this.royalCycle?.isActive) {
         button.disabled = true;
         button.style.borderColor = '#a855f7';
         button.style.boxShadow = '0 0 12px rgba(168,85,247,0.4)';
-        button.textContent = `CYCLE ROYAL — ${this.royalCycle.state} ${Math.floor(this.royalCycle.progress)}% · ${threatStatus}`;
+        setBtnLabel(`CYCLE ROYAL — ${this.royalCycle.state} ${Math.floor(this.royalCycle.progress)}% · ${threatStatus}`);
         return;
       }
       const canFound = this.canFoundHive();
@@ -32201,12 +40350,12 @@
         button.style.borderColor = '#39ff14';
         button.style.background = 'rgba(57,255,20,0.25)';
         button.style.boxShadow = '0 0 16px rgba(57,255,20,0.5)';
-        button.textContent = `★ ÉTABLIR LA NURSERIE ROYALE [PRÊT] ★`;
+        setBtnLabel('★ ÉTABLIR LA NURSERIE ROYALE [PRÊT] ★');
       } else {
         button.style.borderColor = '#9d4edd';
         button.style.background = 'rgba(157,78,221,0.18)';
         button.style.boxShadow = 'none';
-        button.textContent = `ÉTABLIR LA NURSERIE — HÔTES ${this.capturedHosts}/2 · ${threatStatus}`;
+        setBtnLabel(`ÉTABLIR LA NURSERIE — HÔTES ${this.capturedHosts}/2 · ${threatStatus}`);
       }
     }
 
@@ -32267,7 +40416,93 @@
 
     log(msg) { appendSensorLog(msg, 'bio'); }
 
+    checkReinforcementWaves(safeDelta) {
+      if (!window.gameInstance || !this.spawnedWaves) return;
+      this.waveTimer = (this.waveTimer || 0) + safeDelta;
+      const allHumans = window.gameInstance.humans || [];
+      const neutralized = allHumans.filter((h) => h.isIncapacitated || h.isCocooned || h.isDestroyed).length;
+      const alarmLvl = alarmSystem?.level || 0;
+
+      // VAGUE 1 : Équipe d'interception et de contention Weyland-Yutani
+      // Se déclenche si : 1 ennemi neutralisé OU Alarme >= 3 après 15s OU après 45s de traque
+      if (!this.spawnedWaves.wave1Security && (neutralized >= 1 || (alarmLvl >= 3 && this.waveTimer >= 15) || this.waveTimer >= 45)) {
+        this.spawnedWaves.wave1Security = true;
+        const wave1 = [
+          new HumanAI(93, 'weyland_security_taser', 12, -26, 'Garde Taser Weyland-Yutani Briggs'),
+          new HumanAI(84, 'weyland_containment_squad', -25, -15, 'Commando Confinement Miller - Filets Cryogéniques Weyland'),
+          new HumanAI(86, 'weyland_drone_operator', 16, -10, 'Opérateur Drones Weyland Giger - Scan Sonar Skimmer & EMP'),
+          new HumanAI(88, 'weyland_cyber_hound', -22, -30, 'Molosse Cybernétique Weyland-Yutani Cerberus-1'),
+          new HumanAI(103, 'seegson_hazmat_joe', 4, -22, 'Working Joe Hazmat Seegson #88 (Ignifugé)'),
+          new HumanAI(104, 'security_drone', 20, -18, 'Drone Skimmer Autonome SK-09')
+        ];
+        wave1.forEach((e) => {
+          e.createMesh();
+          e.lureTowards?.(playerCreature.x, playerCreature.z);
+        });
+        window.gameInstance.humans.push(...wave1);
+        audioManager.playRadioChatter?.();
+        audioManager.playSecurityAlarmBeep?.();
+        showToast('ALERTE SÉCURITÉ : Équipe de contention, Hazmat Working Joe & Drone Skimmer déployés !');
+        appendSensorLog('[RENFORTS SÉCURITÉ] Miller, Briggs, Working Joe Hazmat et Drone Skimmer entrent par le sas de quarantaine.', 'alert');
+        window.HiveSystems?.narrative('WEYLAND SÉCURITÉ', 'Miller à toutes les unités. Organisme hostile repéré. Préparez les filets, Ordre 937 en vigueur !');
+      }
+
+      // VAGUE 2 : Section de choc USCM (Smartgunner, Incinérateur, Sniper Recon, Medic, Commander & Génie)
+      // Se déclenche si : 3 ennemis neutralisés OU 1 cocon établi OU Alarme >= 4 OU après 90s
+      if (!this.spawnedWaves.wave2USCM && (neutralized >= 3 || this.capturedHosts >= 1 || alarmLvl >= 4 || this.waveTimer >= 90)) {
+        this.spawnedWaves.wave2USCM = true;
+        const wave2 = [
+          new HumanAI(98, 'smartgunner', -14, -12, 'Artilleuse Lena Ortiz'),
+          new HumanAI(97, 'incinerator', 24, -2, 'Opérateur thermique Juno Pike'),
+          new HumanAI(85, 'uscm_recon_sniper', 35, 25, 'Tireur d\'Élite Recon Dietrich - Désignation Laser M42A'),
+          new HumanAI(82, 'uscm_combat_engineer', -6, 16, 'Caporal-Chef Vance - Ingénieur de Combat USCM'),
+          new HumanAI(105, 'uscm_combat_medic', -18, -6, 'Infirmier Tactique USCM Hollis'),
+          new HumanAI(106, 'uscm_field_commander', -10, -16, 'Lieutenant Gorman — Commandant de Section')
+        ];
+        wave2.forEach((e) => {
+          e.createMesh();
+          e.lureTowards?.(playerCreature.x, playerCreature.z);
+        });
+        window.gameInstance.humans.push(...wave2);
+        audioManager.playAlarmSiren?.();
+        audioManager.playSmartgunServo?.(playerCreature.x, playerCreature.z);
+        showToast('SECTION DE COMBAT USCM : Déploiement tactique complet (Commander, Medic, Recon Sniper, M56 & M240) !');
+        appendSensorLog('[SECTION USCM] Lt Gorman, Ortiz, Pike, Dietrich, Hollis et Vance prennent position dans les coursives.', 'alert');
+        window.HiveSystems?.narrative('LENA ORTIZ', 'Contact radar confirmé sur le tracker M56 ! Pike, sécurise les angles au lance-flammes !');
+      }
+
+      // VAGUE 3 : Purge d'extermination lourde Weyland & Caterpillar P-5000 Power Loader
+      // Se déclenche si : 6 ennemis neutralisés OU Cocon royal / Pépinière fondée OU Alarme 5 OU après 140s
+      if (!this.spawnedWaves.wave3HeavyPurge && (neutralized >= 6 || this.royalCycle?.isActive || alarmLvl >= 5 || this.waveTimer >= 140)) {
+        this.spawnedWaves.wave3HeavyPurge = true;
+        const wave3 = [
+          new HumanAI(92, 'powerloader', -45, 35, 'Chef de pont Jansen - Caterpillar P-5000 Power Loader'),
+          new HumanAI(91, 'weyland_commando_mk2', -35, -20, 'Commando Lourd Weyland-Yutani Vance - Armure MK-II & XM99'),
+          new HumanAI(83, 'uscm_heavy_flamer', -10, 20, 'Sergent-Chef Ferro - Heavy Flamer M240A1'),
+          new HumanAI(90, 'weyland_steel_team_synth', -40, 40, 'Synthétique Steel Team T-01 - Lame Plasma & Concussion'),
+          new HumanAI(89, 'weyland_steel_team_synth', 38, -32, 'Synthétique Steel Team T-02 - Lame Plasma & Concussion'),
+          new HumanAI(107, 'weyland_combat_medic_synth', -32, -16, 'Androïde Médical Bishop-M4'),
+          new HumanAI(108, 'weyland_research_director', -38, -24, 'Directrice Bio-Armes Dr E. Torv'),
+          new HumanAI(109, 'uscm_colonial_marshal', 22, -30, 'Colonial Marshal Waits — Fusil M37A2'),
+          new HumanAI(110, 'weyland_specimen_trapper', -28, 22, 'Captureur Weyland — Filet Électrifié'),
+          new HumanAI(111, 'upp_vanguard', 30, 18, 'Commando UPP Orlov — Fusil AK-4047'),
+          new HumanAI(112, 'seegson_survivor_jack', -6, -34, 'Survivant Seegson Axel — Boulonneuse')
+        ];
+        wave3.forEach((e) => {
+          e.createMesh();
+          e.lureTowards?.(playerCreature.x, playerCreature.z);
+        });
+        window.gameInstance.humans.push(...wave3);
+        audioManager.playPowerloaderBeep?.(-45, 35);
+        audioManager.playKlaxonAlarm?.();
+        showToast('PROTOCOLE PURGE TOTALE : Déploiement Power Loader P-5000 et escouade Steel Team !');
+        appendSensorLog('[EXÉCUTION SPÉCIALE 937] Jansen en Power Loader et les synthétiques Steel Team engagent le combat.', 'alert');
+        window.HiveSystems?.narrative('JANSEN (P-5000)', 'Chef de pont Jansen paré. Servomoteurs hydrauliques verrouillés, je vais broyer cette créature !');
+      }
+    }
+
     update(deltaSeconds = 1 / 60) {
+      this.checkReinforcementWaves(deltaSeconds);
       this.royalCycle?.update(deltaSeconds);
       if (this.huntReserve < 100) {
         this.huntReserve = Math.min(100, this.huntReserve + Math.max(0, deltaSeconds) * 15);
@@ -32315,12 +40550,31 @@
         );
       }
 
-      // Canon 1:1 Lore — Détection et éclosion des ovomorphs issus de l'eggmorphing
+      // Chantier 108 : Supplice de Dallas (Alien 1979 Director's Cut / Aliens 1986) — Murmures d'agonie des hôtes en cocon
+      if (window.gameInstance?.humans) {
+        for (const cocoonedHost of window.gameInstance.humans) {
+          if (!cocoonedHost.isCocooned || cocoonedHost.isEggmorphed || cocoonedHost.usedAsHost || cocoonedHost.isSynthetic?.()) continue;
+          cocoonedHost.dallasPleaCooldown = (cocoonedHost.dallasPleaCooldown || 9.0) - deltaSeconds;
+          if (cocoonedHost.dallasPleaCooldown <= 0) {
+            cocoonedHost.dallasPleaCooldown = 14.0 + Math.random() * 8.0;
+            audioManager.playHostCough?.(cocoonedHost.x, cocoonedHost.z);
+            window.HiveSystems?.vfx?.floatingText?.(cocoonedHost.x, 2.4, cocoonedHost.z, '« Tuez-moi... Pitié, brûlez-moi... » (DALLAS 1979)', '#a855f7', false);
+            appendSensorLog(`[COCON DALLAS 1979] ${cocoonedHost.name} gémit dans la résine : « Tuez-moi... »`, 'bio');
+            window.gameInstance.humans.forEach((ally) => {
+              if (!ally.isIncapacitated && !ally.isCocooned && !ally.isSynthetic?.() && Math.hypot(ally.x - cocoonedHost.x, ally.z - cocoonedHost.z) <= 16.0) {
+                ally.stress = Math.min(100, (ally.stress || 0) + 15);
+              }
+            });
+          }
+        }
+      }
+
+      // Canon 1:1 Lore & Chantier 108 — Détection, éclosion et implantation sauvage des ovomorphs issus de l'eggmorphing
       if (this.ovomorphs && window.gameInstance?.humans) {
         for (const egg of this.ovomorphs) {
           if (egg.isOpen) continue;
           const intruder = window.gameInstance.humans.find((h) => (
-            !h.isIncapacitated && !h.isCocooned && Math.hypot(h.x - egg.x, h.z - egg.z) <= 4.2
+            !h.isIncapacitated && !h.isCocooned && !h.isSynthetic?.() && Math.hypot(h.x - egg.x, h.z - egg.z) <= 4.2
           ));
           if (intruder) {
             egg.isOpen = true;
@@ -32339,20 +40593,96 @@
               onImpact: () => {
                 intruder.takeDamage(45);
                 intruder.staggerTimer = 1.2;
-                window.HiveSystems?.vfx?.floatingText(intruder.x, 2.8, intruder.z, 'FACEHUGGER SAUVAGE !', '#f59e0b', true);
+                if (!intruder.isSynthetic?.() && intruder.hostEligibility !== 'none') {
+                  intruder.directInoculated = true;
+                  intruder.directInoculationTimer = 10.0;
+                  window.HiveSystems?.vfx?.floatingText(intruder.x, 2.8, intruder.z, 'FACEHUGGER SAUVAGE : IMPLANTATION IN-SITU (10s) !', '#f59e0b', true);
+                } else {
+                  window.HiveSystems?.vfx?.floatingText(intruder.x, 2.8, intruder.z, 'FACEHUGGER SAUVAGE !', '#f59e0b', true);
+                }
               }
             });
-            appendSensorLog(`[ÉCLOSION PÉRIMÉTRIQUE] L'ovomorphe issu de ${egg.hostName} a éclos et bondi sur ${intruder.name} !`, 'bio');
+            appendSensorLog(`[ÉCLOSION PÉRIMÉTRIQUE] L'ovomorphe issu de ${egg.hostName} a éclos et fécondé ${intruder.name} !`, 'bio');
           }
         }
       }
 
+      this.checkSectorNarrative();
+      this.updateEliteTelemetry();
       this.updateCooldownBadges();
       this.updateRoyalButton();
     }
 
+    checkSectorNarrative() {
+      const sector = stationMap.getSectorInfo?.(playerCreature.x, playerCreature.z);
+      if (!sector || !sector.id) return;
+      this.visitedSectors = this.visitedSectors || new Set();
+      if (this.visitedSectors.has(sector.id)) return;
+      this.visitedSectors.add(sector.id);
+      const beats = {
+        cryo_med: {
+          speaker: 'PALIMPSESTE // BAIE CRYO-MÉDICALE',
+          line: 'Caissons d’hypersommeil et cuves Z-01 en stase : température critique, hôtes endormis détectés.'
+        },
+        armory_kappa: {
+          speaker: 'CANAL KAPPA // ARMURERIE',
+          line: 'Râteliers M41A, M56 et bunker USCM en alerte. Les équipes lourdes convergent sur ce périmètre.'
+        },
+        reactor_core: {
+          speaker: 'M.U.T.H.U.R. 6000 // RÉACTEUR THERMIQUE',
+          line: 'Flux thermique élevé autour du réacteur central : idéal pour la nidification mais surveillé par les unités lourdes.'
+        },
+        hive_nursery: {
+          speaker: 'SYNAPSE RUCHE // NURSERIE BIO-RÉSINE',
+          line: 'Flèche biomécanique active : la sécrétion de résine s’accélère. Sécurisez vos hôtes pour fonder le cycle royal.'
+        },
+        eva_airlock: {
+          speaker: 'SAS EVA // PASSERELLE EST',
+          line: 'Sas de dépressurisation et navette d’évacuation amarrée : sabotage possible pour piéger les escouades.'
+        }
+      };
+      const beat = beats[sector.id];
+      if (beat) {
+        appendSensorLog(`[SECTEUR ${sector.code}] Entrée dans ${sector.name}.`, 'stealth');
+        window.HiveSystems?.narrative?.(beat.speaker, beat.line, 4400);
+      }
+    }
+
+    updateEliteTelemetry() {
+      const hud = document.getElementById('boss-telemetry-hud');
+      if (!hud) return;
+      const secHud = document.getElementById('boss-telemetry-secondary');
+      secHud?.classList.add('hidden');
+      const elites = (window.gameInstance?.humans || []).filter((h) => (
+        !h.isIncapacitated && !h.isCocooned &&
+        ['powerloader', 'weyland_commando_mk2', 'weyland_research_director'].includes(h.type)
+      ));
+      if (!elites.length || this.isCompleted) {
+        hud.classList.add('hidden');
+        return;
+      }
+      elites.sort((a, b) => {
+        const prio = (t) => (t === 'powerloader' ? 0 : (t === 'weyland_commando_mk2' ? 1 : 2));
+        return prio(a.type) - prio(b.type);
+      });
+      const elite = elites[0];
+      hud.classList.remove('hidden');
+      const nameEl = document.getElementById('boss-hud-name');
+      const phaseEl = document.getElementById('boss-hud-phase');
+      const hpValEl = document.getElementById('boss-hud-hp-val');
+      const shieldFill = document.getElementById('boss-hud-shield-fill');
+      const hpFill = document.getElementById('boss-hud-hp-fill');
+      const hpPct = Math.max(0, Math.min(100, (elite.hp / Math.max(1, elite.maxHp)) * 100));
+      if (nameEl) nameEl.textContent = `${String(elite.name || elite.type).toUpperCase()}`;
+      if (phaseEl) phaseEl.textContent = elite.type === 'powerloader' ? 'CATERPILLAR P-5000' : (elite.type === 'weyland_commando_mk2' ? 'ARMURE MK-II' : 'CIBLE HAUTE VALEUR');
+      if (hpValEl) hpValEl.textContent = `${Math.ceil(elite.hp)}/${elite.maxHp} PV`;
+      if (shieldFill) shieldFill.style.width = `${hpPct}%`;
+      if (hpFill) hpFill.style.width = `${hpPct}%`;
+    }
+
     destroy() {
       this.royalCycle?.destroy();
+      document.getElementById('boss-telemetry-hud')?.classList.add('hidden');
       if (this.ovomorphs) {
         for (const egg of this.ovomorphs) {
           if (egg.mesh) rendererEngine.removeObject(egg.mesh);
@@ -32385,6 +40715,11 @@
       this.mantisBoss = null;
       this.purgeRemaining = 240;
       this.lastPurgeSecond = -1;
+      this.cameraFocus = { x: 20, z: 10 };
+      this.selectedUnit = null;
+      this.selectionRingMesh = null;
+      this.royalCryCooldown = 0;
+      this.royalCryMaxCooldown = 20;
     }
 
     findFreePosition(preferredX, preferredZ, seed = 0, extraOccupied = []) {
@@ -32435,9 +40770,14 @@
           roughness: 0.5
         })
       );
+      sac.name = 'ovipositor-sac';
       sac.scale.set(1.35, 0.8, 2.2);
       sac.position.set(0, 1.45, -4.2);
       group.add(sac);
+      const oviLight = new THREE.PointLight(0x9d4edd, 2.2, 14);
+      oviLight.name = 'ovipositor-light';
+      oviLight.position.set(0, 2.4, -4.2);
+      group.add(oviLight);
       for (let index = 0; index < 4; index++) {
         const tendon = new THREE.Mesh(
           new THREE.CylinderGeometry(0.16, 0.24, 5.2, 8),
@@ -32462,24 +40802,18 @@
         return;
       }
       if (this.queen.attachedToOvipositor) {
-        // DÉTACHEMENT DE L'OVIPOSITEUR (Climax Aliens 1986 / Romulus)
-        this.queen.attachedToOvipositor = false;
-        this.queen.speed = 0.38;
-        if (this.ovipositorMesh) {
-          this.ovipositorMesh.traverse((child) => {
-            if (child.name?.startsWith('ovipositor-tendon-')) child.visible = false;
-          });
+        if ((this.queenDetachingTimer || 0) > 0) {
+          showToast('Arrachement de l\'ovipositeur en cours...');
+          return;
         }
-        window.HiveSystems?.vfx?.burst(this.queen.x, this.queen.z, 0x3b0764, 28, 0.22, 2.8);
-        window.HiveSystems?.vfx?.burst(this.queen.x, this.queen.z, 0x39ff14, 18, 0.16, 1.8);
-        window.HiveSystems?.vfx?.floatingText?.(this.queen.x, 3.8, this.queen.z, 'OVIPOSITEUR SECTIONNÉ !', '#a855f7', true);
+        // Wave 20 : Séquence dramatique d'arrachement de l'ovipositeur en 1.6s (Climax Aliens 1986)
+        this.queenDetachingTimer = 1.6;
+        this.queenDetachedTendons = 0;
         audioManager.playQueenRoar?.();
-        audioManager.playWetImpact?.(this.queen.x, this.queen.z);
-        rendererEngine.addScreenShake?.(0.65, 0.45);
-        showToast('RUPTURE DE L\'OVIPOSITEUR ! La Reine est libre et mène l\'assaut direct [X/P] !');
-        this.log('[REINE DE GUERRE] L\'ovipositeur a été sectionné. La Reine participe directement au massacre.');
-        this.updateHUD();
-        this.updateStats();
+        rendererEngine.addScreenShake?.(0.45, 0.35);
+        window.HiveSystems?.vfx?.floatingText?.(this.queen.x, 4.1, this.queen.z, 'RUPTURE DES TENDONS EN COURS...', '#a855f7', true);
+        showToast('LA REINE S\'ARRACHE DE SON OVIPOSITEUR ! Rupture séquentielle des tendons...');
+        this.log('[REINE DE GUERRE] Début d\'arrachement de l\'ovipositeur...');
       } else {
         // RÉARRIMAGE À L'OVIPOSITEUR
         const oviPos = this.ovipositorPos || { x: 55, z: 45 };
@@ -32494,10 +40828,17 @@
         this.queen.attachedToOvipositor = true;
         this.queen.speed = 0;
         if (this.possessedUnit === this.queen) this.possessedUnit = null;
+        this.possessedMoveTarget = null;
+        this.queen.navigationGoal = null;
+        this.queen.navigationWaypoints = [];
         if (this.ovipositorMesh) {
           this.ovipositorMesh.traverse((child) => {
             if (child.name?.startsWith('ovipositor-tendon-')) child.visible = true;
           });
+          const sac = this.ovipositorMesh.getObjectByName('ovipositor-sac');
+          if (sac) sac.scale.set(1.35, 0.8, 2.2);
+          const oviLight = this.ovipositorMesh.getObjectByName('ovipositor-light');
+          if (oviLight) oviLight.intensity = 2.2;
         }
         window.HiveSystems?.vfx?.burst(this.queen.x, this.queen.z, 0x7e22ce, 18, 0.14, 2.0);
         window.HiveSystems?.vfx?.floatingText?.(this.queen.x, 3.8, this.queen.z, 'ANCRAGE ROYAL RÉTABLI', '#39ff14', false);
@@ -32509,11 +40850,53 @@
       }
     }
 
+    triggerRoyalCry() {
+      if (!this.queen || this.queen.isDestroyed) return;
+      if (this.royalCryCooldown > 0) {
+        showToast(`Cri Royal en recharge (${Math.ceil(this.royalCryCooldown)}s).`);
+        return;
+      }
+      this.royalCryCooldown = this.royalCryMaxCooldown;
+      audioManager.playRoyalCry?.(this.queen.x, this.queen.z);
+      rendererEngine.addScreenShake?.(0.5, 0.35);
+      window.HiveSystems?.vfx?.hiveSynapticRipple?.(this.queen.x, this.queen.z, 0xa855f7, 18);
+      window.HiveSystems?.vfx?.ring?.(this.queen.x, this.queen.z, 0xa855f7, 8);
+
+      (window.gameInstance?.humans || []).forEach((h) => {
+        if (h.isIncapacitated || h.isCocooned || h.isSynthetic?.()) return;
+        if (Math.hypot(h.x - this.queen.x, h.z - this.queen.z) <= 18.0) {
+          h.panicTimer = 5.0;
+          h.aiState = 'FLEE';
+          h.stress = Math.min(100, (h.stress || 0) + 45);
+          window.HiveSystems?.vfx?.floatingText?.(h.x, 2.8, h.z, 'TERREUR ROYALE !', '#a855f7', false);
+        }
+      });
+
+      this.rtsUnits.forEach((unit) => {
+        if (!unit.isDestroyed) {
+          unit.royalFuryTimer = 8.0;
+          window.HiveSystems?.vfx?.burst?.(unit.x, unit.z, 0xa855f7, 10, 0.12, 1.0);
+        }
+      });
+      showToast('CRI ROYAL DE LA REINE [C] : Essaim galvanisé (+35% Vit, +30% Dégâts) & Terreur humaine !');
+      this.log('[CRI ROYAL] Impulsion phéromonale de la Reine : essaim en frénésie.');
+      this.updateStats();
+    }
+
+    rallyRoyalGuard() {
+      const center = this.ovipositorPos || this.queen;
+      if (!center) return;
+      this.placePheromoneOrder(center.x, center.z, 'ROYAL_GUARD');
+      audioManager.playQueenRoar?.();
+      showToast('GARDE ROYALE [G] : L\'essaim converge pour défendre l\'ovipositeur !');
+    }
+
     executePossessedAttack(targetEnemy = null) {
       if (!this.possessedUnit || this.possessedUnit.isDestroyed) return;
       const humans = window.gameInstance?.humans || [];
       const unit = this.possessedUnit;
-      const isQueen = unit.caste === 'queen';
+      if ((unit.attackCooldown || 0) > 0) return;
+      const isQueen = ['queen', 'empress', 'matriarch_queen'].includes(unit.caste);
       const maxReach = isQueen ? 7.5 : (unit.attackRange + 2.5);
 
       let target = targetEnemy;
@@ -32536,16 +40919,17 @@
         audioManager.playBoneCrunch?.();
         audioManager.playWetImpact?.(unit.x, unit.z);
         rendererEngine.addScreenShake?.(0.4, 0.28);
+        const royalDmg = unit.caste === 'empress' ? 235 : Math.max(180, unit.damage || 180);
         const cleaveVictims = humans.filter((h) => (
           !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - unit.x, h.z - unit.z) <= 7.0
         ));
         cleaveVictims.forEach((victim) => {
-          victim.takeDamage(180, unit);
+          victim.takeDamage(royalDmg, unit);
           victim.staggerTimer = 0.6;
           window.HiveSystems?.vfx?.burst(victim.x, victim.z, 0xb91c1c, 18, 0.16, 1.6);
-          window.HiveSystems?.vfx?.floatingText?.(victim.x, 2.5, victim.z, '-180 BROYAGE ROYAL', '#a855f7', true);
+          window.HiveSystems?.vfx?.floatingText?.(victim.x, 2.5, victim.z, `-${royalDmg} BROYAGE ROYAL`, '#a855f7', true);
         });
-        showToast('BALAYAGE ROYAL DÉVASTATEUR !');
+        showToast(unit.caste === 'empress' ? 'BALAYAGE IMPÉRIAL DÉVASTATEUR !' : 'BALAYAGE ROYAL DÉVASTATEUR !');
       } else if (unit.caste === 'spitter') {
         audioManager.playAcidSizzle?.();
         const applySpitHit = () => {
@@ -32593,6 +40977,68 @@
         window.HiveSystems?.vfx?.burst(target.x, target.z, 0xa855f7, 20, 0.15, 1.6);
         window.HiveSystems?.vfx?.floatingText?.(target.x, 2.6, target.z, `-${unit.damage} CHOC ROYAL`, '#a855f7', true);
         showToast(`FRAPPE ROYALE DE ${unit.caste.toUpperCase()} !`);
+      } else if (unit.caste === 'carrier') {
+        audioManager.playBoneCrunch?.();
+        audioManager.playWetImpact?.(unit.x, unit.z);
+        target.takeDamage(unit.damage, unit);
+        target.staggerTimer = 0.8;
+        const activeSwarmers = (this.rtsUnits || []).filter((u) => !u.isDestroyed && (u.caste === 'swarmer' || u.caste === 'swarmers')).length;
+        if (activeSwarmers < 6) {
+          const sw = new HiveUnit(Date.now() + this.rtsUnits.length, 'swarmer', unit.x + 1.1, unit.z + 0.8);
+          sw.createMesh();
+          this.rtsUnits.push(sw);
+          this.updateStats?.();
+          showToast('FRAPPE DU CARRIER & LARGAGE D’UN SWARMER DORSAL !');
+        } else {
+          showToast('FRAPPE MATRICIELLE DU CARRIER !');
+        }
+        window.HiveSystems?.vfx?.burst(target.x, target.z, 0xa3e635, 20, 0.15, 1.6);
+      } else if (unit.caste === 'ravager') {
+        audioManager.playBoneCrunch?.();
+        audioManager.playWetImpact?.(unit.x, unit.z);
+        rendererEngine.addScreenShake?.(0.34, 0.22);
+        const scytheTargets = humans.filter((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - unit.x, h.z - unit.z) <= 3.8);
+        scytheTargets.forEach((st) => {
+          const dmg = Math.round(unit.damage * 1.35);
+          st.takeDamage(dmg, unit);
+          st.staggerTimer = 0.9;
+          window.HiveSystems?.vfx?.burst(st.x, st.z, 0xef4444, 22, 0.16, 1.7);
+          window.HiveSystems?.vfx?.floatingText?.(st.x, 2.5, st.z, `-${dmg} LAMES BRACHIALES`, '#ef4444', true);
+        });
+        showToast('FAUCHAGE AUX LAMES BRACHIALES DU RAVAGER !');
+      } else if (['prowler', 'lurker', 'stalker'].includes(unit.caste)) {
+        audioManager.playXenoHiss?.(unit.x, unit.z);
+        audioManager.playWetImpact?.(target.x, target.z);
+        const dmg = Math.round(unit.damage * 1.4);
+        target.takeDamage(dmg, unit);
+        target.staggerTimer = 0.95;
+        window.HiveSystems?.vfx?.burst(target.x, target.z, 0x39ff14, 18, 0.14, 1.6);
+        window.HiveSystems?.vfx?.floatingText?.(target.x, 2.5, target.z, `-${dmg} BOND D'EMBUSCADE`, '#39ff14', true);
+        showToast(`BOND PRÉDATEUR DU ${unit.caste.toUpperCase()} !`);
+      } else if (['burster', 'boiler'].includes(unit.caste)) {
+        audioManager.playAcidSizzle?.();
+        const acidTargets = humans.filter((h) => !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - target.x, h.z - target.z) <= 4.2);
+        acidTargets.forEach((at) => {
+          at.takeDamage(unit.damage, unit, 'acid');
+          window.HiveSystems?.vfx?.burst(at.x, at.z, 0xa3e635, 16, 0.15, 1.5);
+        });
+        window.HiveSystems?.vfx?.spawnAcidPool?.(target.x, target.z, 3.6, 10);
+        window.HiveSystems?.vfx?.ring?.(target.x, target.z, 0xa3e635, 4.2);
+        showToast(`RUPTURE CAUSTIQUE DU ${unit.caste.toUpperCase()} !`);
+      } else if (unit.caste === 'offspring') {
+        audioManager.playWetImpact?.(target.x, target.z);
+        target.takeDamage(unit.damage, unit);
+        unit.hp = Math.min(unit.maxHp, unit.hp + 35);
+        window.HiveSystems?.vfx?.burst(target.x, target.z, 0xa855f7, 18, 0.14, 1.5);
+        window.HiveSystems?.vfx?.floatingText?.(unit.x, 2.6, unit.z, '+35 SIPHON Z-01', '#a855f7', true);
+        showToast('SIPHON MUTAGÈNE Z-01 DE L\'OFFSPRING !');
+      } else if (unit.caste === 'worker') {
+        audioManager.playAcidSizzle?.();
+        target.takeDamage(unit.damage, unit);
+        target.staggerTimer = 2.2;
+        window.HiveSystems?.vfx?.burst(target.x, target.z, 0x39ff14, 14, 0.12, 1.2);
+        window.HiveSystems?.vfx?.floatingText?.(target.x, 2.3, target.z, 'ENTRAVÉ PAR LA RÉSINE !', '#39ff14', true);
+        showToast('JET DE RÉSINE ENTRAPANTE DE L\'OUVRIÈRE !');
       } else {
         audioManager.playBoneCrunch?.();
         audioManager.playWetImpact?.(target.x, target.z);
@@ -32702,19 +41148,25 @@
 
       // PALIMPSESTE activates a final mixed response force.
       if (window.gameInstance) {
+        const briareos = new HumanAI(201, 'synthetic', -42, -38, 'BRIAREOS-7 — synthétique de siège');
+        briareos.bossId = 'BRIAREOS_7';
+        briareos.hp = briareos.maxHp = 520;
+        briareos.bossPhase = 1;
+        briareos.bossShield = briareos.maxBossShield = 180;
+        this.briareosBoss = briareos;
+        window.HiveSystems?.unlockCodex?.(['briareos_7', 'codex_palimpseste']);
         const responseForce = [
-          new HumanAI(201, 'synthetic', -42, -38, 'BRIAREOS-7 — synthétique de siège'),
+          briareos,
           new HumanAI(202, 'incinerator', -24, 34, 'Opératrice thermique Sava Rhee'),
           new HumanAI(204, 'smartgunner', 38, -26, 'Artilleur gyro Kade Mercer'),
           new HumanAI(205, 'marine', -6, 18, 'Fusilier orbital Niko Vale'),
-          new HumanAI(206, 'exosuit', 22, -42, 'MANTIS-4 — exosquelette KAPPA'),
-          new HumanAI(207, 'powerloader', -36, 12, 'Élévateur P-5000 Caterpillar — Chef de pont Jansen'),
-          new HumanAI(208, 'marine', 12, -28, 'Tourelle sentinelle UA 571-C (Opérateur Novak)')
+          new HumanAI(208, 'sentry_turret', 12, -28, 'Tourelle autonome KAPPA-7 (Secteur Nord)'),
+          new HumanAI(209, 'uscm_combat_medic', -14, 24, 'Infirmier Tactique KAPPA Morales'),
+          new HumanAI(210, 'weyland_director_officer', -36, -24, 'Directrice IRISE Elian Torv')
         ];
-        this.mantisBoss = responseForce[4];
-        this.mantisBoss.bossId = 'MANTIS_4';
-        this.mantisBoss.bossPhase = 1;
-        this.mantisBoss.bossShield = 260;
+        this.mantisBoss = null;
+        this.heavyBossForceSpawned = false;
+        this.rtsWaveTimer = 0;
         const asterState = window.gameInstance.campaignCharacters.asterRho;
         if (asterState.alive && !asterState.usedAsHost) {
           const aster = new HumanAI(203, 'commando', 2, -48, 'Surveillante Aster Rho');
@@ -32722,6 +41174,7 @@
           aster.maskAttachments = asterState.maskAttachments;
           aster.hostEligibility = aster.maskAttachments > 0 ? 'protected' : 'viable';
           responseForce.push(aster);
+          window.HiveSystems?.unlockCodex?.(['aster_rho', 'codex_mnemosyne', 'codex_reseau_securite']);
         }
         const occupiedSpawns = [];
         responseForce.forEach((enemy, index) => {
@@ -32733,7 +41186,6 @@
           occupiedSpawns.push(spawn);
           enemy.createMesh();
         });
-        this.decorateMantisBoss();
         window.gameInstance.humans.push(...responseForce);
       }
 
@@ -32747,6 +41199,15 @@
         relay.position.set(position.x, 2, position.z);
         relay.userData.relayIndex = index;
         relay.userData.isolated = false;
+        relay.userData.corruptProgress = 0;
+        // Wave 23 : Balise verticale lumineuse PALIMPSESTE (rouge actif -> vert isolé)
+        const beamMesh = new THREE.Mesh(
+          new THREE.CylinderGeometry(0.18, 0.42, 16, 10, 1, true),
+          new THREE.MeshBasicMaterial({ color: 0xef4444, transparent: true, opacity: 0.24, side: THREE.DoubleSide, depthWrite: false })
+        );
+        beamMesh.name = 'relay_beacon_beam';
+        beamMesh.position.y = 8;
+        relay.add(beamMesh);
         rendererEngine.propsGroup.add(relay);
         this.relayMeshes.push(relay);
         window.HiveSystems?.vfx?.ring(position.x, position.z, 0xef4444, 4);
@@ -32754,13 +41215,21 @@
 
       const difficulty = window.gameInstance?.campaignConfig?.difficulty || 'survivor';
       this.purgeRemaining = difficulty === 'story' ? 330 : (difficulty === 'nightmare' ? 180 : 240);
+      this.cameraFocus = { x: this.queen.x - 10, z: this.queen.z - 8 };
+      const focusBtn = document.getElementById('btn-rts-focus-queen');
+      if (focusBtn) focusBtn.onclick = () => this.focusCameraOnQueen();
+      const cryBtn = document.getElementById('btn-royal-cry');
+      if (cryBtn) cryBtn.onclick = () => this.triggerRoyalCry();
+      const guardBtn = document.getElementById('btn-royal-guard');
+      if (guardBtn) guardBtn.onclick = () => this.rallyRoyalGuard();
       this.updateHUD();
       this.updateStats();
+      this.updateRtsTacticalMonitor();
       this.log(`[RUCHE] La Reine issue de ${window.gameInstance?.royalCycleRecord?.hostName || 'l’hôte royal'} est attachée à son ovipositeur.`);
       this.log(`[LIGNÉE] Le ${foundingCaste.toUpperCase()} de l’acte IV constitue l’unique adulte initial.`);
-      this.log('[MANTIS-4] Phase 1 : deux réseaux hydrauliques protègent encore le châssis.');
-      this.log('[PALIMPSESTE] Trois relais pilotent la purge. Posez trois ordres INFEST distincts.');
-      window.HiveSystems?.setMission(5, 0, 'Désactiver trois relais de PALIMPSESTE avec des impulsions INFEST.');
+      this.log('[BRIAREOS-7] Synthétique de siège IRISE déployé en interception immédiate.');
+      this.log('[PALIMPSESTE] Trois relais pilotent la purge. Envoyez vos unités corrompre les relais [4] INFEST.');
+      window.HiveSystems?.setMission(5, 0, 'Envoyer vos unités corrompre les 3 relais PALIMPSESTE (ordre INFEST [4]).');
       window.HiveSystems?.narrative('PALIMPSESTE', 'Autodestruction confirmée. Toute vie biologique sera effacée avec les archives.');
     }
 
@@ -32770,7 +41239,7 @@
       document.getElementById('bio-title').textContent = isAttached
         ? 'RÉSEAU SYNAPTIQUE — REINE ANCRÉE À L’OVIPOSITEUR'
         : 'RÉSEAU SYNAPTIQUE — REINE DE GUERRE DÉTACHÉE (COMBAT DIRECT)';
-      document.getElementById('stage-instructions').innerHTML = '<strong>Commandement de la Ruche :</strong><br><br>• <strong>Q / W / E / R</strong> : ordres phéromonaux (Chasser, Capturer, Défendre, Infester).<br>• <strong>X</strong> : détacher / réarrimer la Reine de son ovipositeur (Aliens 1986).<br>• <strong>P</strong> : synchronisation synaptique directe (ZQSD + ESPACE pour attaquer).<br>• La Reine doit être ancrée à l’ovipositeur pour féconder les cocons.<br>• Détachée, la Reine devient un béhémoth de guerre (180 dégâts de zone).';
+      document.getElementById('stage-instructions').innerHTML = '<strong>Commandement de la Ruche :</strong><br><br>• <strong>ZQSD / Flèches</strong> : déplacer librement la caméra tactique (<strong>[H]</strong> recentrer Reine).<br>• <strong>Clic-Gauche / Clic-Droit</strong> : poser l’ordre phéromonal actif ou ordre contextuel (HUNT / INFEST / RUSH).<br>• <strong>1 à 5</strong> : modes phéromonaux (Chasser, Capturer, Défendre, Infester, Rush) · <strong>[G]</strong> Garde Royale · <strong>[C]</strong> Cri Royal.<br>• <strong>[X]</strong> : détacher / réarrimer la Reine · <strong>[P]</strong> : contrôle synaptique direct (ESPACE attaquer).';
       setHudBar('vital', 'INTÉGRITÉ REINE', this.queen ? (this.queen.hp / this.queen.maxHp) * 100 : 100);
       const actionsContainer = document.getElementById('action-buttons-container');
       const oviBtnLabel = isAttached
@@ -32782,7 +41251,7 @@
       const oviBtnBorder = isAttached ? '#a855f7' : '#39ff14';
 
       actionsContainer.innerHTML = `
-        <button type="button" id="btn-toggle-ovipositor" class="act-btn" style="border-color: ${oviBtnBorder}; background: ${oviBtnBg}; font-weight: bold;">${oviBtnLabel}</button>
+        <button type="button" id="btn-toggle-ovipositor" class="act-btn" style="border-color: ${oviBtnBorder}; background: ${oviBtnBg}; font-weight: bold;"><span class="act-btn-label">${oviBtnLabel}</span></button>
         <button type="button" id="btn-spawn-drone" class="act-btn">CYCLE DRONE — HÔTE STANDARD (30 Bio)</button>
         <button type="button" id="btn-spawn-runner" class="act-btn">CYCLE RUNNER — HÔTE QUADRUPÈDE (30 Bio)</button>
         <button type="button" id="btn-spawn-warrior" class="act-btn">CYCLE WARRIOR — HÔTE COMMANDO/BLINDÉ (45 Bio)</button>
@@ -32790,11 +41259,15 @@
         <button type="button" id="btn-spawn-prowler" class="act-btn">SPÉCIALISER DRONE EN PROWLER (40 Bio)</button>
         <button type="button" id="btn-spawn-spitter" class="act-btn">SPÉCIALISER DRONE EN SPITTER (50 Bio)</button>
         <button type="button" id="btn-spawn-burster" class="act-btn">MUTER RUNNER/DRONE EN BURSTER ACIDE (35 Bio)</button>
+        <button type="button" id="btn-spawn-boiler" class="act-btn">MUTER SPITTER/BURSTER EN BOILER (55 Bio)</button>
         <button type="button" id="btn-spawn-crusher" class="act-btn">MUTER RUNNER/WARRIOR EN CRUSHER (75 Bio)</button>
+        <button type="button" id="btn-spawn-ravager" class="act-btn">MUE D’UN WARRIOR EN RAVAGER (85 Bio)</button>
         <button type="button" id="btn-spawn-praetorian" class="act-btn">MUE D’UN WARRIOR EN PRAETORIAN (80 Bio)</button>
+        <button type="button" id="btn-spawn-carrier" class="act-btn">MUE D’UN PRAETORIAN EN CARRIER (95 Bio)</button>
         <button type="button" id="btn-spawn-palatine" class="act-btn">GÉLÉE ROYALE : ÉLITE PALATINE (110 Bio)</button>
         <button type="button" id="btn-spawn-offspring" class="act-btn">MUTAGÈNE Z-01 : OFFSPRING (95 Bio)</button>
-        <button type="button" id="btn-final-conquest" class="act-btn" disabled style="border-color: #39ff14; background: rgba(57,255,20,0.24);">ISOLER PALIMPSESTE ET CHOISIR UNE FIN</button>
+        <button type="button" id="btn-evolve-empress" class="act-btn" style="border-color: #a855f7; background: rgba(168,85,247,0.18);">ASCENSION IMPÉRATRICE SUPRÊME (140 Bio)</button>
+        <button type="button" id="btn-final-conquest" class="act-btn" disabled style="border-color: #39ff14; background: rgba(57,255,20,0.24);"><span class="act-btn-label">ISOLER PALIMPSESTE ET CHOISIR UNE FIN</span></button>
       `;
 
       document.getElementById('btn-toggle-ovipositor').onclick = () => this.toggleQueenOvipositor();
@@ -32805,15 +41278,53 @@
       document.getElementById('btn-spawn-prowler').onclick = () => this.spawnUnit('prowler', 40);
       document.getElementById('btn-spawn-spitter').onclick = () => this.spawnUnit('spitter', 50);
       document.getElementById('btn-spawn-burster').onclick = () => this.spawnUnit('burster', 35);
+      document.getElementById('btn-spawn-boiler').onclick = () => this.spawnUnit('boiler', 55);
       document.getElementById('btn-spawn-crusher').onclick = () => this.spawnUnit('crusher', 75);
+      document.getElementById('btn-spawn-ravager').onclick = () => this.spawnUnit('ravager', 85);
       document.getElementById('btn-spawn-praetorian').onclick = () => this.spawnUnit('praetorian', 80);
+      document.getElementById('btn-spawn-carrier').onclick = () => this.spawnUnit('carrier', 95);
       document.getElementById('btn-spawn-palatine').onclick = () => this.spawnUnit('palatine', 110);
       document.getElementById('btn-spawn-offspring').onclick = () => this.spawnUnit('offspring', 95);
+      document.getElementById('btn-evolve-empress').onclick = () => this.evolveQueenToEmpress();
       document.getElementById('btn-final-conquest').onclick = () => this.completeConquest();
+      enrichActionButtonsWithSquareIcons(actionsContainer);
+    }
+
+    evolveQueenToEmpress() {
+      if (!this.queen || this.queen.isDestroyed) return;
+      if (this.queen.caste === 'empress') {
+        showToast('La Reine a déjà atteint l’Ascension d’Impératrice Suprême (5.8m).');
+        return;
+      }
+      if (this.biomass < 140) {
+        showToast('Biomasse insuffisante : 140 Bio requise pour l’Ascension Impératrice.');
+        return;
+      }
+      this.biomass -= 140;
+      this.queen.caste = 'empress';
+      this.queen.maxHp = 1850;
+      this.queen.hp = Math.min(1850, this.queen.hp + 650);
+      this.queen.damage = 195;
+      this.queen.attackRange = 6.0;
+      if (!this.queen.attachedToOvipositor) this.queen.speed = 0.42;
+      if (this.queen.mesh) {
+        rendererEngine.removeObject(this.queen.mesh);
+      }
+      this.queen.createMesh();
+      audioManager.playQueenRoar?.();
+      rendererEngine.addScreenShake?.(0.45, 0.35);
+      window.HiveSystems?.vfx?.ring?.(this.queen.x, this.queen.z, 0xa855f7, 7.5);
+      window.HiveSystems?.vfx?.burst?.(this.queen.x, this.queen.z, 0xa855f7, 36, 0.22, 2.4);
+      window.HiveSystems?.unlockCodex?.(['codex_empress_ravager', 'codex_royal_pheromone_aura']);
+      window.HiveSystems?.narrative?.('IMPÉRATRICE // RÉSONANCE SYNAPTIQUE', 'La Reine Mère franchit le seuil impérial (5.8m) : aura phéromonale maximale activée sur toute la Ruche.', 5000);
+      this.log('[ASCENSION IMPÉRATRICE] La Reine Mère mute en Impératrice Suprême (5.8m, 1850 PV).');
+      showToast('ASCENSION ACCOMPLIE : REINE MÈRE -> IMPÉRATRICE SUPRÊME (5.8m) !');
+      this.updateHUD();
+      this.updateStats();
     }
 
     isArmoredHost(host) {
-      return ['commando', 'smartgunner', 'gyro', 'marine'].includes(host?.type);
+      return ARMORED_HOST_TYPES.includes(host?.type);
     }
 
     findCompatibleHost(caste) {
@@ -32833,14 +41344,22 @@
         prowler: ['drone'],
         spitter: ['drone'],
         burster: ['runner', 'drone'],
+        boiler: ['spitter', 'burster'],
         crusher: ['warrior', 'runner'],
+        ravager: ['warrior'],
         praetorian: ['warrior'],
+        carrier: ['praetorian'],
         palatine: ['praetorian']
       };
       const allowed = precursorMap[caste] || ['drone'];
-      return this.rtsUnits.find((unit) => (
-        !unit.isDestroyed && allowed.includes(unit.caste)
-      )) || null;
+      const candidates = this.rtsUnits.filter((unit) => (
+        !unit.isDestroyed && unit !== this.possessedUnit && allowed.includes(unit.caste)
+      ));
+      if (!candidates.length) return null;
+      const qx = this.queen?.x || 0;
+      const qz = this.queen?.z || 0;
+      candidates.sort((a, b) => Math.hypot(a.x - qx, a.z - qz) - Math.hypot(b.x - qx, b.z - qz));
+      return candidates[0];
     }
 
     canBeginCycle(caste, cost) {
@@ -32852,6 +41371,34 @@
       ) return false;
       if (['drone', 'runner', 'warrior', 'offspring'].includes(caste)) return Boolean(this.findCompatibleHost(caste));
       return Boolean(this.findSpecializationPrecursor(caste));
+    }
+
+    getCycleBlockReason(caste, cost) {
+      if (this.queen?.isDestroyed) return 'Reine détruite.';
+      if (!this.queen?.attachedToOvipositor) return 'Réarrimez la Reine à l’ovipositeur [X] pour incuber.';
+      if (this.incubationCycles.filter((cycle) => cycle.isActive).length >= 3) return 'Nurserie saturée (3/3 cycles actifs).';
+      if (this.biomass < cost) return `Biomasse insuffisante (${Math.floor(this.biomass)}/${cost} Bio).`;
+      if (['drone', 'runner', 'warrior', 'offspring'].includes(caste)) {
+        if (!this.findCompatibleHost(caste)) {
+          const req = caste === 'runner'
+            ? 'hôte quadrupède cocoonisé'
+            : (caste === 'warrior'
+              ? 'hôte blindé/commando cocoonisé'
+              : (caste === 'offspring' ? 'hôte viable cocoonisé (Z-01)' : 'hôte humanoïde standard cocoonisé'));
+          return `Requis : ${req}.`;
+        }
+        return `Prêt — lancer le cycle ${caste.toUpperCase()} (${cost} Bio).`;
+      }
+      if (!this.findSpecializationPrecursor(caste)) {
+        const precursorReq = {
+          worker: 'DRONE', prowler: 'DRONE', spitter: 'DRONE',
+          burster: 'RUNNER ou DRONE', boiler: 'SPITTER ou BURSTER',
+          crusher: 'WARRIOR ou RUNNER', ravager: 'WARRIOR',
+          praetorian: 'WARRIOR', carrier: 'PRAETORIAN', palatine: 'PRAETORIAN'
+        };
+        return `Requis : précurseur mature (${precursorReq[caste] || 'DRONE'}) libre.`;
+      }
+      return `Prêt — spécialiser en ${caste.toUpperCase()} (${cost} Bio).`;
     }
 
     spawnUnit(caste, cost) {
@@ -32886,8 +41433,11 @@
           prowler: 'DRONE',
           spitter: 'DRONE',
           burster: 'RUNNER ou DRONE',
+          boiler: 'SPITTER ou BURSTER',
           crusher: 'WARRIOR ou RUNNER',
+          ravager: 'WARRIOR',
           praetorian: 'WARRIOR',
+          carrier: 'PRAETORIAN',
           palatine: 'PRAETORIAN'
         };
         showToast(`Spécialisation impossible : précurseur mature (${precursorReq[caste] || 'DRONE'}) requis.`);
@@ -32924,13 +41474,13 @@
 
       const durations = {
         drone: 14, runner: 12, warrior: 17, worker: 10,
-        prowler: 12, spitter: 14, burster: 11, crusher: 20,
-        praetorian: 20, palatine: 24, offspring: 22
+        prowler: 12, spitter: 14, burster: 11, boiler: 15, crusher: 20,
+        ravager: 19, praetorian: 20, carrier: 22, palatine: 24, offspring: 22
       };
       const maxIntegrities = {
         drone: 150, runner: 140, warrior: 190, worker: 120,
-        prowler: 160, spitter: 150, burster: 130, crusher: 260,
-        praetorian: 240, palatine: 300, offspring: 250
+        prowler: 160, spitter: 150, burster: 130, boiler: 165, crusher: 260,
+        ravager: 250, praetorian: 240, carrier: 270, palatine: 300, offspring: 250
       };
 
       const cycle = new BiologicalCycleEntity({
@@ -32951,11 +41501,30 @@
           const unit = new HiveUnit(Date.now() + this.rtsUnits.length, caste, spawn.x, spawn.z);
           unit.createMesh();
           this.rtsUnits.push(unit);
+          const codexByCaste = {
+            drone: ['drone', 'codex_drone'],
+            runner: ['runner', 'codex_runner'],
+            warrior: ['warrior', 'codex_warrior'],
+            worker: ['worker', 'codex_worker'],
+            spitter: ['spitter', 'codex_spitter'],
+            praetorian: ['praetorian', 'codex_praetorian'],
+            prowler: ['prowler', 'codex_castes_etendues'],
+            burster: ['burster', 'codex_castes_etendues'],
+            boiler: ['codex_boiler_carrier', 'codex_castes_etendues'],
+            crusher: ['crusher', 'codex_castes_etendues'],
+            ravager: ['codex_empress_ravager', 'codex_castes_etendues'],
+            carrier: ['codex_boiler_carrier', 'codex_castes_etendues'],
+            palatine: ['palatine', 'codex_castes_etendues'],
+            offspring: ['offspring', 'codex_castes_etendues']
+          };
+          window.HiveSystems?.unlockCodex?.(codexByCaste[caste] || [caste, 'codex_castes_etendues']);
           this.updateStats();
+          audioManager.playRtsUnitHatched?.(caste, spawn.x, spawn.z);
           window.HiveSystems?.vfx?.burst(spawn.x, spawn.z, 0x39ff14, 24, 0.14, 1.5);
           this.log(`[NAISSANCE] ${caste.toUpperCase()} mature ; le cycle exposé a survécu.`);
         },
         onFail: (failedCycle) => {
+          audioManager.playXenoDeathScreech?.();
           this.log(`[ÉCHEC BIOLOGIQUE] ${caste.toUpperCase()} détruit pendant ${failedCycle.state}.`);
           this.updateStats();
         }
@@ -32963,6 +41532,8 @@
       cycle.createMesh();
       this.incubationCycles.push(cycle);
       this.updateStats();
+      audioManager.playOvipositorLay?.(this.queen.x, this.queen.z);
+      window.HiveSystems?.vfx?.burst(this.queen.x, this.queen.z, 0x9d4edd, 20, 0.14, 2.0);
       window.HiveSystems?.vfx?.ring(originX, originZ, 0xa855f7, 3.2);
     }
 
@@ -32970,53 +41541,73 @@
       const biomassElement = document.getElementById('hive-biomass');
       const unitElement = document.getElementById('hive-units');
       if (biomassElement) biomassElement.textContent = this.biomass;
-      if (unitElement) unitElement.textContent = this.rtsUnits.filter((unit) => !unit.isDestroyed).length;
+      const aliveUnits = this.rtsUnits.filter((unit) => !unit.isDestroyed).length;
+      const activeCycles = this.incubationCycles.filter((cycle) => cycle.isActive).length;
+      if (unitElement) {
+        unitElement.textContent = activeCycles > 0
+          ? `${aliveUnits} (+${activeCycles} cycle${activeCycles > 1 ? 's' : ''})`
+          : String(aliveUnits);
+      }
       const biomassPercent = Math.max(0, Math.min(100, (this.biomass / 220) * 100));
       setHudBar('sec', 'BIOMASSE DISPONIBLE', biomassPercent, this.biomass);
-      const droneButton = document.getElementById('btn-spawn-drone');
-      const workerButton = document.getElementById('btn-spawn-worker');
-      const runnerButton = document.getElementById('btn-spawn-runner');
-      const warriorButton = document.getElementById('btn-spawn-warrior');
-      const spitterButton = document.getElementById('btn-spawn-spitter');
-      const praetorianButton = document.getElementById('btn-spawn-praetorian');
-      const prowlerButton = document.getElementById('btn-spawn-prowler');
-      const bursterButton = document.getElementById('btn-spawn-burster');
-      const crusherButton = document.getElementById('btn-spawn-crusher');
-      const palatineButton = document.getElementById('btn-spawn-palatine');
-      const offspringButton = document.getElementById('btn-spawn-offspring');
+      const empressButton = document.getElementById('btn-evolve-empress');
       const conquestButton = document.getElementById('btn-final-conquest');
       const oviButton = document.getElementById('btn-toggle-ovipositor');
       if (oviButton) {
         const isAttached = Boolean(this.queen?.attachedToOvipositor);
-        oviButton.textContent = isAttached
+        const oviText = isAttached
           ? 'DÉTACHER LA REINE DE L’OVIPOSITEUR [X]'
           : 'RÉARRIMER LA REINE À L’OVIPOSITEUR [X]';
+        const oviSpan = oviButton.querySelector('.act-btn-label') || oviButton.querySelector('span:not(.action-sq-icon):not(.key-badge)') || oviButton.querySelector('span');
+        if (oviSpan) oviSpan.textContent = oviText;
+        else oviButton.textContent = oviText;
         oviButton.style.borderColor = isAttached ? '#a855f7' : '#39ff14';
         oviButton.style.background = isAttached ? 'rgba(168,85,247,0.24)' : 'rgba(57,255,20,0.24)';
       }
-      if (droneButton) droneButton.disabled = !this.canBeginCycle('drone', 30);
-      if (workerButton) workerButton.disabled = !this.canBeginCycle('worker', 25);
-      if (runnerButton) runnerButton.disabled = !this.canBeginCycle('runner', 30);
-      if (warriorButton) warriorButton.disabled = !this.canBeginCycle('warrior', 45);
-      if (prowlerButton) prowlerButton.disabled = !this.canBeginCycle('prowler', 40);
-      if (spitterButton) spitterButton.disabled = !this.canBeginCycle('spitter', 50);
-      if (bursterButton) bursterButton.disabled = !this.canBeginCycle('burster', 35);
-      if (crusherButton) crusherButton.disabled = !this.canBeginCycle('crusher', 75);
-      if (praetorianButton) praetorianButton.disabled = !this.canBeginCycle('praetorian', 80);
-      if (palatineButton) palatineButton.disabled = !this.canBeginCycle('palatine', 110);
-      if (offspringButton) offspringButton.disabled = !this.canBeginCycle('offspring', 95);
+      const spawnDefs = [
+        ['btn-spawn-drone', 'drone', 30],
+        ['btn-spawn-worker', 'worker', 25],
+        ['btn-spawn-runner', 'runner', 30],
+        ['btn-spawn-warrior', 'warrior', 45],
+        ['btn-spawn-prowler', 'prowler', 40],
+        ['btn-spawn-spitter', 'spitter', 50],
+        ['btn-spawn-burster', 'burster', 35],
+        ['btn-spawn-boiler', 'boiler', 55],
+        ['btn-spawn-crusher', 'crusher', 75],
+        ['btn-spawn-ravager', 'ravager', 85],
+        ['btn-spawn-praetorian', 'praetorian', 80],
+        ['btn-spawn-carrier', 'carrier', 95],
+        ['btn-spawn-palatine', 'palatine', 110],
+        ['btn-spawn-offspring', 'offspring', 95]
+      ];
+      for (const [btnId, caste, cost] of spawnDefs) {
+        const btn = document.getElementById(btnId);
+        if (!btn) continue;
+        btn.disabled = !this.canBeginCycle(caste, cost);
+        btn.title = this.getCycleBlockReason(caste, cost);
+      }
+      if (empressButton) {
+        empressButton.disabled = Boolean(this.queen?.isDestroyed || this.queen?.caste === 'empress' || this.biomass < 140);
+        empressButton.title = this.queen?.caste === 'empress'
+          ? 'Impératrice Suprême déjà active.'
+          : (this.biomass < 140 ? `Biomasse insuffisante (${Math.floor(this.biomass)}/140 Bio).` : 'Faire muter la Reine Mère en Impératrice Suprême (5.8m, 1850 PV).');
+      }
       if (conquestButton) {
         conquestButton.disabled = !this.canCompleteConquest();
         const activeThreats = (window.gameInstance?.humans || []).filter((human) => !human.isCocooned && !human.isIncapacitated).length;
         const bossStatus = this.mantisBoss?.isIncapacitated
           ? 'MANTIS NEUTRALISÉ'
-          : `MANTIS PHASE ${this.mantisBoss?.bossPhase || 1}`;
+          : (this.mantisBoss ? `MANTIS PHASE ${this.mantisBoss?.bossPhase || 1}` : 'EN APPROCHE ORBITALE');
         const purgeStatus = this.relayCount >= 3 ? 'PURGE INTERROMPUE' : `PURGE ${Math.ceil(this.purgeRemaining)}s`;
-        conquestButton.textContent = `ISOLER PALIMPSESTE — RELAIS ${this.relayCount}/3 · ${bossStatus} · MENACES ${activeThreats} · ${purgeStatus}`;
+        const conquestText = `ISOLER PALIMPSESTE — RELAIS ${this.relayCount}/3 · ${bossStatus} · MENACES ${activeThreats} · ${purgeStatus}`;
+        const conquestSpan = conquestButton.querySelector('.act-btn-label') || conquestButton.querySelector('span:not(.action-sq-icon):not(.key-badge)') || conquestButton.querySelector('span');
+        if (conquestSpan) conquestSpan.textContent = conquestText;
+        else conquestButton.textContent = conquestText;
         conquestButton.title = conquestButton.disabled
           ? 'Neutralisez les menaces et désactivez les trois relais.'
           : 'Choisir le destin final de la ruche.';
       }
+      this.updateRtsTacticalMonitor();
     }
 
     canCompleteConquest() {
@@ -33042,16 +41633,24 @@
         this.toggleQueenOvipositor();
         return;
       }
+      if (key === 'h') {
+        this.focusCameraOnQueen();
+        return;
+      }
+      if (key === 'c') {
+        this.triggerRoyalCry();
+        return;
+      }
+      if (key === 'g') {
+        this.rallyRoyalGuard();
+        return;
+      }
       if (key === ' ' && pheromoneSystem.possessionMode && this.possessedUnit) {
         this.executePossessedAttack();
         return;
       }
+      // Wave 23 : Raccourcis phéromonaux dédiés [1-5] (libère totalement ZQSD/WASD pour la caméra tactique)
       const commandByKey = {
-        q: 'HUNT',
-        w: 'CAPTURE',
-        e: 'DEFEND',
-        r: 'INFEST',
-        t: 'RUSH',
         '1': 'HUNT',
         '2': 'CAPTURE',
         '3': 'DEFEND',
@@ -33090,7 +41689,7 @@
         let closestDistance = Infinity;
         for (const unit of this.rtsUnits) {
           if (unit.isDestroyed) continue;
-          if (unit.caste === 'queen' && unit.attachedToOvipositor) continue; // La Reine ne peut être incarnée que si détachée
+          if (['queen', 'empress', 'matriarch_queen'].includes(unit.caste) && unit.attachedToOvipositor) continue; // La Reine/Impératrice ne peut être incarnée que si détachée
           const distance = Math.hypot(unit.x - worldPoint.x, unit.z - worldPoint.z);
           if (distance < closestDistance) {
             closestUnit = unit;
@@ -33100,7 +41699,9 @@
         if (closestUnit && closestDistance <= 8.5) {
           this.possessedUnit = closestUnit;
           this.possessedMoveTarget = null;
-          const unitTitle = closestUnit.caste === 'queen' ? 'REINE DE GUERRE DÉTACHÉE' : closestUnit.caste.toUpperCase();
+          const unitTitle = closestUnit.caste === 'empress'
+            ? 'IMPÉRATRICE SUPRÊME DÉTACHÉE'
+            : (['queen', 'matriarch_queen'].includes(closestUnit.caste) ? 'REINE DE GUERRE DÉTACHÉE' : closestUnit.caste.toUpperCase());
           this.log(`[SYNAPSE] Contrôle direct du ${unitTitle} #${closestUnit.id}.`);
           showToast(`Contrôle synaptique actif : ${unitTitle} [ZQSD / ESPACE pour attaquer].`);
         } else if (this.possessedUnit) {
@@ -33112,53 +41713,270 @@
         return;
       }
 
-      const colors = { HUNT: 0xef4444, CAPTURE: 0xa855f7, DEFEND: 0x38bdf8, INFEST: 0x39ff14, RUSH: 0xdc2626 };
       const command = pheromoneSystem.activeCommand;
+      this.placePheromoneOrder(worldPoint.x, worldPoint.z, command);
+    }
+
+    handleCanvasRightClick(screenX, screenY) {
+      const worldPoint = rendererEngine.screenToGround(screenX, screenY);
+      if (!worldPoint) return;
+      if (Math.abs(worldPoint.x) > 70 || Math.abs(worldPoint.z) > 70) return;
+
+      if (pheromoneSystem.possessionMode && this.possessedUnit) {
+        const clickedTarget = (window.gameInstance?.humans || []).find((h) => (
+          !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - worldPoint.x, h.z - worldPoint.z) <= 4.5
+        ));
+        if (clickedTarget) {
+          this.executePossessedAttack(clickedTarget);
+        } else {
+          this.possessedMoveTarget = worldPoint;
+          audioManager.playRtsOrderPing?.(worldPoint.x, worldPoint.z);
+          window.HiveSystems?.vfx?.ring?.(worldPoint.x, worldPoint.z, 0x38bdf8, 1.8);
+          showToast('Déplacement synaptique ordonné.');
+        }
+        return;
+      }
+
+      // Clic-droit contextuel RTS : Relais non isolé -> INFEST, Menace humaine -> HUNT, Sol -> RUSH
+      const nearRelay = this.relayMeshes.find((relay) => (
+        !relay.userData.isolated && Math.hypot(relay.position.x - worldPoint.x, relay.position.z - worldPoint.z) <= 11
+      ));
+      if (nearRelay) {
+        this.placePheromoneOrder(nearRelay.position.x, nearRelay.position.z, 'INFEST');
+        showToast('ORDRE CONTEXTUEL : INFESTATION DU RELAIS PALIMPSESTE !');
+        return;
+      }
+
+      const nearThreat = (window.gameInstance?.humans || []).find((h) => (
+        !h.isCocooned && !h.isIncapacitated && Math.hypot(h.x - worldPoint.x, h.z - worldPoint.z) <= 5.5
+      ));
+      if (nearThreat) {
+        this.placePheromoneOrder(nearThreat.x, nearThreat.z, 'HUNT');
+        showToast(`CIBLE PRIORITAIRE VERROUILLÉE : ${nearThreat.name || 'INTRUS'}`);
+        return;
+      }
+
+      this.placePheromoneOrder(worldPoint.x, worldPoint.z, 'RUSH');
+    }
+
+    placePheromoneOrder(x, z, command) {
+      const colors = { HUNT: 0xef4444, CAPTURE: 0xa855f7, DEFEND: 0x38bdf8, INFEST: 0x39ff14, RUSH: 0xdc2626, ROYAL_GUARD: 0xd946ef };
+      const orderColor = colors[command] || 0x39ff14;
       const marker = new THREE.Mesh(
         new THREE.RingGeometry(1.6, 2.6, 24),
-        new THREE.MeshBasicMaterial({ color: colors[command], transparent: true, opacity: 0.8, side: THREE.DoubleSide })
+        new THREE.MeshBasicMaterial({ color: orderColor, transparent: true, opacity: 0.85, side: THREE.DoubleSide })
       );
       marker.rotation.x = -Math.PI / 2;
-      marker.position.set(worldPoint.x, 0.12, worldPoint.z);
+      marker.position.set(x, 0.12, z);
       rendererEngine.scene.add(marker);
-      pheromoneSystem.addZone({ x: worldPoint.x, z: worldPoint.z, command, radius: 18, mesh: marker });
+      pheromoneSystem.addZone({ x, z, command, radius: 18, mesh: marker, timer: 35.0 });
+      audioManager.playRtsOrderPing?.(x, z, command);
+      if (this.queen && !this.queen.isDestroyed) {
+        window.HiveSystems?.vfx?.beam?.(this.queen.x, 3.2, this.queen.z, x, 0.4, z, orderColor, 0.35);
+      }
+      window.HiveSystems?.vfx?.floatingText?.(x, 2.2, z, `ORDRE ${command}`, `#${orderColor.toString(16).padStart(6, '0')}`, false);
+
       if (command === 'INFEST') {
-        resinGrid.addResinPatch(worldPoint.x, worldPoint.z, 5);
+        // Wave 23 : Fin de l'exploit clic-instantané global — l'essaim doit converger et corrompre physiquement le relais
         const relayTarget = this.relayMeshes
           .filter((relay) => !relay.userData.isolated)
           .map((relay) => ({
             relay,
-            distance: Math.hypot(relay.position.x - worldPoint.x, relay.position.z - worldPoint.z)
+            distance: Math.hypot(relay.position.x - x, relay.position.z - z)
           }))
           .sort((left, right) => left.distance - right.distance)[0];
         if (relayTarget && relayTarget.distance <= 11) {
-          const relay = relayTarget.relay;
-          relay.userData.isolated = true;
-          relay?.traverse((child) => {
-            if (!child.isMesh || !child.material || Array.isArray(child.material)) return;
-            if (child.material.emissive) child.material.emissive.setHex(0x39ff14);
-          });
-          this.relayCount = this.relayMeshes.filter((candidate) => candidate.userData.isolated).length;
-          window.HiveSystems?.vfx?.ring(relay.position.x, relay.position.z, 0x39ff14, 5);
-          window.HiveSystems?.updateObjective(5, this.relayCount, this.relayCount < 3
-            ? `Désactiver encore ${3 - this.relayCount} relais de PALIMPSESTE.`
-            : 'Neutraliser les dernières forces de réponse humaine.');
-          this.log(`[PALIMPSESTE] Relais ${this.relayCount}/3 isolé du réseau de purge.`);
-          if (this.relayCount >= 3) {
-            this.log('[PALIMPSESTE] Réseau de purge interrompu. Neutralisez les dernières menaces.');
-            window.HiveSystems?.narrative('PALIMPSESTE', 'Liaison avec le cœur perdue. Autodestruction interrompue.');
+          relayTarget.relay.userData.infestTargeted = true;
+          showToast(`RELAIS PALIMPSESTE R${(relayTarget.relay.userData.relayIndex || 0) + 1} CIBLÉ ! Vos unités convergent pour le corrompre !`);
+          this.log(`[PALIMPSESTE] Relais R${(relayTarget.relay.userData.relayIndex || 0) + 1} marqué pour corruption biologique.`);
+        }
+      }
+      this.log(`[PHÉROMONE ${command}] Marque posée en X:${x.toFixed(1)} Z:${z.toFixed(1)}.`);
+      this.updateStats();
+    }
+
+    focusCameraOnQueen() {
+      if (!this.queen) return;
+      this.cameraFocus = { x: this.queen.x, z: this.queen.z };
+      this.selectRtsUnit(this.queen);
+      audioManager.playRtsUnitSelect?.();
+      showToast('Caméra centrée sur la Reine de la Ruche.');
+    }
+
+    selectRtsUnit(unit) {
+      if (!unit || unit.isDestroyed) return;
+      this.selectedUnit = unit;
+      if (!this.selectionRingMesh) {
+        this.selectionRingMesh = new THREE.Mesh(
+          new THREE.RingGeometry(1.1, 1.45, 28),
+          new THREE.MeshBasicMaterial({ color: 0x39ff14, transparent: true, opacity: 0.85, side: THREE.DoubleSide })
+        );
+        this.selectionRingMesh.rotation.x = -Math.PI / 2;
+        rendererEngine.scene.add(this.selectionRingMesh);
+      }
+      const scaleByCaste = ['queen', 'empress', 'matriarch_queen'].includes(unit.caste) ? 2.6 : (['crusher', 'praetorian', 'palatine', 'offspring', 'ravager', 'carrier'].includes(unit.caste) ? 1.55 : 1.0);
+      this.selectionRingMesh.userData.baseScale = scaleByCaste;
+      this.selectionRingMesh.scale.set(scaleByCaste, scaleByCaste, 1);
+      this.selectionRingMesh.position.set(unit.x, 0.14, unit.z);
+      this.selectionRingMesh.visible = true;
+    }
+
+    selectRtsCaste(caste) {
+      const units = this.rtsUnits.filter((u) => !u.isDestroyed && u.caste === caste);
+      if (!units.length) return;
+      this._casteCycleIdx = this._casteCycleIdx || {};
+      const idx = (this._casteCycleIdx[caste] || 0) % units.length;
+      this._casteCycleIdx[caste] = idx + 1;
+      const unit = units[idx];
+      this.cameraFocus = { x: unit.x, z: unit.z };
+      this.selectRtsUnit(unit);
+      audioManager.playRtsUnitSelect?.();
+      showToast(`Escouade focalisée : ${caste.toUpperCase()} (${idx + 1}/${units.length})`);
+    }
+
+    updateRtsTacticalMonitor() {
+      const timerEl = document.getElementById('rts-purge-timer');
+      const cyclesEl = document.getElementById('rts-cycles-count');
+      const chipsEl = document.getElementById('rts-squad-chips');
+      const queenStatusEl = document.getElementById('rts-queen-status');
+      const bioQuickEl = document.getElementById('rts-bio-quick');
+      const purgeBanner = document.getElementById('muthur-purge-banner');
+      const purgeCd = document.getElementById('muthur-purge-countdown');
+
+      if (queenStatusEl && this.queen) {
+        const qPct = Math.max(0, Math.round((this.queen.hp / (this.queen.maxHp || 1000)) * 100));
+        const royalTitle = this.queen.caste === 'empress' ? 'IMPÉRATRICE' : 'REINE';
+        const stance = this.queen.attachedToOvipositor ? `${royalTitle} ANCRÉE` : `${royalTitle} LIBRE`;
+        const isAttacked = (this.queenUnderAttackTimer || 0) > 0;
+        queenStatusEl.textContent = isAttacked ? `${royalTitle} ATTAQUÉE ! · ${qPct}%` : `${stance} · ${qPct}%`;
+        queenStatusEl.classList.toggle('under-attack', isAttacked);
+      }
+      if (bioQuickEl) {
+        const cocoons = (window.gameInstance?.humans || []).filter((h) => h.isCocooned && !h.isConsumedByCycle).length;
+        const oviRate = (this.queen?.attachedToOvipositor && !this.queen.isDestroyed) ? ' (+3/8s)' : '';
+        bioQuickEl.textContent = `BIO ${Math.round(this.biomass)}/220${oviRate} · HÔTES ${cocoons}`;
+      }
+
+      if (timerEl) {
+        if (this.relayCount >= 3) {
+          timerEl.textContent = 'PURGE STOPPÉE';
+          timerEl.className = 'rts-purge-val safe';
+          if (purgeBanner) purgeBanner.classList.add('hidden');
+        } else {
+          const secs = Math.max(0, Math.ceil(this.purgeRemaining));
+          const m = String(Math.floor(secs / 60)).padStart(2, '0');
+          const s = String(secs % 60).padStart(2, '0');
+          timerEl.textContent = `PURGE ${m}:${s}`;
+          timerEl.className = `rts-purge-val${secs <= 60 ? ' critical' : ''}`;
+          if (purgeBanner && purgeCd) {
+            if (secs < 90 && secs > 0) {
+              purgeBanner.classList.remove('hidden');
+              purgeCd.textContent = `T-${m}:${s}`;
+            } else {
+              purgeBanner.classList.add('hidden');
+            }
           }
         }
       }
-      this.log(`[PHÉROMONE ${command}] Marque posée en X:${worldPoint.x.toFixed(1)} Z:${worldPoint.z.toFixed(1)}.`);
-      this.updateStats();
+
+      for (let i = 0; i < 3; i++) {
+        const diode = document.getElementById(`rts-relay-${i + 1}`);
+        if (diode) {
+          const isolated = Boolean(this.relayMeshes[i]?.userData?.isolated);
+          diode.classList.toggle('isolated', isolated);
+        }
+      }
+
+      if (cyclesEl) {
+        const activeCycles = this.incubationCycles.filter((c) => c.isActive).length;
+        cyclesEl.textContent = `CYCLES ${activeCycles}/3`;
+      }
+
+      const cryBtn = document.getElementById('btn-royal-cry');
+      if (cryBtn) {
+        const ready = (this.royalCryCooldown || 0) <= 0 && !this.queen?.isDestroyed;
+        cryBtn.disabled = !ready;
+        const crySpan = cryBtn.querySelector('span');
+        const cryTxt = ready ? 'CRI ROYAL [C]' : `CRI ROYAL (${Math.ceil(this.royalCryCooldown)}s)`;
+        if (crySpan) crySpan.textContent = cryTxt;
+        else cryBtn.textContent = cryTxt;
+      }
+
+      if (chipsEl) {
+        const grouped = {};
+        for (const u of this.rtsUnits) {
+          if (u.isDestroyed) continue;
+          if (!grouped[u.caste]) grouped[u.caste] = { count: 0, hpSum: 0, maxSum: 0 };
+          grouped[u.caste].count += 1;
+          grouped[u.caste].hpSum += Math.max(0, u.hp || 0);
+          grouped[u.caste].maxSum += Math.max(1, u.maxHp || 100);
+        }
+        const entries = Object.entries(grouped).map(([caste, g]) => [caste, g.count, Math.round((g.hpSum / g.maxSum) * 100)]);
+        const sig = JSON.stringify(entries);
+        if (chipsEl.dataset.signature !== sig) {
+          chipsEl.dataset.signature = sig;
+          chipsEl.replaceChildren();
+          entries.forEach(([caste, count, hpPct]) => {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'rts-squad-chip';
+            chip.title = `Centrer caméra sur ${caste.toUpperCase()} (${hpPct}% PV moyen — cliquer pour cycler)`;
+            const hpClass = hpPct <= 35 ? ' critical' : (hpPct <= 70 ? ' wounded' : '');
+            chip.innerHTML = `<svg class="btn-sq-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor"><circle cx="10" cy="10" r="6" stroke-width="1.5"/><circle cx="10" cy="10" r="2" fill="currentColor"/></svg><span>${caste.toUpperCase()} ×${count}</span><span class="rts-chip-hp-track"><span class="rts-chip-hp-fill${hpClass}" style="width:${hpPct}%"></span></span>`;
+            chip.addEventListener('click', () => this.selectRtsCaste(caste));
+            chipsEl.appendChild(chip);
+          });
+        }
+      }
+
+      // Wave 18 & Wave 28 : Bandeau Télémétrie Double-Boss Diégétique (MANTIS-4 & BRIAREOS-7 simultanés)
+      const bossHud = document.getElementById('boss-telemetry-hud');
+      if (bossHud) {
+        const activeBosses = [this.mantisBoss, this.briareosBoss].filter((b) => b && !b.isIncapacitated && !b.isCocooned && b.hp > 0);
+        if (activeBosses.length === 0) {
+          bossHud.classList.add('hidden');
+        } else {
+          bossHud.classList.remove('hidden');
+          const primary = activeBosses[0];
+          const nameEl = document.getElementById('boss-hud-name');
+          const phaseEl = document.getElementById('boss-hud-phase');
+          const shieldFill = document.getElementById('boss-hud-shield-fill');
+          const hpFill = document.getElementById('boss-hud-hp-fill');
+          const hpVal = document.getElementById('boss-hud-hp-val');
+          if (nameEl) nameEl.textContent = primary.bossId === 'MANTIS_4' ? 'MANTIS-4 // EXOSQUELETTE KAPPA' : 'BRIAREOS-7 // SYNTHÉTIQUE DE SIÈGE';
+          if (phaseEl) phaseEl.textContent = `PHASE ${primary.bossPhase || 1}`;
+          const maxSh = primary.maxBossShield || (primary.bossId === 'MANTIS_4' ? 260 : 180);
+          const shPct = Math.max(0, Math.min(100, ((primary.bossShield || 0) / maxSh) * 100));
+          const hpPct = Math.max(0, Math.min(100, (primary.hp / (primary.maxHp || 460)) * 100));
+          if (shieldFill) shieldFill.style.width = `${shPct.toFixed(1)}%`;
+          if (hpFill) hpFill.style.width = `${hpPct.toFixed(1)}%`;
+          if (hpVal) hpVal.textContent = `${Math.ceil(primary.hp)}/${primary.maxHp || 460} PV`;
+
+          const secRow = document.getElementById('boss-telemetry-secondary');
+          if (secRow) {
+            if (activeBosses.length >= 2) {
+              const secondary = activeBosses[1];
+              secRow.classList.remove('hidden');
+              const nameEl2 = document.getElementById('boss-hud-name-2');
+              const phaseEl2 = document.getElementById('boss-hud-phase-2');
+              const hpFill2 = document.getElementById('boss-hud-hp-fill-2');
+              const hpVal2 = document.getElementById('boss-hud-hp-val-2');
+              if (nameEl2) nameEl2.textContent = secondary.bossId === 'MANTIS_4' ? 'MANTIS-4 // EXOSQUELETTE KAPPA' : 'BRIAREOS-7 // SYNTHÉTIQUE DE SIÈGE';
+              if (phaseEl2) phaseEl2.textContent = `PHASE ${secondary.bossPhase || 1}`;
+              const hpPct2 = Math.max(0, Math.min(100, (secondary.hp / (secondary.maxHp || 320)) * 100));
+              if (hpFill2) hpFill2.style.width = `${hpPct2.toFixed(1)}%`;
+              if (hpVal2) hpVal2.textContent = `${Math.ceil(secondary.hp)}/${secondary.maxHp || 320} PV`;
+            } else {
+              secRow.classList.add('hidden');
+            }
+          }
+        }
+      }
     }
 
     getCameraTarget() {
       if (pheromoneSystem.possessionMode && this.possessedUnit) return this.possessedUnit;
-      // Centre tactique décalé : il garde la Reine, les trois relais et les
-      // couloirs d'approche hors des panneaux HUD.
-      return { x: 20, z: 10 };
+      return this.cameraFocus || { x: 20, z: 10 };
     }
 
     completeConquest() {
@@ -33173,11 +41991,22 @@
       }
       this.isCompleted = true;
       window.HiveSystems?.updateObjective(5, 5, 'Choisir le destin de la ruche.');
+      window.HiveSystems?.unlockCodex?.(['PALIMPSESTE', 'palimpseste', 'codex_irise', 'elian_torv']);
       window.HiveSystems?.ending((ending) => {
         if (!window.gameInstance) return;
+        const aster = window.gameInstance.campaignCharacters?.asterRho;
+        const asterStatus = aster?.usedAsHost
+          ? 'Assimilée comme hôte royal'
+          : (aster?.alive ? 'Épargnée dans les coursives' : 'Neutralisée');
+        const coverage = resinGrid?.totalCoverage || 0;
+        const caste = playerCreature.adultCaste?.toUpperCase?.() || 'DRONE';
+        const mutation = (playerCreature.embryoMutation || 'carapace').toUpperCase();
+        const epilogueText = ending.epilogue || ending.description || 'MNEMOSYNE appartient désormais à la lignée royale.';
+        const synthesis = `${epilogueText}\n\nBILAN TACTIQUE DE CAMPAGNE :\n• Phénotype dominant : ${caste}\n• Mutation embryonnaire : ${mutation}\n• Couverture de résine : ${coverage}%\n• Statut Surveillante Aster Rho : ${asterStatus}`;
         window.gameInstance.showEndModal(
-          ending.title || 'VICTOIRE DE LA RUCHE',
-          ending.epilogue || ending.description || 'MNEMOSYNE appartient désormais à la lignée royale.'
+          `${ending.title || 'VICTOIRE DE LA RUCHE'}${ending.tone ? ' [' + ending.tone + ']' : ''}`,
+          synthesis,
+          true
         );
       });
     }
@@ -33191,13 +42020,54 @@
       this.rtsUnits = [];
       if (this.ovipositorMesh) rendererEngine.removeObject(this.ovipositorMesh);
       this.ovipositorMesh = null;
+      if (this.selectionRingMesh) rendererEngine.removeObject(this.selectionRingMesh);
+      this.selectionRingMesh = null;
+      this.selectedUnit = null;
       this.relayMeshes.forEach((relay) => rendererEngine.removeObject(relay));
       this.relayMeshes = [];
       document.getElementById('rts-control-bar')?.classList.add('hidden');
+      document.getElementById('muthur-purge-banner')?.classList.add('hidden');
+      document.getElementById('boss-telemetry-hud')?.classList.add('hidden');
       pheromoneSystem.clearZones();
     }
 
+    checkRtsReinforcements(safeDelta) {
+      if (this.heavyBossForceSpawned || !window.gameInstance) return;
+      this.rtsWaveTimer = (this.rtsWaveTimer || 0) + safeDelta;
+      const relayThreatened = (this.relayMeshes || []).some((r) => r.userData?.isolated || (r.userData?.corruptProgress || 0) > 25);
+      if (this.rtsWaveTimer >= 22 || relayThreatened) {
+        this.heavyBossForceSpawned = true;
+        const mantisSpawn = this.findFreePosition(22, -42, 4);
+        const mantis = new HumanAI(206, 'exosuit', mantisSpawn.x, mantisSpawn.z, 'MANTIS-4 — exosquelette KAPPA');
+        mantis.bossId = 'MANTIS_4';
+        mantis.hp = mantis.maxHp = 460;
+        mantis.bossPhase = 1;
+        mantis.bossShield = mantis.maxBossShield = 260;
+        mantis.patrolOrigin = { x: mantisSpawn.x, z: mantisSpawn.z };
+        mantis.choosePatrolWaypoint();
+        mantis.createMesh();
+        this.mantisBoss = mantis;
+        this.decorateMantisBoss();
+        window.HiveSystems?.unlockCodex?.(['MANTIS_4', 'BRIAREOS_7', 'mantis_4', 'codex_protocole_kappa', 'codex_sadar_xm99_lance']);
+
+        const jansenSpawn = this.findFreePosition(-36, 12, 5, [mantisSpawn]);
+        const jansen = new HumanAI(207, 'powerloader', jansenSpawn.x, jansenSpawn.z, 'Exochargeur lourd MN-500 — Chef de pont Jansen');
+        jansen.patrolOrigin = { x: jansenSpawn.x, z: jansenSpawn.z };
+        jansen.choosePatrolWaypoint();
+        jansen.createMesh();
+
+        window.gameInstance.humans.push(mantis, jansen);
+        rendererEngine.addScreenShake?.(0.45, 0.3);
+        audioManager.playPowerloaderBeep?.(jansenSpawn.x, jansenSpawn.z);
+        audioManager.playSelfDestructKlaxon?.();
+        showToast('LARGAGE D\'URGENCE PALIMPSESTE : Exosquelette MANTIS-4 & Exochargeur lourd MN-500 déployés !');
+        appendSensorLog('[DÉPLOIEMENT TERMINAL] MANTIS-4 (Phase 1 : bouclier cinétique actif) et l\'Exochargeur MN-500 descendent du sas de maintenance.', 'alert');
+        window.HiveSystems?.narrative('PALIMPSESTE', 'Menace de ruche confirmée. Châssis MANTIS-4 déployé en interception terminale.');
+      }
+    }
+
     update(deltaSeconds = 1 / 60) {
+      this.checkRtsReinforcements(deltaSeconds);
       const humans = window.gameInstance ? window.gameInstance.humans : [];
       this.incubationCycles.forEach((cycle) => cycle.update(deltaSeconds));
       if (pheromoneSystem.possessionMode && this.possessedUnit) {
@@ -33220,11 +42090,92 @@
         } else {
           this.possessedUnit.moveDirect(dx, dy, deltaSeconds, remainingDistance);
         }
+        // Wave 23 : Décrémenter les cooldowns/animations/régénération de l'unité possédée
+        this.possessedUnit.attackCooldown = Math.max(0, (this.possessedUnit.attackCooldown || 0) - deltaSeconds);
+        this.possessedUnit.attackAnimation = Math.max(0, (this.possessedUnit.attackAnimation || 0) - deltaSeconds * 3);
+        this.possessedUnit.royalFuryTimer = Math.max(0, (this.possessedUnit.royalFuryTimer || 0) - deltaSeconds);
+        if (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.possessedUnit.x, this.possessedUnit.z) > 0) {
+          this.possessedUnit.hp = Math.min(this.possessedUnit.maxHp, this.possessedUnit.hp + 6 * deltaSeconds);
+        }
+        this.possessedUnit.updateOverheadHealthBar?.();
+      } else {
+        // Panning libre de la caméra tactique RTS (ZQSD / Flèches)
+        const { dx, dy } = inputManager.getMovementVector();
+        if (dx !== 0 || dy !== 0) {
+          this.cameraFocus.x = Math.max(-64, Math.min(64, this.cameraFocus.x + dx * 45 * deltaSeconds));
+          this.cameraFocus.z = Math.max(-64, Math.min(64, this.cameraFocus.z + dy * 45 * deltaSeconds));
+        }
       }
+      if (this.selectionRingMesh) {
+        if (this.selectedUnit && !this.selectedUnit.isDestroyed) {
+          this.selectionRingMesh.position.set(this.selectedUnit.x, 0.14, this.selectedUnit.z);
+          const baseS = this.selectionRingMesh.userData.baseScale || 1.0;
+          const ringPulse = baseS * (1 + Math.sin(performance.now() * 0.005) * 0.08);
+          this.selectionRingMesh.scale.set(ringPulse, ringPulse, 1);
+          this.selectionRingMesh.rotation.z += deltaSeconds * 1.4;
+          this.selectionRingMesh.visible = true;
+        } else {
+          this.selectionRingMesh.visible = false;
+        }
+      }
+      this.queenUnderAttackTimer = Math.max(0, (this.queenUnderAttackTimer || 0) - deltaSeconds);
       for (const unit of this.rtsUnits) {
         if (unit !== this.possessedUnit || !pheromoneSystem.possessionMode) unit.update(deltaSeconds, humans);
       }
-      const hostCount = humans.filter((human) => human.isCocooned).length;
+
+      // Wave 23 : Corruption biologique physique des Relais PALIMPSESTE par les unités de la Ruche à portée (<= 5.5m)
+      for (const relay of this.relayMeshes) {
+        if (relay.userData.isolated) continue;
+        const nearbyUnits = this.rtsUnits.filter((u) => !u.isDestroyed && Math.hypot(u.x - relay.position.x, u.z - relay.position.z) <= 5.5);
+        if (nearbyUnits.length > 0) {
+          const hasWorker = nearbyUnits.some((u) => u.caste === 'worker');
+          const rate = (hasWorker ? 34 : 22) * Math.min(2.2, 0.8 + nearbyUnits.length * 0.35);
+          relay.userData.corruptProgress = Math.min(100, (relay.userData.corruptProgress || 0) + rate * deltaSeconds);
+          if (Math.random() < 0.25) {
+            window.HiveSystems?.vfx?.burst?.(relay.position.x, relay.position.z, 0x39ff14, 4, 0.12, 1.4);
+          }
+          if (relay.userData.corruptProgress >= 100) {
+            relay.userData.isolated = true;
+            resinGrid.addResinPatch(relay.position.x, relay.position.z, 6);
+            relay?.traverse((child) => {
+              if (!child.isMesh || !child.material || Array.isArray(child.material)) return;
+              if (child.name === 'relay_beacon_beam') {
+                child.material.color?.setHex?.(0x39ff14);
+                child.material.opacity = 0.18;
+              } else if (child.material.emissive) {
+                child.material.emissive.setHex(0x39ff14);
+              }
+            });
+            this.relayCount = this.relayMeshes.filter((candidate) => candidate.userData.isolated).length;
+            audioManager.playRtsRelayIsolated?.(relay.position.x, relay.position.z, this.relayCount);
+            window.HiveSystems?.vfx?.ring(relay.position.x, relay.position.z, 0x39ff14, 6);
+            window.HiveSystems?.vfx?.floatingText?.(relay.position.x, 3.6, relay.position.z, `RELAIS R${(relay.userData.relayIndex || 0) + 1} ISOLÉ !`, '#39ff14', true);
+            window.HiveSystems?.updateObjective(5, this.relayCount, this.relayCount < 3
+              ? `Corrompre encore ${3 - this.relayCount} relais de PALIMPSESTE.`
+              : 'Neutraliser les dernières forces de réponse IRISE / KAPPA.');
+            this.log(`[PALIMPSESTE] Relais ${this.relayCount}/3 isolé du réseau de purge par bio-corruption.`);
+            if (this.relayCount >= 3) {
+              this.log('[PALIMPSESTE] Réseau de purge interrompu. Neutralisez les dernières menaces.');
+              window.HiveSystems?.narrative('PALIMPSESTE', 'Liaison avec le cœur perdue. Autodestruction interrompue.');
+            }
+            this.updateStats();
+          }
+        }
+      }
+
+      // Wave 23 & 29 : Récolte organique passive de l'Ovipositeur (évite tout soft-lock économique)
+      if (this.queen?.attachedToOvipositor && !this.queen.isDestroyed) {
+        this.oviBiomassTimer = (this.oviBiomassTimer || 0) + deltaSeconds;
+        if (this.oviBiomassTimer >= 8.0) {
+          this.oviBiomassTimer = 0;
+          if (this.biomass < 220) {
+            this.biomass = Math.min(220, this.biomass + 3);
+            window.HiveSystems?.vfx?.floatingText?.(this.queen.x, 4.4, this.queen.z, '+3 BIO', '#a3e635', false);
+            this.updateStats();
+          }
+        }
+      }
+      const hostCount = humans.filter((human) => human.isCocooned && !human.isConsumedByCycle).length;
       if (hostCount !== this.lastHostCount) {
         this.lastHostCount = hostCount;
         const hostElement = document.getElementById('hive-hosts');
@@ -33247,10 +42198,61 @@
         this.updateStats();
       }
 
+      this.royalCryCooldown = Math.max(0, (this.royalCryCooldown || 0) - deltaSeconds);
+      // Wave 20 : Séquence animée d'arrachement de l'ovipositeur de la Reine (rupture séquentielle des 4 tendons + affaissement du sac)
+      if ((this.queenDetachingTimer || 0) > 0 && this.queen && !this.queen.isDestroyed) {
+        this.queenDetachingTimer = Math.max(0, this.queenDetachingTimer - deltaSeconds);
+        const progress = 1 - (this.queenDetachingTimer / 1.6);
+        const targetSnapped = Math.min(4, Math.floor(progress * 4.2));
+        while ((this.queenDetachedTendons || 0) < targetSnapped) {
+          const idx = this.queenDetachedTendons || 0;
+          this.queenDetachedTendons = idx + 1;
+          const tendon = this.ovipositorMesh?.getObjectByName(`ovipositor-tendon-${idx}`);
+          if (tendon) tendon.visible = false;
+          audioManager.playWetImpact?.(this.queen.x, this.queen.z);
+          window.HiveSystems?.vfx?.burst?.(this.queen.x, this.queen.z, 0x39ff14, 14, 0.16, 2.0);
+          rendererEngine.addScreenShake?.(0.28, 0.16);
+        }
+        if (this.ovipositorMesh) {
+          const sac = this.ovipositorMesh.getObjectByName('ovipositor-sac');
+          if (sac) sac.scale.set(1.35 * (1 - progress * 0.25), 0.8 * Math.max(0.28, 1 - progress * 0.72), 2.2 * (1 - progress * 0.15));
+          const oviLight = this.ovipositorMesh.getObjectByName('ovipositor-light');
+          if (oviLight) oviLight.intensity = Math.max(0.15, 1.4 * (1 - progress));
+        }
+        if (this.queenDetachingTimer <= 0) {
+          this.queen.attachedToOvipositor = false;
+          this.queen.speed = this.queen.caste === 'empress' ? 0.42 : 0.38;
+          window.HiveSystems?.vfx?.burst?.(this.queen.x, this.queen.z, 0x3b0764, 32, 0.24, 2.8);
+          window.HiveSystems?.vfx?.floatingText?.(this.queen.x, 3.8, this.queen.z, 'OVIPOSITEUR SECTIONNÉ !', '#a855f7', true);
+          audioManager.playQueenRoar?.();
+          rendererEngine.addScreenShake?.(0.65, 0.45);
+          showToast('RUPTURE DE L\'OVIPOSITEUR ! La Reine est libre et mène l\'assaut direct [X/P] !');
+          this.log('[REINE DE GUERRE] L\'ovipositeur a été sectionné. La Reine participe directement au massacre.');
+          this.updateHUD();
+          this.updateStats();
+        }
+      } else if (this.queen?.attachedToOvipositor && this.ovipositorMesh) {
+        const sac = this.ovipositorMesh.getObjectByName('ovipositor-sac');
+        if (sac) {
+          const activeCycles = this.incubationCycles.some((c) => c.isActive);
+          const rate = activeCycles ? 5.5 : 2.2;
+          const pulse = 1 + Math.sin(performance.now() * 0.001 * rate) * 0.06;
+          sac.scale.set(1.35 * pulse, 0.8 * (2 - pulse), 2.2 * pulse);
+        }
+      }
       if (this.relayCount < 3) this.purgeRemaining = Math.max(0, this.purgeRemaining - deltaSeconds);
       const purgeSecond = Math.ceil(this.purgeRemaining);
       if (purgeSecond !== this.lastPurgeSecond) {
         this.lastPurgeSecond = purgeSecond;
+        if (this.relayCount < 3 && purgeSecond > 0) {
+          if (purgeSecond === 90 || purgeSecond === 60) {
+            audioManager.playSelfDestructKlaxon?.();
+          } else if (purgeSecond <= 10) {
+            audioManager.playMotionTrackerRapidBeep?.();
+          } else if (purgeSecond <= 30 && purgeSecond % 5 === 0) {
+            audioManager.playMotionTrackerRapidBeep?.();
+          }
+        }
         this.updateStats();
       }
       if (this.purgeRemaining <= 0 && this.relayCount < 3 && !this.isCompleted) {
@@ -33316,7 +42318,9 @@
         sidebar.inert = !expanded;
         sidebar.setAttribute('aria-hidden', String(!expanded));
         toggleButton.setAttribute('aria-expanded', String(expanded));
-        toggleButton.textContent = expanded ? 'MASQUER LES ACTIONS' : 'ACTIONS / OBJECTIFS';
+        const toggleLabel = toggleButton.querySelector('span');
+        if (toggleLabel) toggleLabel.textContent = expanded ? 'MASQUER LES ACTIONS' : 'ACTIONS / OBJECTIFS';
+        else toggleButton.textContent = expanded ? 'MASQUER LES ACTIONS' : 'ACTIONS / OBJECTIFS';
         if (!expanded) document.getElementById('game-canvas')?.focus({ preventScroll: true });
       };
 
@@ -33336,6 +42340,16 @@
         this.headerResizeObserver.observe(header);
       }
       handleViewportChange();
+      const actionsContainerEl = document.getElementById('action-buttons-container');
+      if (actionsContainerEl) {
+        enrichActionButtonsWithSquareIcons(actionsContainerEl);
+        if (typeof MutationObserver !== 'undefined' && !this.actionButtonsObserver) {
+          this.actionButtonsObserver = new MutationObserver(() => {
+            enrichActionButtonsWithSquareIcons(actionsContainerEl);
+          });
+          this.actionButtonsObserver.observe(actionsContainerEl, { childList: true, subtree: true });
+        }
+      }
     }
 
     focusPrimaryAction() {
@@ -33366,8 +42380,15 @@
         scene: rendererEngine.scene,
         removeObject: (object) => rendererEngine.removeObject(object)
       });
+      canvas?.addEventListener('contextmenu', (e) => {
+        if (this.currentStageIndex === 5) e.preventDefault();
+      });
       inputManager.on('keydown', (key) => this.handleKeyDown(key));
       inputManager.on('mousedown', ({ button, x, y }) => {
+        if (button === 2 && this.currentStageIndex === 5 && this.currentStage?.handleCanvasRightClick) {
+          this.currentStage.handleCanvasRightClick(x, y);
+          return;
+        }
         if (button !== 0) return;
         if (this.currentStageIndex === 5 && this.currentStage && this.currentStage.handleCanvasClick) {
           this.currentStage.handleCanvasClick(x, y);
@@ -33427,15 +42448,17 @@
         this.motionTracker?.toggleCollapse();
         return;
       }
-      if (key === 't' && this.currentStageIndex !== 5 && !playerCreature.isCeilingProwling) {
+      // Wave 25 : Ne plus bloquer [T] (attaques caudales) et [N] (leurre acoustique) en Acte IV
+      if (key === 't' && this.currentStageIndex !== 4 && this.currentStageIndex !== 5 && !playerCreature.isCeilingProwling) {
         this.motionTracker?.toggleFocusedMode();
         return;
       }
-      if (key === 'n') {
-        pheromoneSystem.dropManualScent(playerCreature.x, playerCreature.z);
+      if (key === 'n' && this.currentStageIndex !== 4) {
+        const scentOrigin = pheromoneSystem.getActiveOriginPoint?.() || { x: playerCreature.x, z: playerCreature.z };
+        pheromoneSystem.dropManualScent(scentOrigin.x, scentOrigin.z);
         return;
       }
-      if (key === 'l' || key === 'p') {
+      if (key === 'l' || (key === 'p' && this.currentStageIndex !== 5)) {
         if (inputManager?.isKeyDown?.('ShiftLeft') || inputManager?.isKeyDown?.('ShiftRight')) {
           window.gameInstance?.motionTracker?.toggleExpandedBlueprint?.();
         } else if (stationMap.showBlueprintOverlay) {
@@ -33443,6 +42466,10 @@
         } else {
           stationMap.toggleBlueprintOverlay?.();
         }
+        return;
+      }
+      if (key === 'i') {
+        visionSystem?.toggleThermal?.();
         return;
       }
       const visionByKey = { f1: 'normal', f2: 'thermal', f3: 'acoustic' };
@@ -33469,6 +42496,7 @@
         document.getElementById('rts-control-bar')?.classList.add('hidden');
         pheromoneSystem.clearZones();
       }
+      stationMap.syncPropsToStage?.(index);
       if (index === 1) this.currentStage = new StageEgg();
       else if (index === 2) this.currentStage = new StageFacehugger();
       else if (index === 3) this.currentStage = new StageChestburster();
@@ -33485,14 +42513,16 @@
       if (completedStage !== this.currentStage || !completedStage.isCompleted || this.currentStageIndex >= 5) return;
       const nextStage = this.currentStageIndex + 1;
       const unlocksByStage = {
-        2: ['facehugger', 'journal_01', 'journal_02'],
-        3: ['chestburster', 'journal_03', 'journal_04'],
-        4: ['drone', 'runner', 'security_agent', 'thermal_operator', 'gyro_gunner', 'journal_05'],
-        5: ['worker', 'warrior', 'spitter', 'praetorian', 'queen', 'argos_synthetic', 'capture_commando', 'journal_06', 'journal_07', 'journal_08']
+        2: ['facehugger', 'maintenance_technician', 'xenobiologist', 'codex_ovomorphe', 'codex_sens_biologique', 'codex_facehugger', 'codex_confinement', 'codex_daihotai_tractor', 'codex_seegson_cargo_tug', 'journal_01', 'journal_02', 'journal_kade_origin'],
+        3: ['chestburster', 'ASTER_RHO', 'codex_empreinte_hote', 'codex_chestburster', 'codex_mue', 'codex_seegson_boltgun', 'codex_narcissus_eev', 'journal_03', 'journal_04', 'journal_aster_quarantine'],
+        4: ['drone', 'runner', 'orbital_rifleman', 'sentry_turret', 'security_drone', 'codex_drone', 'codex_runner', 'codex_stalker_lurker', 'codex_colonial_marshals', 'codex_f44aa_storm_rifle', 'codex_m56_smartgun', 'codex_m240_incinerator', 'codex_ua571c_sentry', 'codex_upp_factions', 'security_agent', 'thermal_operator', 'gyro_gunner', 'journal_05'],
+        5: ['worker', 'warrior', 'spitter', 'praetorian', 'queen', 'BRIAREOS_7', 'MANTIS_4', 'PALIMPSESTE', 'elian_torv', 'codex_worker', 'codex_warrior', 'codex_spitter', 'codex_praetorian', 'codex_queen', 'codex_boiler_carrier', 'codex_m577_apc', 'codex_ud4l_cheyenne', 'codex_sadar_xm99_lance', 'codex_royal_pheromone_aura', 'codex_empress_ravager', 'argos_synthetic', 'capture_commando', 'journal_06', 'journal_07', 'journal_08', 'journal_torv_palimpseste']
       };
       window.HiveSystems?.checkpoint(nextStage, unlocksByStage[nextStage] || [], {
         adultCaste: playerCreature.adultCaste,
+        embryoMutation: playerCreature.embryoMutation || 'carapace',
         hostProfile: this.hostProfile,
+        origin: this.activeOrigin?.id || 'random',
         campaignCharacters: Object.fromEntries(
           Object.entries(this.campaignCharacters).map(([key, value]) => [key, { ...value }])
         )
@@ -33500,7 +42530,122 @@
       window.HiveSystems?.vfx?.transformation();
       const act = window.HIVE_CONTENT?.narrative?.acts?.[nextStage - 1];
       if (act?.summary) window.HiveSystems?.narrative(`ACTE ${nextStage}`, act.summary, 6500);
-      this.loadStage(nextStage);
+
+      // Mission Wave 7 : Séquence de Transition Biomorphique Diégétique 1:1
+      this.showEvolutionTransitionModal(nextStage, act);
+    }
+
+    showEvolutionTransitionModal(nextStage, act) {
+      const modal = document.getElementById('stage-modal');
+      const continueButton = document.getElementById('modal-btn-continue');
+      if (!modal || !continueButton) {
+        this.loadStage(nextStage);
+        return;
+      }
+
+      const stageInfo = {
+        2: {
+          num: 'ACTE II // PROTOCOLE D’INFILTRATION',
+          title: 'MUTATION CONFIRMÉE : FACEHUGGER',
+          desc: act?.summary || 'L’organisme parasitaire arachnoïde émerge de l’ovomorphe pour localiser et féconder un hôte viable.',
+          morphology: 'Appendices arachnoïdes véloces, queue constrictrice préhensile et ovipositeur sous pression.',
+          host: 'Matrice de ponte LV-426 sélectionnée. Détection cardiaque active.',
+          abilities: 'Bond facial [ESPACE], conduits de ventilation [C], vision thermique [I], mutation royale [R].'
+        },
+        3: {
+          num: 'ACTE III // GESTATION ET ÉRUPTION',
+          title: 'MUTATION CONFIRMÉE : CHESTBURSTER',
+          desc: act?.summary || 'L’embryon assimile le génome de l’hôte avant de perforer la cage thoracique.',
+          morphology: 'Thorax ophidien effilé, mâchoires broyeuses renforcées, peau d’albâtre translucide pré-chitine.',
+          host: this.hostProfile ? `Hôte assimilé : ${this.hostProfile}` : 'Hôte biologique colonisé. Biomasse absorbée.',
+          abilities: 'Éruption thoracique / Chasse & Mue [ESPACE], conduits [C], vision thermique [I].'
+        },
+        4: {
+          num: 'ACTE IV // PREDATEUR APEX ET EXPANSION',
+          title: 'MUTATION CONFIRMÉE : XÉNOMORPHE ADULTE',
+          desc: act?.summary || 'La mue terminale libère le chasseur biomécanique parfait au sein du complexe.',
+          morphology: 'Carapace chitineuse noire ultra-dense, dôme crânien poli, vertèbres caudales barbelées.',
+          host: `Spécimen XX121 — Adaptation caste ${playerCreature.adultCaste || 'drone'}.`,
+          abilities: 'Griffes & Pièges [ESPACE], Embuscade [E], Spéciale de Caste [2/R], Dard Caudal [T], Plafond [Q], Conduits [C], Acide [X].'
+        },
+        5: {
+          num: 'ACTE V // HIVE MIND ET DOMINION ROYAL',
+          title: 'ASCENSION ROYALE : MATRIARCHE',
+          desc: act?.summary || 'La Reine régit la ruche, pond les ovomorphes et dirige l’essaim par télépathie synaptique.',
+          morphology: 'Crête crânienne royale monumentale, ovipositeur de biomasse, plexus neuro-synaptique.',
+          host: 'Lignée génétique matriarcale pure avec matrice de pontes illimitée.',
+          abilities: 'Ordres tactiques RTS [1-5], Garde Royale [G], Cri Royal [C], Impulsion Synaptique [P], Ovipositeur [X].'
+        }
+      }[nextStage] || {
+        num: `ACTE ${nextStage} // DIRECTIVE 937`,
+        title: 'TRANSFORMATION BIOLOGIQUE CONFIRMÉE',
+        desc: act?.summary || 'L’organisme s’adapte aux impératifs de la Ruche.',
+        morphology: 'Évolution biomécanique continue.',
+        host: 'Spécimen Weyland-Yutani XX121.',
+        abilities: 'Capacités avancées débloquées.'
+      };
+
+      const directiveCode = modal.querySelector('.directive-code');
+      const directiveBadge = modal.querySelector('.directive-badge');
+      if (directiveCode) directiveCode.textContent = 'DIRECTIVE 937 // TRANSITION BIOMORPHIQUE';
+      if (directiveBadge) {
+        directiveBadge.textContent = 'MUTATION ACTIVE';
+        directiveBadge.style.color = '';
+        directiveBadge.style.borderColor = '';
+      }
+
+      const stageNumEl = document.getElementById('modal-stage-num');
+      const titleEl = document.getElementById('modal-title');
+      const descEl = document.getElementById('modal-description');
+      const morphEl = document.getElementById('modal-morphology-desc');
+      const hostEl = document.getElementById('modal-host-desc');
+      const abilEl = document.getElementById('modal-abilities-desc');
+
+      if (stageNumEl) stageNumEl.textContent = stageInfo.num;
+      if (titleEl) titleEl.textContent = stageInfo.title;
+      if (descEl) descEl.textContent = stageInfo.desc;
+      if (morphEl) morphEl.textContent = stageInfo.morphology;
+      if (hostEl) hostEl.textContent = stageInfo.host;
+      if (abilEl) abilEl.textContent = stageInfo.abilities;
+
+      continueButton.innerHTML = `<svg class="btn-sq-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor"><polyline points="7,5 13,10 7,15" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>POURSUIVRE L'ASCENSION ➔</span>`;
+
+      audioManager.playXenoBiomorphicChime?.();
+
+      for (const regionId of ['game-canvas', 'hud-header', 'hud-sidebar', 'rts-control-bar']) {
+        const region = document.getElementById(regionId);
+        if (!region) continue;
+        region.inert = true;
+        region.setAttribute('aria-hidden', 'true');
+      }
+      modal.setAttribute('aria-hidden', 'false');
+      modal.classList.remove('hidden');
+
+      const resumeAndLoad = () => {
+        continueButton.onclick = null;
+        modal.onkeydown = null;
+        modal.classList.add('hidden');
+        modal.setAttribute('aria-hidden', 'true');
+        for (const regionId of ['game-canvas', 'hud-header', 'hud-sidebar', 'rts-control-bar']) {
+          const region = document.getElementById(regionId);
+          if (!region) continue;
+          region.inert = false;
+          region.removeAttribute('aria-hidden');
+        }
+        this.loadStage(nextStage);
+      };
+
+      continueButton.onclick = resumeAndLoad;
+      modal.onkeydown = (event) => {
+        if (event.key === 'Enter' || event.key === ' ' || event.key === 'Escape') {
+          event.preventDefault();
+          resumeAndLoad();
+        } else if (event.key === 'Tab') {
+          event.preventDefault();
+          continueButton.focus({ preventScroll: true });
+        }
+      };
+      continueButton.focus();
     }
 
     // -----------------------------------------------------------
@@ -33513,7 +42658,9 @@
         difficulty: save?.difficulty || 'survivor',
         expandedLore: save?.expandedLore !== false,
         adultCaste: savedCaste,
-        hostProfile: savedHostProfile
+        embryoMutation: ['agility', 'acid', 'carapace'].includes(save?.embryoMutation) ? save.embryoMutation : 'carapace',
+        hostProfile: savedHostProfile,
+        origin: save?.origin || 'random'
       };
       const savedAster = save?.campaignCharacters?.asterRho;
       const savedAttachments = Number(savedAster?.maskAttachments);
@@ -33537,8 +42684,9 @@
 
       playerCreature.clearMesh();
       playerCreature.form = 'egg';
-      playerCreature.x = -20;
-      playerCreature.z = -35;
+      const origin = this.activeOrigin || STARTING_CAMPAIGN_ORIGINS.starship;
+      playerCreature.x = origin.eggPos.x;
+      playerCreature.z = origin.eggPos.z;
       playerCreature.speed = 0.25;
       playerCreature.eggIsOpen = false;
       playerCreature.isLeaping = false;
@@ -33549,6 +42697,7 @@
       playerCreature.moveTarget = null;
       playerCreature.moveWaypoints = [];
       playerCreature.adultCaste = 'drone';
+      playerCreature.setEmbryoMutation(this.campaignConfig?.embryoMutation || 'carapace');
       this.hostProfile = null;
       this.lastTimestamp = null;
 
@@ -33571,11 +42720,23 @@
 
     startCampaign(stage = 1) {
       const targetStage = Math.max(1, Math.min(5, Number(stage) || 1));
+      if (targetStage === 1) {
+        let originKey = this.campaignConfig.origin || 'random';
+        if (originKey === 'random' || !STARTING_CAMPAIGN_ORIGINS[originKey]) {
+          const keys = Object.keys(STARTING_CAMPAIGN_ORIGINS);
+          originKey = keys[Math.floor(Math.random() * keys.length)];
+        }
+        this.activeOrigin = STARTING_CAMPAIGN_ORIGINS[originKey];
+      }
       this.resetWorldState();
       if (targetStage === 1) {
         this.resetCampaignCharacters();
+        rendererEngine.applyOriginAtmosphere(this.activeOrigin);
+        rendererEngine.snapCameraTarget(playerCreature.x, playerCreature.z);
+        this.ensureStageOneHost(true);
       } else {
         playerCreature.setAdultCaste(this.campaignConfig.adultCaste || 'drone');
+        playerCreature.setEmbryoMutation(this.campaignConfig.embryoMutation || 'carapace');
         this.hostProfile = this.campaignConfig.hostProfile || null;
       }
       this.campaignActive = true;
@@ -33583,7 +42744,8 @@
       this.lastTimestamp = null;
       const log = document.getElementById('sensor-log');
       if (log) log.replaceChildren();
-      appendSensorLog('[SYSTÈME] Réseau sensoriel de campagne initialisé.', 'info');
+      const originLabel = this.activeOrigin ? this.activeOrigin.name : 'Nostromo';
+      appendSensorLog(`[SYSTÈME] Réseau sensoriel initialisé. Origine : ${originLabel}.`, 'info');
       this.loadStage(targetStage);
       this.setSystemPaused(false);
       audioManager.startAmbience();
@@ -33594,8 +42756,11 @@
       this.campaignActive = false;
       this.setSystemPaused(true);
       audioManager.stopAmbience();
+      this.activeOrigin = STARTING_CAMPAIGN_ORIGINS.starship;
+      rendererEngine.applyOriginAtmosphere(this.activeOrigin);
       this.resetWorldState();
       this.resetCampaignCharacters();
+      rendererEngine.snapCameraTarget(playerCreature.x, playerCreature.z);
       this.ensureStageOneHost(true);
       this.loadStage(1);
     }
@@ -33620,26 +42785,66 @@
     }
 
     ensureStageOneHost(force = false) {
-      const hasHost = this.humans.some((human) => human.type === 'scientist' && !human.isIncapacitated);
+      const origin = this.activeOrigin || STARTING_CAMPAIGN_ORIGINS.starship;
+      const targetType = origin.hostType || 'scientist';
+      const hasHost = this.humans.some((human) => (human.type === targetType || human.id === 1) && !human.isIncapacitated);
       if (hasHost && !force) return;
       if (force) this.clearHumans();
-      const scientist = new HumanAI(1, 'scientist', -20, -10, 'Xénobiologiste Imani Kade');
-      scientist.createMesh();
-      this.humans.push(scientist);
+      const host = new HumanAI(1, targetType, origin.hostSpawn.x, origin.hostSpawn.z, origin.hostName);
+      host.createMesh();
+      this.humans.push(host);
     }
 
     setSystemPaused(paused) {
       this.isSystemPaused = !!paused;
       if (!this.isSystemPaused) {
         this.renderResumeAt = performance.now() + (rendererEngine.isSoftwareRenderer ? 3000 : 750);
+      } else {
+        this.updatePauseTelemetry();
       }
       document.getElementById('app-container')?.classList.toggle('game-paused', this.isSystemPaused);
       inputManager.reset();
       this.lastTimestamp = null;
     }
 
+    // Mission Wave 5 & Wave 27 : Télémétrie Diégétique Temps Réel du Panneau de Pause Weyland-Yutani
+    updatePauseTelemetry() {
+      const casteEl = document.getElementById('pause-telemetry-caste');
+      if (casteEl) {
+        const activeCaste = this.currentStageIndex === 5
+          ? (this.currentStage?.queen?.caste || 'QUEEN')
+          : (playerCreature.form === 'drone' ? (playerCreature.adultCaste || 'DRONE') : (playerCreature.form || 'EGG'));
+        casteEl.textContent = `XX121-${String(activeCaste).toUpperCase()}`;
+      }
+      const originEl = document.getElementById('pause-telemetry-origin');
+      if (originEl) {
+        originEl.textContent = (this.activeOrigin?.name || 'USCSS NOSTROMO').toUpperCase();
+      }
+      const biomassEl = document.getElementById('pause-telemetry-biomass');
+      if (biomassEl) {
+        const hpCur = this.currentStageIndex === 5 && this.currentStage?.queen ? Math.round(this.currentStage.queen.hp) : Math.round(playerCreature.health);
+        const hpMax = this.currentStageIndex === 5 && this.currentStage?.queen ? Math.round(this.currentStage.queen.maxHp) : Math.round(playerCreature.maxHealth);
+        const bioVal = this.currentStageIndex === 5
+          ? Math.round(this.currentStage?.biomass || 0)
+          : (this.currentStageIndex === 4
+            ? Math.round(this.currentStage?.huntReserve || 0)
+            : (this.currentStageIndex === 3 ? (this.currentStage?.biomassHunted || 0) : 0));
+        biomassEl.textContent = `${hpCur}/${hpMax} PV | ${bioVal} BIO`;
+      }
+      const hostsEl = document.getElementById('pause-telemetry-hosts');
+      if (hostsEl) {
+        const cocoonCount = (this.humans || []).filter((h) => h.isCocooned && !h.isConsumedByCycle).length;
+        const neutCount = (this.humans || []).filter((h) => h.isIncapacitated && !h.isCocooned).length;
+        hostsEl.textContent = `${cocoonCount} COCON(S) | ${neutCount} NEUT.`;
+      }
+    }
+
     setMasterVolume(value) {
       audioManager.setVolume(value);
+    }
+
+    setMuted(muted) {
+      return audioManager.setMuted(muted);
     }
 
     toggleAudio() {
@@ -33669,13 +42874,51 @@
       this.humans = [];
     }
 
-    showEndModal(title, description) {
+    showEndModal(title, description, isVictory = false) {
       const modal = document.getElementById('stage-modal');
       const continueButton = document.getElementById('modal-btn-continue');
-      document.getElementById('modal-stage-num').textContent = 'CYCLE TERMINÉ';
-      document.getElementById('modal-title').textContent = title;
-      document.getElementById('modal-description').textContent = description;
-      continueButton.textContent = 'RECOMMENCER LE CYCLE ↻';
+      if (!modal || !continueButton) return;
+
+      const isWin = isVictory === true || /VICTOIRE|DOMINION|EXODE|GRAINE/i.test(String(title || ''));
+
+      const directiveCode = modal.querySelector('.directive-code');
+      const directiveBadge = modal.querySelector('.directive-badge');
+      const stageNumEl = document.getElementById('modal-stage-num');
+      const titleEl = document.getElementById('modal-title');
+      const descEl = document.getElementById('modal-description');
+      const morphEl = document.getElementById('modal-morphology-desc');
+      const hostEl = document.getElementById('modal-host-desc');
+      const abilEl = document.getElementById('modal-abilities-desc');
+
+      if (directiveCode) {
+        directiveCode.textContent = isWin ? 'DIRECTIVE 937 // STATUT : SUCCÈS MAJEUR' : 'DIRECTIVE 937 // STATUT : SPÉCIMEN PERDU';
+      }
+      if (directiveBadge) {
+        directiveBadge.textContent = isWin ? 'ÉCOSYSTÈME ASSIMILÉ' : 'ÉCHEC CRITIQUE';
+        directiveBadge.style.color = isWin ? '#39ff14' : '#ef4444';
+        directiveBadge.style.borderColor = isWin ? '#39ff14' : '#ef4444';
+      }
+
+      if (stageNumEl) stageNumEl.textContent = isWin ? 'ASCENSION ROYALE // FIN DE CAMPAGNE' : 'CYCLE INTERROMPU // TRÉPAS';
+      if (titleEl) titleEl.textContent = title;
+      if (descEl) descEl.textContent = description;
+
+      const activeCaste = (playerCreature?.adultCaste || playerCreature?.caste || 'drone').toUpperCase();
+      const activeMutation = (playerCreature?.embryoMutation || 'carapace').toUpperCase();
+
+      if (isWin) {
+        if (morphEl) morphEl.textContent = `Matriarche Apex Suprême [${activeCaste}] — Mutation : ${activeMutation}`;
+        if (hostEl) hostEl.textContent = 'Bio-colonisation intégrale : Tous les secteurs de MNEMOSYNE sont assimilés.';
+        if (abilEl) abilEl.textContent = 'Conscience synaptique globale de Ruche établie sur le réseau.';
+        audioManager.playHiveVictoryFanfare?.();
+      } else {
+        if (morphEl) morphEl.textContent = `Spécimen XX121 [${activeCaste}] — Enveloppe corporelle anéantie.`;
+        if (hostEl) hostEl.textContent = 'Riposte létale humaine : Déploiement de forces USCM / Défenses de secteur.';
+        if (abilEl) abilEl.textContent = 'Signal synaptique rompu. Relancez l\'incubation pour adapter la tactique.';
+        audioManager.playSpecimenFlatlineHeartbeat?.();
+      }
+
+      continueButton.innerHTML = `<svg class="btn-sq-icon" viewBox="0 0 20 20" aria-hidden="true" fill="none" stroke="currentColor"><polyline points="7,5 13,10 7,15" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg><span>RECOMMENCER LE CYCLE ↻</span>`;
       continueButton.onclick = () => window.location.reload();
       for (const regionId of ['game-canvas', 'hud-header', 'hud-sidebar', 'rts-control-bar']) {
         const region = document.getElementById(regionId);
@@ -33729,7 +42972,10 @@
       stationMap.update?.(deltaSeconds);
       visionSystem.update?.(deltaSeconds);
       pheromoneSystem.update?.(deltaSeconds);
-      this.motionTracker?.update(deltaSeconds, playerCreature, this.humans);
+      const trackerOrigin = (this.currentStageIndex === 5 && this.currentStage)
+        ? (this.currentStage.possessedUnit || { x: this.currentStage.cameraFocus?.x || 20, z: this.currentStage.cameraFocus?.z || 10, mesh: null })
+        : playerCreature;
+      this.motionTracker?.update(deltaSeconds, trackerOrigin, this.humans);
       if (!this.isRunning) return;
 
       if (performance.now() < this.renderResumeAt) {
@@ -33762,13 +43008,41 @@
           deltaSeconds
         );
       }
-      const visibleCreature = this.currentStageIndex === 5 ? this.currentStage?.queen : playerCreature;
+      const visibleCreature = this.currentStageIndex === 5
+        ? (this.currentStage?.possessedUnit || this.currentStage?.cameraFocus || this.currentStage?.queen)
+        : playerCreature;
       rendererEngine.updatePropVisibility(visibleCreature || playerCreature, this.currentStageIndex === 5);
-      if (visibleCreature) rendererEngine.updateWallVisibility({
-        x: visibleCreature.x,
-        z: visibleCreature.z,
-        y: this.currentStageIndex === 5 ? 3 : 1.4
-      }, deltaSeconds);
+      if (visibleCreature) {
+        const effY = this.currentStageIndex === 5
+          ? 3
+          : (playerCreature.isCeilingProwling ? 4.2 : (playerCreature.isInVent ? 4.0 : 1.4));
+        rendererEngine.updateWallVisibility({
+          x: visibleCreature.x,
+          z: visibleCreature.z,
+          y: effY
+        }, deltaSeconds);
+      }
+      // Wave 18 : Mise à jour temps réel du capteur diégétique de furtivité / visibilité (Phases 2 à 4)
+      const stealthSensor = document.getElementById('stealth-visibility-sensor');
+      const stealthVal = document.getElementById('stealth-status-val');
+      if (stealthSensor && stealthVal) {
+        const showStealth = this.currentStageIndex >= 2 && this.currentStageIndex <= 4;
+        stealthSensor.classList.toggle('hidden', !showStealth);
+        if (showStealth) {
+          let label = 'EXPOSÉ';
+          let cls = 'exposed';
+          if (playerCreature.isInVent) { label = 'CONDUIT (INVISIBLE)'; cls = 'hidden-stealth'; }
+          else if (playerCreature.isCeilingProwling) { label = 'PLAFOND (ANGLE MORT)'; cls = 'hidden-stealth'; }
+          else if (playerCreature.isWallMimic || playerCreature.isHiveMelded) { label = 'MIMÉTISME RÉSINE'; cls = 'hidden-stealth'; }
+          else if (playerCreature.isInMist) { label = 'BROUILLARD HALON'; cls = 'hidden-stealth'; }
+          else if (playerCreature.isProwling) { label = 'OMBRES (TRAQUE)'; cls = 'caution'; }
+          else if ((alarmSystem?.level || 0) >= 3) { label = 'DÉTECTÉ !'; cls = 'detected'; }
+          if (stealthVal.textContent !== label) {
+            stealthVal.textContent = label;
+            stealthSensor.className = `stealth-visibility-sensor ${cls}`;
+          }
+        }
+      }
       rendererEngine.render();
       requestAnimationFrame((nextTimestamp) => this.gameLoop(nextTimestamp));
     }

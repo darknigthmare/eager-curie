@@ -84,6 +84,15 @@ Les personnages humains utilisent deux avatars Microsoft Rocketbox sous MIT, ave
 
 Un environnement HDR d’entrepôt Poly Haven sous CC0 fournit les reflets filtrés. Sa provenance est conservée dans `assets/environments/`. Les cadres chanfreinés, grilles épaisses et éléments de maintenance enrichissent la station.
 
+### Ciel, lumière et diffusion du monde
+
+- **Ciel et météo** : nébuleuse, étoiles, planète à anneaux et ceinture d’astéroïdes pour les stations ; relief rocheux, orages et pluie pour la colonie Acheron. Le temps évolue de calme à tempête et le journal des capteurs l’annonce.
+- **Volumes** : nuages, brume, vapeur et rayons de lumière sont intégrés dans un même milieu, en demi-résolution. La brume utilise la carte d’ombre du jeu.
+- **Lumière indirecte** : un rebond calculé à l’écran en profils Élevé et Ultra, désactivé en Équilibré. C’est une approximation : une surface hors champ n’éclaire rien. Ce n’est pas Lumen, propre à Unreal Engine.
+- **LOD et diffusion** : maillages simplifiés choisis selon leur taille à l’écran, décor activé par petits lots autour de l’action, mémoire GPU libérée à distance, architecture découpée en cellules de 50 unités. Les ressources restent préchargées depuis le disque.
+- **Résolution adaptative** : active dans le profil Automatique seulement.
+- **Mouvement réduit** : supprime éclairs, dérive et précipitations.
+
 Pour reproduire les contrôles graphiques (les scripts de captures utilisent aussi Pillow) :
 
 ```sh
@@ -94,6 +103,7 @@ python3 tools/qa-textures.py --regenerate
 python3 tools/qa-render.py
 python3 tools/qa-assets.py --url http://127.0.0.1:8082/
 python3 tools/qa-environment.py --url http://127.0.0.1:8082/
+python3 tools/qa-nextgen.py --url http://127.0.0.1:8082/
 python3 tools/vendor-models.py --verify
 python3 tools/qa-graphics.py --url http://127.0.0.1:8082/ --portraits --matched-inspection --require-assets --require-hdr
 ```
@@ -122,6 +132,8 @@ Le contrôle des textures vérifie notamment l’intégrité PNG, les coutures e
 - `src/model-detail.js` : visages, vêtements et accessoires ;
 - `src/asset-library.js` : chargement glTF local, instances squelettiques et animations ;
 - `src/models.js` : fabriques de modèles 3D et matériaux ;
+- `src/atmosphere.js` : ciel, météo et milieu volumétrique ;
+- `src/world-streaming.js` : LOD, élagage et diffusion du décor ;
 - `src/render-quality.js` et `src/station-detail.js` : profils de rendu et détails de station ;
 - `src/game-systems.js` : sauvegarde, réglages, VFX et interfaces ;
 - `src/game.js` : moteur Three.js et cinq actes jouables.

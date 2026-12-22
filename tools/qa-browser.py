@@ -15,6 +15,7 @@ from urllib.request import urlopen
 from urllib.error import HTTPError
 
 from playwright.sync_api import sync_playwright
+from qa_intro import pass_intro
 
 
 def main():
@@ -53,6 +54,7 @@ def main():
         page.wait_for_function('() => !!(window.gameInstance && window.HiveSystems?.ui?.game)', timeout=120000)
 
     def start(page):
+        pass_intro(page)
         page.click('#btn-new-campaign')
         page.click('#btn-start-act-one')
         page.wait_for_function('() => gameInstance.campaignActive && !gameInstance.isSystemPaused')
@@ -214,6 +216,7 @@ def main():
                 page.reload(wait_until='domcontentloaded')
                 page.wait_for_function('() => !!window.HiveSystems?.ui?.game', timeout=120000)
                 require(not page.locator('#btn-continue-campaign').is_disabled(), 'Continue offered after reload')
+                pass_intro(page)
                 page.click('#btn-continue-campaign')
                 require(page.evaluate('gameInstance.currentStageIndex===4 && gameInstance.campaignConfig.difficulty==="story" && gameInstance.campaignConfig.adultCaste==="runner" && gameInstance.hostProfile==="labhound"'), 'Saved act, difficulty, caste and host restored')
                 require(page.locator('#setting-volume').input_value() == '25', 'Volume survives reload')

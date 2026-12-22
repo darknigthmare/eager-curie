@@ -26,6 +26,9 @@
     const batches = new Map();
     const wallStates = new Map();
     const dummy = new T.Object3D();
+    const instanceBounds = new T.Box3();
+    const CELL = 50, CHAMFER_RANGE = 62, TRIM_RANGE = 95;
+    const frustum = new T.Frustum(), projection = new T.Matrix4();
     const hiddenMatrix = new T.Matrix4().makeScale(0, 0, 0);
     const diagnostics = { instances: 0, batches: 0, wallBays: 0, dynamicLights: 0, collisionChanges: 0, tier };
     const geometry = (value) => { geometries.add(value); return value; };
@@ -126,9 +129,14 @@
     }
 
     function instance(key, geo, mat, position, scale, rotation = [0, 0, 0], wall = null, minTier = 0, color = null) {
-      if (!batches.has(key)) batches.set(key, { geo, mat, instances: [], minTier, mesh: null });
+      // One batch per material and 50-unit cell, so each region is culled and simplified on its own.
+      const cellKey = `${key}@${Math.floor((position[0] + 75) / CELL)},${Math.floor((position[2] + 75) / CELL)}`;
+      if (!batches.has(cellKey)) batches.set(cellKey, { geo, mat, instances: [], minTier, mesh: null, inRange: true, near: true, bounds: new T.Box3() });
       dummy.position.set(...position); dummy.scale.set(...scale); dummy.rotation.set(...rotation); dummy.updateMatrix();
-      batches.get(key).instances.push({ matrix: dummy.matrix.clone(), wall, color });
+      const batch = batches.get(cellKey);
+      batch.instances.push({ matrix: dummy.matrix.clone(), wall, color });
+      if (!geo.boundingBox) geo.computeBoundingBox();
+      batch.bounds.union(instanceBounds.copy(geo.boundingBox).applyMatrix4(dummy.matrix));
       diagnostics.instances++;
     }
     const chamferedBatches = new Set(['structure', 'wall-panels', 'floor-drain-frames', 'grate-bars']);
@@ -321,10 +329,31 @@
     dust.visible = tier >= 2;
     group.add(dust);
 
+    function batchGeometry(batch) {
+      return batch.geo === chamfer && (tier === 0 || !batch.near) ? box : batch.geo;
+    }
+    // Frustum culling plus two distance levels: bevels become boxes, then fine trim disappears.
+    function updateStreaming() {
+      const camera = window.rendererEngine?.camera;
+      if (!camera) return;
+      camera.updateMatrixWorld();
+      frustum.setFromProjectionMatrix(projection.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse));
+      let changed = false;
+      for (const batch of batches.values()) {
+        const distance = batch.bounds.distanceToPoint(camera.position);
+        const near = distance < CHAMFER_RANGE;
+        const inRange = (batch.minTier === 0 || distance < TRIM_RANGE) && frustum.intersectsBox(batch.bounds);
+        if (near === batch.near && inRange === batch.inRange) continue;
+        batch.near = near; batch.inRange = inRange; changed = true;
+        batch.mesh.visible = inRange && tier >= batch.minTier;
+        batch.mesh.geometry = batchGeometry(batch);
+      }
+      if (changed) updateDiagnostics();
+    }
     for (const [key, batch] of batches) {
-      const mesh = new T.InstancedMesh(tier === 0 && batch.geo === chamfer ? box : batch.geo, batch.mat, batch.instances.length);
+      const mesh = new T.InstancedMesh(batchGeometry(batch), batch.mat, batch.instances.length);
       mesh.name = `Station detail · ${key}`;
-      mesh.frustumCulled = false; // r128 does not compute instance-aware bounds.
+      mesh.frustumCulled = false; // r128 has no instance-aware bounds: updateStreaming() culls by cell.
       mesh.receiveShadow = !batch.mat.isMeshBasicMaterial;
       mesh.castShadow = false; // Small dressing should not multiply the shadow pass.
       mesh.instanceMatrix.setUsage(T.DynamicDrawUsage);
@@ -344,8 +373,8 @@
     function setQuality(profile) {
       tier = qualityTier(profile); diagnostics.tier = tier; dust.visible = tier >= 2;
       for (const batch of batches.values()) {
-        batch.mesh.visible = tier >= batch.minTier;
-        batch.mesh.geometry = tier === 0 && batch.geo === chamfer ? box : batch.geo;
+        batch.mesh.visible = batch.inRange && tier >= batch.minTier;
+        batch.mesh.geometry = batchGeometry(batch);
       }
       updateDiagnostics();
     }
@@ -379,6 +408,7 @@
     function update(time = 0) {
       if (disposed) return;
       refreshSurfaceMaps();
+      updateStreaming();
       // Wave 19 & Wave 28 : Éclairage réactif des néons, diodes et balises d'urgence (Alarme / Purge PALIMPSESTE / Blackout)
       const alarmLevel = window.alarmSystem?.level || 0;
       const isBlackout = (window.rendererEngine?.powerSabotagedTimer || 0) > 0;

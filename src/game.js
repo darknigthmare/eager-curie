@@ -2586,7 +2586,7 @@
       gain.gain.setValueAtTime(0.42, now);
       gain.gain.exponentialRampToValueAtTime(0.01, now + 0.14);
       osc.connect(gain);
-      gain.connect(this.master);
+      gain.connect(this.sfxGain || this.masterGain);
       osc.start(now);
       osc.stop(now + 0.14);
     }
@@ -9296,7 +9296,6 @@
       const ctx = this.ctx;
       const now = ctx.currentTime;
       const dur = 1.2;
-      const panNode = this.computePanner(x, z);
       const osc = ctx.createOscillator();
       osc.type = 'sawtooth';
       osc.frequency.setValueAtTime(100, now);
@@ -9308,8 +9307,7 @@
       gain.gain.exponentialRampToValueAtTime(0.001, now + dur);
       osc.connect(lpf);
       lpf.connect(gain);
-      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain || this.masterGain); }
-      else { gain.connect(this.sfxGain || this.masterGain); }
+      this.connect(gain, x, z);
       osc.start(now);
       osc.stop(now + dur);
     }
@@ -9320,7 +9318,6 @@
       this.resume();
       const ctx = this.ctx;
       const now = ctx.currentTime;
-      const panNode = this.computePanner(x, z);
       const osc = ctx.createOscillator();
       osc.type = 'sine';
       osc.frequency.setValueAtTime(1760, now);
@@ -9328,8 +9325,7 @@
       gain.gain.setValueAtTime(0.08, now);
       gain.gain.exponentialRampToValueAtTime(0.001, now + 0.22);
       osc.connect(gain);
-      if (panNode) { gain.connect(panNode); panNode.connect(this.sfxGain || this.masterGain); }
-      else { gain.connect(this.sfxGain || this.masterGain); }
+      this.connect(gain, x, z);
       osc.start(now);
       osc.stop(now + 0.22);
     }
@@ -10832,6 +10828,16 @@
         preferMobileAuto: this.isSoftwareRenderer
       }) || null;
 
+      this.atmosphere = window.HiveAtmosphere?.create({
+        renderer: this.renderer, scene: this.scene, camera: this.camera, lights: this.lights,
+        onWeather: (label, phase) => appendSensorLog(`[MÉTÉO EXTERNE] ${label}.`, phase === 'storm' ? 'alert' : 'info'),
+        onStrike: (x, z) => audioManager.playCavernousHullCreak?.(x, z)
+      }) || null;
+      this.renderQuality?.setAtmosphere(this.atmosphere);
+      this.streaming = window.HiveWorldStreaming?.create({
+        scene: this.scene, propsGroup: this.propsGroup, camera: this.camera
+      }) || null;
+
       // Gyrophare rotatif d'alarme industrielle Weyland-Yutani (Alien 1979 / Aliens 1986)
       const beaconPivot = new THREE.Group();
       beaconPivot.position.set(0, 8.5, 0);
@@ -11054,6 +11060,7 @@
       }
 
       this.camera.lookAt(x, isRTS ? 0 : 1.2, z);
+      this.updateShadowFocus(x, z, isRTS ? 75 : 42);
 
       // Audit QA #89 : Inclinaison Contextuelle de Caméra en Virage (Camera Banking / Roll)
       if (!isRTS && window.playerCreature) {
@@ -11071,6 +11078,24 @@
           this.camera.rotation.z *= Math.pow(0.82, Math.max(0, deltaSeconds) * 60);
         }
       }
+    }
+
+    // The shadow map follows the action instead of covering the whole station, which
+    // nearly doubles its density. Snapping to whole texels stops edges from crawling.
+    updateShadowFocus(x, z, range) {
+      const light = this.lights.dirLight, shadowCamera = light.shadow.camera;
+      this.shadowFocus = { x, z };
+      if (shadowCamera.right !== range) {
+        shadowCamera.left = shadowCamera.bottom = -range;
+        shadowCamera.right = shadowCamera.top = range;
+        shadowCamera.updateProjectionMatrix();
+      }
+      const direction = new THREE.Vector3(30, 60, 30), forward = direction.clone().normalize();
+      const right = new THREE.Vector3(0, 1, 0).cross(forward).normalize(), up = forward.clone().cross(right);
+      const texel = range * 2 / light.shadow.mapSize.x, focus = new THREE.Vector3(x, 0, z);
+      const snap = (axis) => axis.multiplyScalar(Math.round(focus.dot(axis) / texel) * texel);
+      light.target.position.copy(forward.multiplyScalar(focus.dot(forward))).add(snap(right)).add(snap(up));
+      light.position.copy(light.target.position).add(direction);
     }
 
     triggerCameraFovPunch(punchAmount = 5.5) {
@@ -11238,22 +11263,7 @@
         : (window.innerWidth <= 680
           ? (this.isSoftwareRenderer ? 24 : 28)
           : (this.isSoftwareRenderer ? 32 : 38));
-      const radiusSquared = radius * radius;
-      for (const prop of this.propsGroup.children) {
-        const dx = prop.position.x - target.x;
-        const dz = prop.position.z - target.z;
-        const inRange = dx * dx + dz * dz <= radiusSquared;
-        if (!inRange) {
-          if (!prop.userData.hiveDistanceCulled) {
-            prop.userData.hiveGameplayVisible = prop.visible;
-            prop.userData.hiveDistanceCulled = true;
-          }
-          prop.visible = false;
-        } else if (prop.userData.hiveDistanceCulled) {
-          prop.visible = prop.userData.hiveGameplayVisible !== false;
-          prop.userData.hiveDistanceCulled = false;
-        }
-      }
+      this.streaming?.updateProps(target, radius);
     }
 
     screenToGround(screenX, screenY) {
@@ -11274,6 +11284,7 @@
 
     applyOriginAtmosphere(origin) {
       if (!origin) return;
+      this.atmosphere?.setBiome(origin.id === 'starship' ? 'space' : 'acheron');
       if (this.scene?.fog) {
         this.scene.fog.color.setHex(origin.fogColor);
         this.scene.fog.density = origin.fogDensity;
@@ -11439,6 +11450,18 @@
       const nowSec = Date.now() / 1000;
       this.stationDetail?.update(nowSec);
       if (typeof resinGrid !== 'undefined') resinGrid.update?.(nowSec);
+      const frameDelta = this._lastAtmosphereAt ? nowSec - this._lastAtmosphereAt : 0;
+      this._lastAtmosphereAt = nowSec;
+      if (this.atmosphere) {
+        this.atmosphere.reducedMotion = !!this.reduceMotion;
+        this.atmosphere.update(frameDelta, this.shadowFocus);
+        if (this._mistPropCount !== this.propsGroup.children.length) {
+          this._mistPropCount = this.propsGroup.children.length;
+          this._mistProps = this.propsGroup.children.filter((prop) => prop.name === 'industrial_prop_ground_cryo_mist');
+        }
+        this.atmosphere.setPuffs(window.HiveSystems?.vfx?.effects || [], this._mistProps);
+      }
+      this.streaming?.updateDetail();
       if (this.renderQuality) this.renderQuality.render();
       else this.renderer.render(this.scene, this.camera);
     }
@@ -16618,7 +16641,7 @@
         const corr = this.acidCorrosions[i];
         corr.timer -= safeDelta;
         corr.tick -= safeDelta;
-        if (corr.mesh) corr.mesh.material.opacity = Math.max(0.08, (corr.timer / corr.maxTimer) * 0.78);
+        if (corr.mesh?.material) corr.mesh.material.opacity = Math.max(0.08, (corr.timer / corr.maxTimer) * 0.78);
         if (corr.tick <= 0) {
           corr.tick = 0.5;
           (window.gameInstance?.humans || []).forEach((h) => {
@@ -42738,6 +42761,9 @@
         playerCreature.setAdultCaste(this.campaignConfig.adultCaste || 'drone');
         playerCreature.setEmbryoMutation(this.campaignConfig.embryoMutation || 'carapace');
         this.hostProfile = this.campaignConfig.hostProfile || null;
+        // A resumed campaign keeps the exterior of the origin it was started from.
+        const savedOrigin = STARTING_CAMPAIGN_ORIGINS[this.campaignConfig.origin];
+        if (savedOrigin) rendererEngine.atmosphere?.setBiome(savedOrigin.id === 'starship' ? 'space' : 'acheron');
       }
       this.campaignActive = true;
       this.isRunning = true;

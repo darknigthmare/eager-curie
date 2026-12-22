@@ -329,6 +329,44 @@
   // ---------------------------------------------------------------------------
   // 1. FACTORY BOOTSTRAP & SHARED CONSTANTS
   // ---------------------------------------------------------------------------
+  // [caste, body width, body depth, skull length]; first match wins.
+  const ADULT_BUILDS = [
+    [/crusher|juggernaut|goliath|behemoth|titan|brute|gorilla|charger|defender|phalanx/, 1.28, 1.22, 0.96],
+    [/ravager|berserk|king|executioner|vanguard|siege|warden|xenoborg/, 1.17, 1.12, 1.04],
+    [/boiler|burster|carrier|exploder|spore|popper/, 1.13, 1.2, 0.92],
+    [/neomorph|offspring|abomination|bodyburster|newborn|pale_/, 0.84, 0.84, 0.86],
+    [/protomorph|deacon|hybrid|harbinger/, 0.92, 0.94, 1.14],
+    [/stalker|lurker|prowler|infiltrator|wraith|mimic|hunter|strider/, 0.86, 0.9, 1.12],
+    [/spitter|warrior|alpha|k_series|monica/, 1.05, 1.03, 1]
+  ];
+
+  // Roles without a scan of their own borrow one of the two scanned bodies.
+  // Gear: [archive equipment, bone, x, y, z in metres, pitch, scale].
+  const SCANNED_HUMANS = new Set(['civilian', 'commando', 'guard', 'incinerator', 'marine', 'scientist', 'smartgunner', 'synthetic']);
+  const PROCEDURAL_HUMANS = /joe|spacesuit|exo_|exosuit|mech|automaton|droid|xenoborg/;
+  function humanVariant(type) {
+    if (SCANNED_HUMANS.has(type) || PROCEDURAL_HUMANS.test(type)) return null;
+    const is = pattern => pattern.test(type), held = key => [key, 'rightHand', 0, 0.04, 0.12, 0.42, 0.9];
+    const back = (key, y = -0.22) => [key, 'spine', 0, y, -0.24], mask = ['masque-etanche', 'head', 0, -0.045, 0.085, 0, 0.92];
+    if (is(/director|research|scientist|biologist|controller|cult|comms/)) return { asset: 'scientist', tint: is(/director|controller/) ? 0x5b6472 : is(/cult/) ? 0x7c3b33 : 0xc5d4d2, gear: [['interface-de-maintenance', 'leftHand', 0, -0.03, 0.08, -0.5, 0.8]] };
+    const tint = is(/hazmat|cbrn|decon|nerve|goo|contain/) ? 0xe3bd55 : is(/cryo|subzero/) ? 0xcfe3f0 : is(/medic/) ? 0xe6e2d8 : is(/upp/) ? 0x93ab6d : is(/raider|pirate|survivor|ape_suit/) ? 0xb98a5e
+      : is(/seegson|guard|marshal|security|warden/) ? 0x6f83a8 : is(/weyland|synth|android|steel|kappa/) ? 0x4b5058 : 0xb9bd97;
+    const gear = [];
+    if (is(/flame|incinerat|thermal|torch|slag/)) gear.push(held('m240-incinerator-unit'), back('incinerator-fuel-pack'));
+    else if (is(/sniper|marksman|scout|pathfinder|spotter/)) gear.push(held('m42a-scope-rifle'));
+    else if (is(/minigun|smartgun|gyro|heavy|plasma|railgun|lance/)) gear.push(held('m56-smartgun'));
+    else if (is(/taser|shock|trapper|tamer|handler/)) gear.push(held('es-4-electroshock-pistol'));
+    else if (is(/shotgun|breach|riot|marshal|enforcer|warden/)) gear.push(held('m37a2-pump-shotgun'));
+    else if (is(/sadar|missile|mortar|grenad|armor_|siege/)) gear.push(held('m83-sadar'));
+    else if (is(/medic|officer|commander|pilot/)) gear.push(held('m4a3-service-pistol'));
+    else if (is(/upp|raider|pirate|survivor/)) gear.push(held('ak-4047-pulse-rifle'));
+    else gear.push(held(is(/weyland|synth|steel/) ? 'f44aa-pulse-rifle' : is(/engineer|sapper|technician|operator/) ? 'm39-submachine-gun' : 'm41a-pulse-rifle'));
+    if (is(/hazmat|cbrn|decon|nerve|goo|contain|cryo|flame|incinerat/)) gear.push(mask);
+    if (is(/medic/)) gear.push(['trauma-kit', 'spine', 0, -0.24, -0.2, 0, 0.8]);
+    else if (is(/engineer|sapper|operator|technician|commander|demolition|recon/)) gear.push(back('backpack', -0.3));
+    return { asset: 'marine', tint, gear };
+  }
+
   class HiveModelFactoryRuntime {
     constructor() {
       this.texturePaths = {
@@ -540,6 +578,29 @@
       root.userData.hiveProceduralModel = true;
       root.userData.dispose = () => this.disposeModel(root);
       return root;
+    }
+
+    // Give a scanned body the uniform colour and equipment of its role.
+    _dressHuman(root, variant) {
+      const T = this._three(), bones = global.HiveAssetLibrary.getRuntime(root).bindings, unit = 4.25 / 1.82;
+      root.traverse(object => [].concat(object.material || []).forEach(material => {
+        if (/body/i.test(material.name) && !material.userData.uniformTint) {
+          material.userData.uniformTint = true;
+          material.color.multiply(new T.Color(variant.tint));
+        }
+      }));
+      root.updateMatrixWorld(true);
+      for (const [key, boneName, x, y, z, pitch = 0, scale = 1] of variant.gear) {
+        const bone = bones[boneName], item = bone && global.HiveArchiveModels?.part(key);
+        if (!item) continue;
+        item.position.copy(bone.getWorldPosition(new T.Vector3())).add(new T.Vector3(x, y, z).multiplyScalar(unit));
+        item.rotation.x = pitch;
+        item.scale.setScalar(unit * scale);
+        root.add(item);
+        root.updateMatrixWorld(true);
+        bone.attach(item);
+      }
+      root.userData.equipmentType = variant.gear[0]?.[0];
     }
 
     // Limbs are sculpted in one piece: cut them at the knee or elbow so they can bend.
@@ -5090,7 +5151,7 @@
       if (normalizedCaste === 'infiltrator') return this._createUprightAdult('infiltrator');
       if (normalizedCaste === 'stalker') return this._createUprightAdult('pathogen_stalker');
       if (normalizedCaste === 'pathogen_stalker' || normalizedCaste === 'pathogen') return this._createUprightAdult('pathogen_stalker');
-      if (normalizedCaste === 'protomorph') return this.createCovenantXenomorph();
+      if (normalizedCaste === 'protomorph') return this._createUprightAdult('protomorph');
       if (normalizedCaste === 'snake_alien' || normalizedCaste === 'snake') return this._createUprightAdult('snake_alien');
       if (normalizedCaste === 'spider_alien' || normalizedCaste === 'spider') return this._createUprightAdult('spider_alien');
       if (normalizedCaste === 'flying_queen') return this._createUprightAdult('flying_queen');
@@ -5199,6 +5260,37 @@ if (normalizedCaste === 'chitin_shield_crusher_juggernaut') return this._createU
       if (normalizedCaste === 'warden') return this._createUprightAdult('warden');
       if (normalizedCaste === 'ravager') return this._createUprightAdult('ravager');
       return this._createUprightAdult(normalizedCaste);
+    }
+
+    // Sculpted cephalic crest filling the envelope of the plate it replaces.
+    _crestPlate(material, size, position, name) {
+      const T = this._three(), holder = new T.Group(), plate = new T.Group();
+      this._addCrest(plate, material, 1, false);
+      const box = new T.Box3().setFromObject(plate), span = box.getSize(new T.Vector3()), centre = box.getCenter(new T.Vector3());
+      plate.position.copy(centre).negate();
+      holder.name = name;
+      holder.userData.crestPlate = true;
+      holder.add(plate);
+      holder.scale.set(size.x * 1.15 / span.x, size.y / span.y, size.z / span.z);
+      holder.position.set(position.x, position.y - size.y * 0.3, position.z - size.z * 0.2);
+      return holder;
+    }
+
+    // Castes share one anatomy; build (width, depth) and skull length set them apart.
+    _applyBuild(root, caste, scale) {
+      // Crests rest on the skull whatever height their caste asked for.
+      for (const part of root.children) if (part.userData.crestPlate) part.position.y = Math.min(part.position.y, 4.95 * scale);
+      const build = ADULT_BUILDS.find(([pattern]) => pattern.test(caste));
+      if (!build) return;
+      const [, width, depth, skull] = build, neck = 4.1 * scale, rest = 0.3 * scale;
+      for (const part of root.children) {
+        const head = part.position.y > neck;
+        const x = head ? 1 + (width - 1) * 0.35 : width, z = head ? skull : depth;
+        part.position.x *= x;
+        part.position.z = head ? rest + (part.position.z - rest) * z : part.position.z * z;
+        part.scale.x *= x;
+        part.scale.z *= z;
+      }
     }
 
     _createUprightAdult(caste) {
@@ -5487,7 +5579,8 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         roughness: royal || palatine || king || queenMother || flyingQueen ? 0.22 : (raven || chrysalisWarrior ? 0.35 : (alpha ? 0.20 : (newborn ? 0.65 : (abomination ? 0.72 : (bodyburster ? 0.15 : (predalien ? 0.24 : (deacon ? 0.16 : (neomorph ? 0.18 : (offspring ? 0.55 : 0.28))))))))),
         metalness: king || queenMother ? 0.68 : (raven || charger ? 0.72 : (alpha ? 0.65 : (predalien ? 0.54 : (deacon ? 0.22 : (neomorph || bodyburster ? 0.06 : (newborn || abomination ? 0.04 : (offspring ? 0.15 : 0.46))))))),
         emissive: queenMother ? 0x6b21a8 : (flyingQueen ? 0x7c3aed : (pathogenStalker ? 0x10b981 : (king ? 0x991b1b : (alpha ? 0x991b1b : (bodyburster ? 0xdc2626 : (raven ? 0x0f172a : 0x000000)))))),
-        emissiveIntensity: queenMother ? 0.55 : (flyingQueen ? 0.45 : (pathogenStalker ? 0.4 : (king ? 0.38 : (alpha ? 0.32 : (bodyburster ? 0.28 : (raven ? 0.2 : 0)))))),
+        // A hint of inner light: more than this hides the relief of the shell.
+        emissiveIntensity: queenMother || flyingQueen ? 0.07 : (pathogenStalker || king || alpha || bodyburster || raven ? 0.05 : 0),
         opacity: infiltrator ? 0.52 : 1.0,
         transparent: infiltrator
       });
@@ -6003,7 +6096,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         const royalRed = this._material('chitin', { color: 0x991b1b, emissive: 0x7f1d1d, emissiveIntensity: 0.45, roughness: 0.18, metalness: 0.72 });
         const crownHorn = this._material('bone', { color: 0xfecaca, roughness: 0.25, metalness: 0.55 });
         // Couronne céphalique trilobée royale massive
-        root.add(this._box(royalRed, { x: 1.55 * scale, y: 0.88 * scale, z: 1.85 * scale }, { x: 0, y: 5.05 * scale, z: -0.35 * scale }, 'king_royal_trilobe_crest', true));
+        root.add(this._crestPlate(royalRed, { x: 1.55 * scale, y: 0.88 * scale, z: 1.85 * scale }, { x: 0, y: 5.05 * scale, z: -0.35 * scale }, 'king_royal_trilobe_crest', true));
         // 4 Cornes latérales incurvées royales
         for (let side = -1; side <= 1; side += 2) {
           root.add(this._coneAlong(crownHorn, { x: side * 0.75 * scale, y: 5.15 * scale, z: 0.2 * scale }, { x: side * 0.65, y: 0.45, z: 0.85 }, 0.18 * scale, 1.35 * scale, `king_forward_horn_${side}`, 10));
@@ -6048,13 +6141,13 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
           root.add(this._segment(royalWingBone, p1, p2, 0.08 * scale, 0.04 * scale, `flying_queen_bone_b_${side}`, 10));
           root.add(this._box(royalWingMembrane, { x: 2.8 * scale, y: 2.1 * scale, z: 0.05 * scale }, { x: side * 1.9 * scale, y: 4.4 * scale, z: -0.9 * scale }, `flying_queen_membrane_${side}`));
         }
-        root.add(this._box(primary, { x: 1.6 * scale, y: 0.7 * scale, z: 1.8 * scale }, { x: 0, y: 5.2 * scale, z: -0.3 * scale }, 'flying_queen_crest', true));
+        root.add(this._crestPlate(primary, { x: 1.6 * scale, y: 0.7 * scale, z: 1.8 * scale }, { x: 0, y: 5.2 * scale, z: -0.3 * scale }, 'flying_queen_crest', true));
       }
       if (queenMother) {
         // Reine Mère Suprême / Supreme Queen Mother (Aliens: Female War)
         const crownMat = this._material('chitin', { color: 0x3b0764, emissive: 0x581c87, emissiveIntensity: 0.65, roughness: 0.18, metalness: 0.75 });
         const crownJewel = this._material('emissiveRed', { color: 0xef4444, emissive: 0xdc2626, emissiveIntensity: 3.5 });
-        root.add(this._box(crownMat, { x: 2.2 * scale, y: 1.1 * scale, z: 2.4 * scale }, { x: 0, y: 5.5 * scale, z: -0.5 * scale }, 'queen_mother_coronal_crest', true));
+        root.add(this._crestPlate(crownMat, { x: 2.2 * scale, y: 1.1 * scale, z: 2.4 * scale }, { x: 0, y: 5.5 * scale, z: -0.5 * scale }, 'queen_mother_coronal_crest', true));
         root.add(this._ellipsoid(crownJewel, { x: 0.25 * scale, y: 0.35 * scale, z: 0.25 * scale }, { x: 0, y: 5.8 * scale, z: 0.2 * scale }, 'queen_mother_telepathic_crown'));
         // 4 bras secondaires royaux thoraciques
         for (let side = -1; side <= 1; side += 2) {
@@ -6064,7 +6157,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (charger) {
         // Charger Xenomorph (Aliens: Fireteam Elite)
         const armorPlate = this._material('bone', { color: 0x57534e, roughness: 0.6, metalness: 0.4 });
-        root.add(this._box(armorPlate, { x: 1.25 * scale, y: 0.65 * scale, z: 1.45 * scale }, { x: 0, y: 4.8 * scale, z: 0.45 * scale }, 'charger_battering_crest', true));
+        root.add(this._crestPlate(armorPlate, { x: 1.25 * scale, y: 0.65 * scale, z: 1.45 * scale }, { x: 0, y: 4.8 * scale, z: 0.45 * scale }, 'charger_battering_crest', true));
         for (let side = -1; side <= 1; side += 2) {
           root.add(this._box(armorPlate, { x: 0.45 * scale, y: 0.45 * scale, z: 0.65 * scale }, { x: side * 0.85 * scale, y: 3.6 * scale, z: 0.15 * scale }, `charger_shoulder_ram_${side}`, true));
         }
@@ -6106,27 +6199,26 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
           root.add(this._segment(brawnPlate, new T.Vector3(side * 0.95 * scale, 3.4 * scale, 0.1 * scale), new T.Vector3(side * 1.25 * scale, 1.5 * scale, 0.55 * scale), 0.17 * scale, 0.11 * scale, `gorilla_knuckle_arm_${side}`, 10));
           root.add(this._ellipsoid(brawnPlate, { x: 0.2 * scale, y: 0.18 * scale, z: 0.26 * scale }, { x: side * 1.25 * scale, y: 1.4 * scale, z: 0.6 * scale }, `gorilla_knuckle_fist_${side}`, 10));
         }
-        root.add(this._box(brawnPlate, { x: 0.95 * scale, y: 0.4 * scale, z: 1.2 * scale }, { x: 0, y: 4.65 * scale, z: 0.3 * scale }, 'gorilla_brow_battering_crest', true));
+        root.add(this._crestPlate(brawnPlate, { x: 0.95 * scale, y: 0.4 * scale, z: 1.2 * scale }, { x: 0, y: 4.65 * scale, z: 0.3 * scale }, 'gorilla_brow_battering_crest', true));
       }
       if (chrysalisWarrior) {
         // Chrysalis Hardened Warrior (AvP Arcade / Rebellion)
         const stonePlate = this._material('industrial', { color: 0x78716c, roughness: 0.85, metalness: 0.2 });
-        root.add(this._box(stonePlate, { x: 1.15 * scale, y: 0.55 * scale, z: 1.35 * scale }, { x: 0, y: 4.8 * scale, z: 0.2 * scale }, 'chrysalis_petrified_crest', true));
+        root.add(this._crestPlate(stonePlate, { x: 1.15 * scale, y: 0.55 * scale, z: 1.35 * scale }, { x: 0, y: 4.8 * scale, z: 0.2 * scale }, 'chrysalis_petrified_crest', true));
         root.add(this._box(stonePlate, { x: 0.95 * scale, y: 1.15 * scale, z: 0.35 * scale }, { x: 0, y: 3.15 * scale, z: 0.45 * scale }, 'chrysalis_chest_carapace', true));
       }
       if (empress) {
         // Matriarche Empress Ancienne (AvP 2000 / 2010) : couronne royale dorée-pourpre et épines dorsales impériales
         const goldChitin = this._material('chitin', { color: 0xb45309, emissive: 0x78350f, emissiveIntensity: 0.5, roughness: 0.22, metalness: 0.82 });
-        root.add(this._box(goldChitin, { x: 2.0 * scale, y: 0.95 * scale, z: 2.2 * scale }, { x: 0, y: 5.35 * scale, z: -0.4 * scale }, 'empress_imperial_crown', true));
+        root.add(this._crestPlate(goldChitin, { x: 2.0 * scale, y: 0.95 * scale, z: 2.2 * scale }, { x: 0, y: 5.35 * scale, z: -0.4 * scale }, 'empress_imperial_crown', true));
         for (let s = -2; s <= 2; s++) {
           root.add(this._coneAlong(goldChitin, { x: s * 0.38 * scale, y: 5.65 * scale, z: -0.9 * scale }, { x: s * 0.15, y: 0.4, z: -1 }, 0.08 * scale, 0.75 * scale, `empress_crown_horn_${s + 2}`, 8));
         }
       }
       if (pathogenBrute) {
         // Pathogen Brute (Aliens: Fireteam Elite - Pathogen) : excroissances fongiques luminescentes et bras droit hypertrophié
-        const fungalWhite = this._material('bone', { color: 0xf8fafc, roughness: 0.4 });
         const pathogenGlow = this._material('emissiveGreen', { color: 0x34d399, emissive: 0x059669, emissiveIntensity: 2.4 });
-        root.add(this._ellipsoid(fungalWhite, { x: 0.58 * scale, y: 0.52 * scale, z: 0.55 * scale }, { x: 0.95 * scale, y: 3.6 * scale, z: 0.1 * scale }, 'pathogen_brute_mutant_shoulder', 14));
+        root.add(this._ellipsoid(primary, { x: 0.58 * scale, y: 0.52 * scale, z: 0.55 * scale }, { x: 0.95 * scale, y: 3.6 * scale, z: 0.1 * scale }, 'pathogen_brute_mutant_shoulder', 14));
         for (let f = 0; f < 6; f++) {
           root.add(this._coneAlong(pathogenGlow, { x: ((f % 2 === 0 ? 1 : -1) * 0.42) * scale, y: (3.0 + f * 0.25) * scale, z: -0.3 * scale }, { x: 0, y: 0.4, z: -1 }, 0.09 * scale, 0.52 * scale, `pathogen_brute_spire_${f}`, 7));
         }
@@ -6155,7 +6247,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (berserkerAlien) {
         // Berserker Xenomorph (Aliens: Berserker 1995) : crêtes frontales sanglantes et épines d'assaut
         const bloodChitin = this._material('chitin', { color: 0x991b1b, emissive: 0x7f1d1d, emissiveIntensity: 0.6, roughness: 0.25, metalness: 0.7 });
-        root.add(this._box(bloodChitin, { x: 1.22 * scale, y: 0.55 * scale, z: 1.45 * scale }, { x: 0, y: 4.82 * scale, z: 0.32 * scale }, 'berserker_war_crest', true));
+        root.add(this._crestPlate(bloodChitin, { x: 1.22 * scale, y: 0.55 * scale, z: 1.45 * scale }, { x: 0, y: 4.82 * scale, z: 0.32 * scale }, 'berserker_war_crest', true));
       }
       if (xenoborg) {
         // Xenoborg Cyborg (AvP 1999 Rebellion) : implant optique laser rouge crânien et canons plasmiques aux avant-bras
@@ -6176,7 +6268,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (matriarchQueen) {
         // Matriarch Queen (Colonial Marines / Fireteam Elite) : couronne osseuse calcifiée et plaques thoraciques anciennes
         const calcifiedBone = this._material('bone', { color: 0xa8a29e, roughness: 0.65, metalness: 0.25 });
-        root.add(this._box(calcifiedBone, { x: 2.1 * scale, y: 1.05 * scale, z: 2.35 * scale }, { x: 0, y: 5.42 * scale, z: -0.45 * scale }, 'matriarch_calcified_crown', true));
+        root.add(this._crestPlate(calcifiedBone, { x: 2.1 * scale, y: 1.05 * scale, z: 2.35 * scale }, { x: 0, y: 5.42 * scale, z: -0.45 * scale }, 'matriarch_calcified_crown', true));
       }
       if (bullSpitter) {
         // Bull Spitter (Kenner / Infestation) : cornes frontales incurvées et poches jugulaires d'acide vert fluo
@@ -6197,7 +6289,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (royalGuard) {
         // Royal Praetorian Guard (AvP 2010 / Extinction) : crête carénée pourpre royale et épaulières à pointes
         const royalCrest = this._material('chitin', { color: 0x581c87, emissive: 0x3b0764, emissiveIntensity: 0.55, roughness: 0.2, metalness: 0.75 });
-        root.add(this._box(royalCrest, { x: 1.55 * scale, y: 0.78 * scale, z: 1.85 * scale }, { x: 0, y: 5.05 * scale, z: -0.25 * scale }, 'royal_guard_halberd_crest', true));
+        root.add(this._crestPlate(royalCrest, { x: 1.55 * scale, y: 0.78 * scale, z: 1.85 * scale }, { x: 0, y: 5.05 * scale, z: -0.25 * scale }, 'royal_guard_halberd_crest', true));
       }
       if (praetorianExecutioner) {
         // Praetorian Executioner (AvP / Dark Horse) : lames brachiales osseuses géantes en faux d'exécution
@@ -6235,7 +6327,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (armoredJuggernaut) {
         // Armored Juggernaut (Extinction / Fireteam) : bouclier crânien et épaulières massives en chitine blindée
         const juggPlate = this._material('chitin', { color: 0x334155, roughness: 0.28, metalness: 0.82 });
-        root.add(this._box(juggPlate, { x: 1.85 * scale, y: 0.95 * scale, z: 1.95 * scale }, { x: 0, y: 4.95 * scale, z: 0.15 * scale }, 'juggernaut_armored_battering_crest', true));
+        root.add(this._crestPlate(juggPlate, { x: 1.85 * scale, y: 0.95 * scale, z: 1.95 * scale }, { x: 0, y: 4.95 * scale, z: 0.15 * scale }, 'juggernaut_armored_battering_crest', true));
       }
       if (parasiticCarrier) {
         // Parasitic Carrier (Colonial Marines / Lore) : pustules dorsales d'incubation pulsatiles
@@ -6259,7 +6351,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (boneCrusherRavager) {
         // Bone Crusher Ravager (AvP Extinction) : crête bélier en os blanc calcifié et faux d'avant-bras
         const whiteBone = this._material('bone', { color: 0xf5f5f4, roughness: 0.32, metalness: 0.35 });
-        root.add(this._box(whiteBone, { x: 1.75 * scale, y: 0.85 * scale, z: 1.9 * scale }, { x: 0, y: 4.92 * scale, z: 0.2 * scale }, 'bone_crusher_calcified_crest', true));
+        root.add(this._crestPlate(whiteBone, { x: 1.75 * scale, y: 0.85 * scale, z: 1.9 * scale }, { x: 0, y: 4.92 * scale, z: 0.2 * scale }, 'bone_crusher_calcified_crest', true));
         for (let side = -1; side <= 1; side += 2) {
           root.add(this._box(whiteBone, { x: 0.14 * scale, y: 0.36 * scale, z: 1.55 * scale }, { x: side * 0.88 * scale, y: 2.6 * scale, z: 0.78 * scale }, `bone_crusher_scythe_${side}`, true));
         }
@@ -6281,7 +6373,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (obsidienneEmpressGuard) {
         // Obsidienne Empress Guard (AvP 2010 / Dark Horse) : collerette d'obsidienne nervurée d'or royal
         const goldVein = this._material('emissiveAmber', { color: 0xfacc15, emissive: 0xca8a04, emissiveIntensity: 2.1 });
-        root.add(this._box(goldVein, { x: 1.65 * scale, y: 0.82 * scale, z: 1.9 * scale }, { x: 0, y: 5.08 * scale, z: -0.2 * scale }, 'empress_guard_obsidian_gold_crest', true));
+        root.add(this._crestPlate(goldVein, { x: 1.65 * scale, y: 0.82 * scale, z: 1.9 * scale }, { x: 0, y: 5.08 * scale, z: -0.2 * scale }, 'empress_guard_obsidian_gold_crest', true));
       }
       if (cryoStalkerXeno) {
         // Cryo Stalker Xeno (Colonial Marines / Lore) : stalactites dorsales givrées bleu glacier
@@ -6312,7 +6404,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (royalChestbursterAdult) {
         // Royal Chestburster Adult (Aliens / Extinction) : crête royale naissante bioluminescente pourpre
         const royalPulse = this._material('emissivePurple', { color: 0xa855f7, emissive: 0x7e22ce, emissiveIntensity: 2.3 });
-        root.add(this._box(royalPulse, { x: 1.45 * scale, y: 0.68 * scale, z: 1.65 * scale }, { x: 0, y: 4.95 * scale, z: -0.15 * scale }, 'royal_princess_budding_crest', true));
+        root.add(this._crestPlate(royalPulse, { x: 1.45 * scale, y: 0.68 * scale, z: 1.65 * scale }, { x: 0, y: 4.95 * scale, z: -0.15 * scale }, 'royal_princess_budding_crest', true));
       }
       if (voidVacuumStalker) {
         // Void Vacuum Stalker (Romulus / Isolation) : propulseurs biologiques Zéro-G et dôme étoilé
@@ -6331,7 +6423,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (omegaPrimeEmpress) {
         // Omega Prime Empress (AvP / Lore) : couronne impériale suprême à halo doré
         const omegaGold = this._material('emissiveAmber', { color: 0xfacc15, emissive: 0xca8a04, emissiveIntensity: 2.8 });
-        root.add(this._box(omegaGold, { x: 2.15 * scale, y: 1.05 * scale, z: 2.25 * scale }, { x: 0, y: 5.25 * scale, z: -0.25 * scale }, 'omega_prime_imperial_crown', true));
+        root.add(this._crestPlate(omegaGold, { x: 2.15 * scale, y: 1.05 * scale, z: 2.25 * scale }, { x: 0, y: 5.25 * scale, z: -0.25 * scale }, 'omega_prime_imperial_crown', true));
       }
       if (tungstenRibRavager) {
         // Tungsten Rib Ravager (Extinction / Dark Horse) : lames brachiales métallisées en tungstène
@@ -6362,7 +6454,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (empressPraetorianVanguard) {
         // Empress Praetorian Vanguard (AvP / Extinction) : double collerette blindée pourpre royale
         const vanguardCrest = this._material('chitin', { color: 0x581c87, roughness: 0.25, metalness: 0.78 });
-        root.add(this._box(vanguardCrest, { x: 1.85 * scale, y: 0.9 * scale, z: 1.95 * scale }, { x: 0, y: 5.05 * scale, z: -0.2 * scale }, 'vanguard_praetorian_double_crest', true));
+        root.add(this._crestPlate(vanguardCrest, { x: 1.85 * scale, y: 0.9 * scale, z: 1.95 * scale }, { x: 0, y: 5.05 * scale, z: -0.2 * scale }, 'vanguard_praetorian_double_crest', true));
       }
       if (chameleonOpticStalker) {
         // Chameleon Optic Stalker (AvP / Colonial Marines) : prismes de réfraction dorsaux
@@ -6377,7 +6469,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (ancientProgenitorQueen) {
         // Ancient Progenitor Queen (Prometheus / AvP) : couronne ancestrale biomécanique d'Ingénieur
         const progBronze = this._material('darkMetal', { color: 0x78350f, roughness: 0.3, metalness: 0.88 });
-        root.add(this._box(progBronze, { x: 2.25 * scale, y: 1.15 * scale, z: 2.35 * scale }, { x: 0, y: 5.3 * scale, z: -0.3 * scale }, 'progenitor_queen_monolith_crown', true));
+        root.add(this._crestPlate(progBronze, { x: 2.25 * scale, y: 1.15 * scale, z: 2.35 * scale }, { x: 0, y: 5.3 * scale, z: -0.3 * scale }, 'progenitor_queen_monolith_crown', true));
       }
       if (razorWingGliderXeno) {
         // Razor-Wing Glider Xeno (Genocide / Kenner) : membranes alaires tranchantes
@@ -6401,7 +6493,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (anubiteXeno) {
         // Anubite Xeno (Apocalypse) : crête effilée canin/chacal d'Ingénieur ornée de gravures
         const goldBronze = this._material('darkMetal', { color: 0xd97706, roughness: 0.35, metalness: 0.82 });
-        root.add(this._box(goldBronze, { x: 0.7 * scale, y: 0.5 * scale, z: 2.2 * scale }, { x: 0, y: 4.85 * scale, z: -0.4 * scale }, 'anubite_jackal_tapered_crest', true));
+        root.add(this._crestPlate(goldBronze, { x: 0.7 * scale, y: 0.5 * scale, z: 2.2 * scale }, { x: 0, y: 4.85 * scale, z: -0.4 * scale }, 'anubite_jackal_tapered_crest', true));
       }
       if (chitinShieldPhalanx) {
         // Chitin Shield Phalanx (Three World War) : immense bouclier frontal d'os et de chitine balistique
@@ -6450,7 +6542,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         const titanHornMat = this._material('darkMetal', { color: 0x3b0764, roughness: 0.4, metalness: 0.8 });
         const ramPlateMat = this._material('bone', { color: 0x581c87, roughness: 0.5, metalness: 0.4 });
         root.add(this._coneAlong(titanHornMat, { x: 0, y: 4.9 * scale, z: 0.7 * scale }, { x: 0, y: 0.25, z: 1.0 }, 0.22 * scale, 1.45 * scale, 'titan_berserker_ram_horn', 12));
-        root.add(this._box(ramPlateMat, { x: 1.95 * scale, y: 1.4 * scale, z: 1.8 * scale }, { x: 0, y: 4.7 * scale, z: 0.3 * scale }, 'titan_berserker_shield_crest', true));
+        root.add(this._crestPlate(ramPlateMat, { x: 1.95 * scale, y: 1.4 * scale, z: 1.8 * scale }, { x: 0, y: 4.7 * scale, z: 0.3 * scale }, 'titan_berserker_shield_crest', true));
       }
       if (wingedNightStalker) {
         // Winged Night Stalker (AvP Extinction) : doubles ailes membraneuses de chauve-souris nocturne
@@ -6506,7 +6598,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         // Acid Spore Carrier Queen (Alien: Earth / Genocide) : collerette royale ornée de conduits d'acide vésiculaires et grappes de spores
         const acidSporeGlow = this._material('acidSporeVesicle', { color: 0x84cc16, emissive: 0x65a30d, emissiveIntensity: 2.6 });
         const royalCrestMat = this._material('royalChitin', { color: 0x14532d, roughness: 0.6, metalness: 0.4 });
-        root.add(this._box(royalCrestMat, { x: 1.35 * scale, y: 0.15 * scale, z: 1.45 * scale }, { x: 0, y: 5.6 * scale, z: -0.5 * scale }, 'acid_queen_royal_crest', true));
+        root.add(this._crestPlate(royalCrestMat, { x: 1.35 * scale, y: 0.15 * scale, z: 1.45 * scale }, { x: 0, y: 5.6 * scale, z: -0.5 * scale }, 'acid_queen_royal_crest', true));
         for (let side = -1; side <= 1; side += 2) {
           root.add(this._ellipsoid(acidSporeGlow, { x: 0.22 * scale, y: 0.32 * scale, z: 0.22 * scale }, { x: side * 0.45 * scale, y: 4.8 * scale, z: -0.45 * scale }, 'acid_spore_sac_cluster_' + side, 10));
           root.add(this._cylinder(royalCrestMat, 0.05 * scale, 0.08 * scale, 0.6 * scale, { x: side * 0.55 * scale, y: 4.2 * scale, z: 0.1 * scale }, { x: 0.2, y: 0, z: side * 0.3 }, 'acid_conduit_duct_' + side, true));
@@ -6542,7 +6634,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         // Spore Blister Matriarch (Alien: Earth / Covenant) : grappes de vésicules dorsales et coronet royal incurvé
         const vesicleGlow = this._material('vesicleAmber', { color: 0xeab308, emissive: 0xca8a04, emissiveIntensity: 2.5 });
         const matriarchCrest = this._material('matriarchDeepGreen', { color: 0x14532d, roughness: 0.55, metalness: 0.45 });
-        root.add(this._box(matriarchCrest, { x: 1.45 * scale, y: 0.18 * scale, z: 1.5 * scale }, { x: 0, y: 5.7 * scale, z: -0.55 * scale }, 'spore_matriarch_coronet_crest', true));
+        root.add(this._crestPlate(matriarchCrest, { x: 1.45 * scale, y: 0.18 * scale, z: 1.5 * scale }, { x: 0, y: 5.7 * scale, z: -0.55 * scale }, 'spore_matriarch_coronet_crest', true));
         for (let side = -1; side <= 1; side += 2) {
           root.add(this._ellipsoid(vesicleGlow, { x: 0.25 * scale, y: 0.35 * scale, z: 0.25 * scale }, { x: side * 0.42 * scale, y: 4.9 * scale, z: -0.38 * scale }, 'matriarch_spore_blister_cluster_' + side, 10));
         }
@@ -6560,7 +6652,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         // Magma Crust Behemoth (AvP Extinction / Eradication) : blindage céphalique en basalte fendu et magma sous-jacent
         const magmaCrustMat = this._material('igneousBasalt', { color: 0x292524, roughness: 0.85, metalness: 0.25 });
         const moltenFissure = this._material('magmaCoreGlow', { color: 0xea580c, emissive: 0xc2410c, emissiveIntensity: 2.8 });
-        root.add(this._box(magmaCrustMat, { x: 1.15 * scale, y: 0.35 * scale, z: 1.35 * scale }, { x: 0, y: 5.4 * scale, z: 0.25 * scale }, 'behemoth_magma_crest_slab', true));
+        root.add(this._crestPlate(magmaCrustMat, { x: 1.15 * scale, y: 0.35 * scale, z: 1.35 * scale }, { x: 0, y: 5.4 * scale, z: 0.25 * scale }, 'behemoth_magma_crest_slab', true));
         root.add(this._box(moltenFissure, { x: 0.85 * scale, y: 0.08 * scale, z: 1.05 * scale }, { x: 0, y: 5.5 * scale, z: 0.3 * scale }, 'behemoth_cranial_magma_seam'));
         for (let side = -1; side <= 1; side += 2) {
           root.add(this._cone(magmaCrustMat, 0.16 * scale, 0.75 * scale, { x: side * 0.52 * scale, y: 4.5 * scale, z: -0.4 * scale }, { x: -0.35, y: 0, z: side * 0.45 }, 'behemoth_thoracic_spur_' + side, true));
@@ -6580,7 +6672,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         // Corrosive Bile Queen (Alien: Earth / Genocide) : crête royale dentelée à triples conduits de bile acide
         const royalAcidMat = this._material('royalBileChitin', { color: 0x14532d, roughness: 0.6, metalness: 0.4 });
         const bileGlowMat = this._material('emissiveBileVesicle', { color: 0x84cc16, emissive: 0x65a30d, emissiveIntensity: 2.7 });
-        root.add(this._box(royalAcidMat, { x: 1.5 * scale, y: 0.2 * scale, z: 1.55 * scale }, { x: 0, y: 5.75 * scale, z: -0.6 * scale }, 'corrosive_queen_serrated_crest', true));
+        root.add(this._crestPlate(royalAcidMat, { x: 1.5 * scale, y: 0.2 * scale, z: 1.55 * scale }, { x: 0, y: 5.75 * scale, z: -0.6 * scale }, 'corrosive_queen_serrated_crest', true));
         root.add(this._ellipsoid(bileGlowMat, { x: 0.35 * scale, y: 0.45 * scale, z: 0.35 * scale }, { x: 0, y: 3.8 * scale, z: 0.35 * scale }, 'corrosive_queen_ventral_bile_sac', 10));
         for (let side = -1; side <= 1; side += 2) {
           root.add(this._cylinder(royalAcidMat, 0.06 * scale, 0.09 * scale, 0.7 * scale, { x: side * 0.6 * scale, y: 4.4 * scale, z: 0.15 * scale }, { x: 0.2, y: 0, z: side * 0.3 }, 'corrosive_bile_spout_' + side, true));
@@ -6598,7 +6690,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         // Obsidian Slag Titan (AvP Extinction / Eradication) : crête titanique en roche magmatique noire et fissures incandescentes
         const titanRockMat = this._material('obsidianRock', { color: 0x18181b, roughness: 0.9, metalness: 0.15 });
         const slagFissureGlow = this._material('moltenSlagGlow', { color: 0xea580c, emissive: 0xc2410c, emissiveIntensity: 2.9 });
-        root.add(this._box(titanRockMat, { x: 1.2 * scale, y: 0.38 * scale, z: 1.4 * scale }, { x: 0, y: 5.5 * scale, z: 0.3 * scale }, 'obsidian_titan_crested_ram', true));
+        root.add(this._crestPlate(titanRockMat, { x: 1.2 * scale, y: 0.38 * scale, z: 1.4 * scale }, { x: 0, y: 5.5 * scale, z: 0.3 * scale }, 'obsidian_titan_crested_ram', true));
         root.add(this._box(slagFissureGlow, { x: 0.9 * scale, y: 0.08 * scale, z: 1.1 * scale }, { x: 0, y: 5.6 * scale, z: 0.35 * scale }, 'obsidian_titan_dorsal_slag_fissure'));
         for (let side = -1; side <= 1; side += 2) {
           root.add(this._cone(titanRockMat, 0.18 * scale, 0.8 * scale, { x: side * 0.55 * scale, y: 4.6 * scale, z: -0.45 * scale }, { x: -0.35, y: 0, z: side * 0.5 }, 'titan_thoracic_boulder_spike_' + side, true));
@@ -6618,7 +6710,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         // Acid Blister Broodmother (Alien: Earth / Covenant) : collerette royale élargie ornée de grappes de cloques d'acide
         const broodmotherMat = this._material('broodmotherAcidChitin', { color: 0x14532d, roughness: 0.6, metalness: 0.4 });
         const blisterFluidGlow = this._material('emissiveAcidBlister', { color: 0x84cc16, emissive: 0x65a30d, emissiveIntensity: 2.8 });
-        root.add(this._box(broodmotherMat, { x: 1.55 * scale, y: 0.22 * scale, z: 1.6 * scale }, { x: 0, y: 5.8 * scale, z: -0.6 * scale }, 'broodmother_flared_fan_crest', true));
+        root.add(this._crestPlate(broodmotherMat, { x: 1.55 * scale, y: 0.22 * scale, z: 1.6 * scale }, { x: 0, y: 5.8 * scale, z: -0.6 * scale }, 'broodmother_flared_fan_crest', true));
         for (let side = -1; side <= 1; side += 2) {
           root.add(this._ellipsoid(blisterFluidGlow, { x: 0.26 * scale, y: 0.38 * scale, z: 0.26 * scale }, { x: side * 0.46 * scale, y: 5.0 * scale, z: -0.42 * scale }, 'broodmother_acid_blister_cluster_' + side, 10));
           root.add(this._cylinder(broodmotherMat, 0.07 * scale, 0.1 * scale, 0.75 * scale, { x: side * 0.62 * scale, y: 4.3 * scale, z: 0.18 * scale }, { x: 0.25, y: 0, z: side * 0.35 }, 'broodmother_acid_conduit_' + side, true));
@@ -6777,6 +6869,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
           ));
         }
       }
+      this._applyBuild(root, caste, scale);
       this.placeOnGround(root, 0);
       const canonHeight = royal ? 4.50 : (guardian ? 3.20 : (newborn ? 2.70 : (predalien ? 2.60 : (warrior ? 2.30 : (neomorph ? 2.05 : 2.15)))));
       return this._finalize(root, {
@@ -7369,14 +7462,16 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       if (normalizedType === 'sentry_turret' || normalizedType === 'turret' || normalizedType === 'sentry_gun') return this.createUA571CTurret();
       if (normalizedType === 'security_drone' || normalizedType === 'skimmer_scan_drone') return this.createSecurityDrone();
 
-      const imported = global.HiveAssetLibrary?.instantiate?.(normalizedType, { height: 4.25 });
+      const variant = humanVariant(normalizedType);
+      const imported = global.HiveAssetLibrary?.instantiate?.(variant?.asset || normalizedType, { height: 4.25 });
       if (imported) {
         Object.assign(imported.userData, {
           modelType: 'human', subtype: normalizedType, requestedSubtype: requestedType,
           forwardAxis: '+Z', height: 4.25, hiveImportedModel: true
         });
         const hand = global.HiveAssetLibrary.getRuntime(imported)?.bindings.rightHand;
-        if (hand && ['guard', 'marine', 'smartgunner', 'incinerator', 'commando'].includes(normalizedType)) {
+        if (variant) this._dressHuman(imported, variant);
+        else if (hand && ['guard', 'marine', 'smartgunner', 'incinerator', 'commando'].includes(normalizedType)) {
           const T = this._three();
           const metal = this._material('industrial', { color: 0x56616b });
           const dark = this._material('darkMetal', { color: 0x20282d });
@@ -13355,12 +13450,25 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
     // -------------------------------------------------------------------------
     // Chantier 55 : Navette de Sauvetage Narcissus de classe Nostromo (Alien 1979)
     // -------------------------------------------------------------------------
+    // Archive vehicle fitted to the footprint the station reserves for it.
+    _archiveVehicle(key, size, name, metadata) {
+      const model = global.HiveArchiveModels?.create(`vehicle.${key}`);
+      if (!model) return null;
+      const T = this._three(), root = new T.Group(), real = model.userData.size;
+      model.scale.setScalar(Math.min(...size.map((value, axis) => value / real[axis])));
+      root.name = name;
+      root.add(model);
+      return this._finalize(root, metadata);
+    }
+
     createNarcissusShuttle() {
-      return this.createIndustrialProp('narcissus_shuttle');
+      return this._archiveVehicle('narcissus-nostromo-lifeboat', [6.5, 4.2, 12.3], 'narcissus_shuttle', { modelType: 'vehicle', subtype: 'narcissus_shuttle', height: 4.2 }) || this.createIndustrialProp('narcissus_shuttle');
     }
 
     // Wave 25 : Véhicules In-Lore 1:1 (UD-4L Cheyenne Dropship, Sevastopol Transit Car & EEV Type 37 Escape Pod)
     createUD4LCheyenne() {
+      const detailed = this._archiveVehicle('ud-4l-cheyenne-dropship', [10.5, 3.8, 15.2], 'ud4l_cheyenne_dropship', { modelType: 'vehicle', subtype: 'ud4l_cheyenne', height: 3.5 });
+      if (detailed) return detailed;
       const T = this._three();
       const root = new T.Group();
       root.name = 'ud4l_cheyenne_dropship';
@@ -13386,6 +13494,8 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
     }
 
     createSevastopolTransitCar() {
+      const detailed = this._archiveVehicle('seegson-maintenance-tram', [3.3, 3.5, 8.5], 'sevastopol_transit_car', { modelType: 'vehicle', subtype: 'sevastopol_transit_car', height: 3.3 });
+      if (detailed) return detailed;
       const T = this._three();
       const root = new T.Group();
       root.name = 'sevastopol_transit_car';
@@ -13404,6 +13514,8 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
     }
 
     createEEVEscapePod() {
+      const detailed = this._archiveVehicle('orbital-lifeboat', [4.2, 2.9, 4.6], 'eev_type37_pod', { modelType: 'vehicle', subtype: 'eev_escape_pod', height: 2.0 });
+      if (detailed) return detailed;
       const T = this._three();
       const root = new T.Group();
       root.name = 'eev_type37_pod';
@@ -13419,6 +13531,8 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
 
     // Wave 26 : Tracteur Orbital Lourd Daihotai (Aliens 1986 Hadley's Hope) & Chargeur Logistique Weyland
     createDaihotaiTractor() {
+      const detailed = this._archiveVehicle('daihotai-tractor-colony-tractor', [3.8, 4.2, 6.2], 'daihotai_orbital_tractor', { modelType: 'vehicle', subtype: 'daihotai_tractor', height: 3.0 });
+      if (detailed) return detailed;
       const T = this._three();
       const root = new T.Group();
       root.name = 'daihotai_orbital_tractor';
@@ -13438,6 +13552,8 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
     }
 
     createWeylandCargoLoader() {
+      const detailed = this._archiveVehicle('weyland-cargo-loader', [2.7, 3.4, 5.4], 'weyland_cargo_loader', { modelType: 'vehicle', subtype: 'weyland_cargo_loader', height: 3.2 });
+      if (detailed) return detailed;
       const T = this._three();
       const root = new T.Group();
       root.name = 'weyland_cargo_loader';
@@ -13453,6 +13569,8 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
 
     // Wave 27 : Remorqueur Orbital ÉCHO-12 (Prologue Acte I) & Chariot de Maintenance Autonome Seegson (Alien: Isolation)
     createEcho12SalvageTug() {
+      const detailed = this._archiveVehicle('echo-12-salvage-tug', [5.6, 3.9, 9.6], 'echo12_orbital_salvage_tug', { modelType: 'vehicle', subtype: 'echo12_salvage_tug', height: 3.4 });
+      if (detailed) return detailed;
       const T = this._three();
       const root = new T.Group();
       root.name = 'echo12_orbital_salvage_tug';
@@ -13471,6 +13589,8 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
     }
 
     createSeegsonCargoTug() {
+      const detailed = this._archiveVehicle('seegson-cargo-tug', [2.5, 2.3, 3.7], 'seegson_autonomous_cargo_tug', { modelType: 'vehicle', subtype: 'seegson_cargo_tug', height: 2.1 });
+      if (detailed) return detailed;
       const T = this._three();
       const root = new T.Group();
       root.name = 'seegson_autonomous_cargo_tug';
@@ -13994,7 +14114,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
     // Chantier 132 : Véhicule Blindé M577 APC des Colonial Marines (Aliens 1986)
     // -------------------------------------------------------------------------
     createM577APC() {
-      return this.createIndustrialProp('m577_apc');
+      return this._archiveVehicle('m577-armored-personnel-carrier', [4, 4, 9.5], 'm577_apc', { modelType: 'vehicle', subtype: 'm577_apc', height: 4 }) || this.createIndustrialProp('m577_apc');
     }
 
     // -------------------------------------------------------------------------
@@ -16406,7 +16526,7 @@ createRomulusCryoExpansionTank() { return this.createIndustrialProp('romulus_cry
     createMantisBoss(compact = false) { return this.createHuman('mantis_4', compact); }
     createPalimpsesteTerminal() { return this.createIndustrialProp('data_terminal'); }
     createPalimpseste() { return this.createIndustrialProp('data_terminal'); }
-    createProtomorph() { return this.createCovenantXenomorph(); }
+    createProtomorph() { return this.createAdult('protomorph'); }
     createBombardier(compact = false) { return this.createHuman('automaton_bombardier', compact); }
     createBulwark(compact = false) { return this.createHuman('automaton_bulwark', compact); }
     createHuntsman(compact = false) { return this.createHuman('automaton_huntsman', compact); }

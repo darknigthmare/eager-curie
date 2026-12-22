@@ -93,6 +93,16 @@ Un environnement HDR d’entrepôt Poly Haven sous CC0 fournit les reflets filtr
 - **Résolution adaptative** : active dans le profil Automatique seulement.
 - **Mouvement réduit** : supprime éclairs, dérive et précipitations.
 
+### Eau, modèles et comportements
+
+- **Eau** : vagues, réfraction, absorption selon la profondeur, reflets à l’écran, écume de rive et ondes sous les pas. Le mouvement réduit supprime les ondes.
+- **Échelle** : une unité vaut un mètre. Les humains mesurent environ 1,85 m, à côté de véhicules et de portes aux dimensions cohérentes.
+- **Humains** : les rôles sans modèle propre reprennent l’un des deux corps scannés, avec la teinte, l’arme, le sac ou le masque de leur fonction.
+- **Castes** : silhouette, longueur de crâne, crête et teinte propres à chaque famille.
+- **Véhicules** : Cheyenne, tracteur Daihotai, rame Seegson, remorqueur ÉCHO-12, chargeurs, capsules et Narcissus sont remodelés à l’emprise qu’ils occupaient.
+- **Archives en 3D** : chaque organisme, véhicule, arme et équipement du registre s’affiche dans une visionneuse (glisser ou flèches pour tourner, + et − pour zoomer). Ce sont des interprétations, jamais des reproductions certifiées 1:1.
+- **IA** : trajets A* sur les obstacles réels, perte de vue d’une créature immergée, cadence de marche liée à la distance parcourue.
+
 Pour reproduire les contrôles graphiques (les scripts de captures utilisent aussi Pillow) :
 
 ```sh
@@ -104,6 +114,7 @@ python3 tools/qa-render.py
 python3 tools/qa-assets.py --url http://127.0.0.1:8082/
 python3 tools/qa-environment.py --url http://127.0.0.1:8082/
 python3 tools/qa-nextgen.py --url http://127.0.0.1:8082/
+python3 tools/qa-archives.py --url http://127.0.0.1:8082/
 python3 tools/vendor-models.py --verify
 python3 tools/qa-graphics.py --url http://127.0.0.1:8082/ --portraits --matched-inspection --require-assets --require-hdr
 ```

@@ -10,6 +10,8 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 HEADERS = json.loads((ROOT / 'vercel.json').read_text())['headers'][0]['headers']
 
+PUBLIC_DATA = {f'/data/alien-base.{name}.json' for name in ('snapshot.v1', 'snapshot.v2', 'media.v2')}
+
 
 class GameHandler(SimpleHTTPRequestHandler):
     extensions_map = dict(SimpleHTTPRequestHandler.extensions_map, **{
@@ -27,6 +29,8 @@ class GameHandler(SimpleHTTPRequestHandler):
             and not any(part.startswith('.') for part in parts)
             and target.suffix.lower() in ('.js', '.css', '.json', '.png', '.jpg', '.jpeg', '.svg', '.woff2', '.txt', '.glb', '.gltf', '.bin', '.hdr', '.webp')
         )
+        # The Archives read these public snapshots; nothing else in data/ is served.
+        allowed = allowed or path in PUBLIC_DATA
         if not allowed or not target.is_relative_to(ROOT):
             self.send_error(404)
             return None

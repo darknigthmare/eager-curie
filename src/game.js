@@ -12659,12 +12659,17 @@
       };
       this.cheyenneDropship = registerStationedVehicle(
         'cheyenne_dropship', 'Navette Tactique UD-4L Cheyenne USCM', window.HiveModelFactory?.createUD4LCheyenne?.(),
-        54, -52, -Math.PI * 0.25, 2.4, 2.4, ['codex_ud4l_cheyenne', 'codex_f44aa_storm_rifle'],
+        57, -55, -Math.PI * 0.25, 2.4, 2.4, ['codex_ud4l_cheyenne', 'codex_f44aa_storm_rifle'],
         'UD-4L CHEYENNE SABOTÉE : Explosion des pods roquettes VTOL (-140 Zone) !',
         '[UD-4L CHEYENNE] Rupture des nacelles lance-missiles et court-circuit avionique.',
         'PILOTE FERRO // UD-4L', '« Spécimen dans la soute avionique ! Perte des pods roquettes de la Cheyenne ! »',
         140, 7.5, 0xf97316
       );
+      // The hull is 15 m long: block its nose and tail as well as its centre.
+      [-4.6, 4.6].forEach((offset) => {
+        const cx = 57 - offset * Math.SQRT1_2, cz = -55 + offset * Math.SQRT1_2;
+        this.colliders.push({ minX: cx - 1.5, maxX: cx + 1.5, minZ: cz - 1.5, maxZ: cz + 1.5, isStationedVehicle: true, vehicleRef: this.cheyenneDropship });
+      });
       this.sevastopolTransitCar = registerStationedVehicle(
         'sevastopol_transit_car', 'Rame Mag-Lev de Transit Seegson', window.HiveModelFactory?.createSevastopolTransitCar?.(),
         -56, 5, 0, 1.6, 3.2, ['codex_echo12_tug'],
@@ -32173,7 +32178,7 @@
       const detailedModel = window.HiveModelFactory?.createHuman?.(this.type);
       if (detailedModel) {
         // Figures are sculpted 4.25 units tall; the station, creatures and doors use metres.
-        const body = new THREE.Group();
+        const body = new THREE.Group(); body.name = 'human_body';
         body.scale.setScalar(this.bodyScale);
         body.add(detailedModel);
         group.add(body);

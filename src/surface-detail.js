@@ -96,7 +96,8 @@
       const neutral = kind === 'chitin'
         ? new global.THREE.Color(value * 0.87, value, Math.min(1, value * 1.24))
         : new global.THREE.Color(value, value * 0.985, value * 0.965);
-      color.lerp(neutral, 0.83);
+      // Keep enough of the authored hue for castes to be told apart.
+      color.lerp(neutral, 0.45);
     } else if (isOpaqueTissue(material, kind)) {
       // The shared resin albedo is blue-grey. Opaque biological membranes need
       // a compensating multiplier to sit with the charcoal shell. Emissive

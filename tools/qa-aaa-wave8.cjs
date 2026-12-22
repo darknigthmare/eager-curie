@@ -43,7 +43,7 @@ console.log('PASS: ejectBulletCasing présent dans src/game-systems.js');
 assert(systemsJs.includes('effect.bulletCasing'), 'VFXManager.update doit animer effect.bulletCasing');
 console.log('PASS: Animation physique de chute et rebond des douilles en laiton validée');
 
-assert(systemsJs.includes('audioManager.playBrassCasingPing?.('), 'Le rebond de douille au sol doit jouer playBrassCasingPing');
+assert(/audioManager\??\.playBrassCasingPing\?\.\(/.test(systemsJs), 'Le rebond de douille au sol doit jouer playBrassCasingPing');
 console.log('PASS: Tintement de douille métallique sur le pont d\'acier validé');
 
 assert(gameJs.includes('window.HiveSystems?.vfx?.ejectBulletCasing?.(this.x, 1.25, this.z'), 'HumanAI doit éjecter des douilles lors des tirs de fusil à impulsions / smartgun');

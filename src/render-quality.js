@@ -122,13 +122,17 @@
 
   const VERTEX = `varying vec2 vUv;
     void main(){vUv=uv;gl_Position=vec4(position.xy,0.0,1.0);}`;
-  const EXTRACT = `uniform sampler2D image;uniform vec2 texel;uniform float threshold;
+  // One NaN or infinite pixel from a degenerate normal would spread into a black block.
+  const FINITE = `vec3 finite(vec3 c){return vec3(c.r>=0.0?min(c.r,64.0):0.0,c.g>=0.0?min(c.g,64.0):0.0,c.b>=0.0?min(c.b,64.0):0.0);}
+    vec3 sceneAt(sampler2D source,vec2 at){return finite(texture2D(source,at).rgb);}`;
+  const EXTRACT = `${FINITE}
+    uniform sampler2D image;uniform vec2 texel;uniform float threshold;
     varying vec2 vUv;
     void main(){
-      vec3 color=(texture2D(image,vUv+texel*vec2(-0.5,-0.5)).rgb+
-        texture2D(image,vUv+texel*vec2(0.5,-0.5)).rgb+
-        texture2D(image,vUv+texel*vec2(-0.5,0.5)).rgb+
-        texture2D(image,vUv+texel*vec2(0.5,0.5)).rgb)*0.25;
+      vec3 color=(sceneAt(image,vUv+texel*vec2(-0.5,-0.5))+
+        sceneAt(image,vUv+texel*vec2(0.5,-0.5))+
+        sceneAt(image,vUv+texel*vec2(-0.5,0.5))+
+        sceneAt(image,vUv+texel*vec2(0.5,0.5)))*0.25;
       float brightness=max(max(color.r,color.g),color.b);
       float knee=threshold*0.5;
       float soft=clamp(brightness-threshold+knee,0.0,2.0*knee);
@@ -147,10 +151,11 @@
     }`;
   // Dynamic one-bounce indirect light, gathered in screen space: lit and emissive
   // surfaces colour their neighbours. Off-screen emitters cannot contribute.
-  const DOWNSAMPLE = `uniform sampler2D image;uniform vec2 texel;varying vec2 vUv;
+  const DOWNSAMPLE = `${FINITE}
+    uniform sampler2D image;uniform vec2 texel;varying vec2 vUv;
     void main(){
-      vec3 c=texture2D(image,vUv+texel).rgb+texture2D(image,vUv-texel).rgb+
-        texture2D(image,vUv+texel*vec2(1.0,-1.0)).rgb+texture2D(image,vUv+texel*vec2(-1.0,1.0)).rgb;
+      vec3 c=sceneAt(image,vUv+texel)+sceneAt(image,vUv-texel)+
+        sceneAt(image,vUv+texel*vec2(1.0,-1.0))+sceneAt(image,vUv+texel*vec2(-1.0,1.0));
       gl_FragColor=vec4(min(c*0.25,vec3(6.0)),1.0);
     }`;
   const INDIRECT = `uniform sampler2D image,depthImage;uniform mat4 inverseProjection;uniform vec2 texel;
@@ -233,12 +238,13 @@
       }
       return clamp(1.0-occlusion/max(aoSamples,1.0)*aoStrength*4.0,0.78,1.0);
     }
+    ${FINITE}
     vec3 antialiasedColor(){
-      vec3 center=texture2D(image,vUv).rgb;
-      vec3 north=texture2D(image,vUv+vec2(0.0,texel.y)).rgb;
-      vec3 south=texture2D(image,vUv-vec2(0.0,texel.y)).rgb;
-      vec3 east=texture2D(image,vUv+vec2(texel.x,0.0)).rgb;
-      vec3 west=texture2D(image,vUv-vec2(texel.x,0.0)).rgb;
+      vec3 center=sceneAt(image,vUv);
+      vec3 north=sceneAt(image,vUv+vec2(0.0,texel.y));
+      vec3 south=sceneAt(image,vUv-vec2(0.0,texel.y));
+      vec3 east=sceneAt(image,vUv+vec2(texel.x,0.0));
+      vec3 west=sceneAt(image,vUv-vec2(texel.x,0.0));
       vec3 luma=vec3(0.2126,0.7152,0.0722);
       float lc=dot(center,luma),ln=dot(north,luma),ls=dot(south,luma),le=dot(east,luma),lw=dot(west,luma);
       float range=max(max(ln,ls),max(le,lw))-min(min(ln,ls),min(le,lw));
@@ -465,6 +471,8 @@
       this.setSize(this.width, this.height);
     }
 
+    setWater(water) { this.water = water; }
+
     denoise(source, clip) {
       const uniforms = this.denoiseMaterial.uniforms;
       uniforms.depthImage.value = this.colorTarget.depthTexture;
@@ -544,9 +552,11 @@
         renderer.toneMapping = THREE.NoToneMapping;
         renderer.outputEncoding = THREE.LinearEncoding;
         renderer.autoClear = true;
+        const water = !!this.water?.prepare(this);
         renderer.setRenderTarget(this.colorTarget);
         renderer.render(this.scene, this.camera);
         this.lastSceneInfo = { ...renderer.info.render };
+        this.waterPasses = water ? this.water.render(this) : 0;
         this.renderEffects();
         this.extractMaterial.uniforms.image.value = this.colorTarget.texture;
         this.pass(this.extractMaterial, this.bloomA);
@@ -581,9 +591,9 @@
         width: this.colorTarget.width, height: this.colorTarget.height,
         bloomWidth: this.bloomA.width, bloomHeight: this.bloomA.height,
         shadowSize: this.profile.shadowSize, bloomStrength: this.profile.bloom,
-        aoSamples: this.profile.samples, passes: 5 + (this.effectPasses || 0), disposed: this.disposed,
+        aoSamples: this.profile.samples, passes: 5 + (this.effectPasses || 0) + (this.waterPasses || 0), disposed: this.disposed,
         indirectLight: !!this.indirectTarget, indirectSamples: this.profile.giSamples, dynamicScale: this.dynamicScale,
-        atmosphere: this.atmosphere?.getDiagnostics() || null,
+        atmosphere: this.atmosphere?.getDiagnostics() || null, water: this.water?.getDiagnostics() || null,
         scene: { ...this.lastSceneInfo },
         sceneDrawCalls: this.lastSceneInfo.calls, sceneTriangles: this.lastSceneInfo.triangles,
         memory: { ...this.renderer.info.memory },

@@ -531,6 +531,7 @@
     _finalize(root, metadata) {
       root.userData = Object.assign(root.userData || {}, metadata || {});
       global.HiveModelDetail?.decorate?.(this, root, root.userData);
+      this._articulateLimbs(root);
       this._buildAnimationRig(root);
       if (['adult', 'egg', 'facehugger', 'chestburster'].includes(metadata?.modelType)) {
         // Keep the egg's captured visibility handle and every declared rig joint.
@@ -539,6 +540,50 @@
       root.userData.hiveProceduralModel = true;
       root.userData.dispose = () => this.disposeModel(root);
       return root;
+    }
+
+    // Limbs are sculpted in one piece: cut them at the knee or elbow so they can bend.
+    _articulateLimbs(root) {
+      const T = this._three(), names = root.userData.animationJoints;
+      // Human arms stay rigid: hands and weapons are posed together around the grip.
+      if (!names?.leftLeg || !names.rightLeg || root.userData.modelType === 'human') return;
+      const lower = {};
+      for (const [key, name] of Object.entries({ leftKnee: 'leg_left', rightKnee: 'leg_right', leftElbow: 'arm_left', rightElbow: 'arm_right' })) {
+        const limb = root.getObjectByName(name), hinge = limb?.userData.hinge;
+        if (!hinge) continue;
+        const group = new T.Group(), corner = new T.Vector3();
+        group.name = `${name}_lower`;
+        group.position.copy(hinge.point);
+        const isBelow = (point) => point.sub(hinge.point).dot(hinge.axis) > 0;
+        for (const child of [...limb.children]) {
+          child.updateMatrix();
+          const shift = (object) => { object.position.sub(hinge.point); group.add(object); };
+          if (!child.isMesh || child.isSkinnedMesh || child.children.length) {
+            if (isBelow(child.position.clone())) shift(child);
+            continue;
+          }
+          const geometry = child.geometry, index = geometry.index, position = geometry.attributes.position;
+          const count = index ? index.count : position.count, sides = [[], []];
+          for (let i = 0; i < count; i += 3) {
+            const triangle = [0, 1, 2].map((k) => index ? index.getX(i + k) : i + k), center = new T.Vector3();
+            triangle.forEach((vertex) => center.add(corner.fromBufferAttribute(position, vertex)));
+            sides[isBelow(center.divideScalar(3).applyMatrix4(child.matrix)) ? 1 : 0].push(...triangle);
+          }
+          if (!sides[1].length || child.name.endsWith('_joint_1')) continue;
+          if (!sides[0].length) { shift(child); continue; }
+          const part = child.clone();
+          part.geometry = geometry.clone();
+          part.geometry.setIndex(sides[1]);
+          geometry.setIndex(sides[0]);
+          // Primitive parameters would make later detail passes rebuild the uncut shape.
+          for (const cut of [geometry, part.geometry]) { cut.type = 'BufferGeometry'; delete cut.parameters; cut.clearGroups(); }
+          shift(part);
+        }
+        if (!group.children.length) continue;
+        limb.add(group);
+        lower[key] = group.name;
+      }
+      root.userData.animationJoints = { ...names, ...lower };
     }
 
     _resolveAnimationSpec(root, spec) {
@@ -994,6 +1039,22 @@
       }
     }
 
+    // Quadrupeds: spines planted on whatever back surface lies under the vertebral line.
+    _addSpineRow(root, material, count, fromZ, toZ, length) {
+      const T = this._three(), ray = new T.Raycaster(), down = new T.Vector3(0, -1, 0);
+      root.updateMatrixWorld(true);
+      const bodies = root.children.filter((child) => child.isMesh);
+      for (let index = 0; index < count; index++) {
+        const t = index / (count - 1), z = fromZ + (toZ - fromZ) * t;
+        ray.set(new T.Vector3(0, 50, z), down);
+        const hit = ray.intersectObjects(bodies, false)[0];
+        if (!hit) continue;
+        const size = length * (0.55 + Math.sin(t * Math.PI) * 0.45);
+        root.add(this._coneAlong(material, { x: 0, y: hit.point.y - size * 0.12, z },
+          { x: 0, y: 1, z: -0.75 }, size * 0.24, size, `carapace_spine_${index}`, 10));
+      }
+    }
+
     _addRibCage(parent, material, centerY, width, depth, count) {
       // Rib arches, sternum and pectoral transitions are embedded in the chest
       // loft. Separate torus hoops would float over this continuous anatomy.
@@ -1069,6 +1130,10 @@
       limb.name = name;
       const anchor = new T.Vector3(points[0].x, points[0].y, points[0].z);
       limb.position.copy(anchor);
+      if (points.length === 3 && /^(arm|leg)_(left|right)$/.test(name)) {
+        const local = (point) => new T.Vector3(point.x, point.y, point.z).sub(anchor);
+        limb.userData.hinge = { point: local(points[1]), axis: local(points[2]).normalize() };
+      }
       for (let index = 0; index < points.length - 1; index++) {
         const start = new T.Vector3(points[index].x, points[index].y, points[index].z).sub(anchor);
         const end = new T.Vector3(points[index + 1].x, points[index + 1].y, points[index + 1].z).sub(anchor);
@@ -5668,14 +5733,19 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         }
       }
 
-      if (royal || guardian) this._addCrest(root, primary, (royal ? 1.62 : 1.08) * scale, royal);
+      if (royal || guardian) {
+        // The shield is rooted in the skull and sweeps up behind it.
+        const crest = this._addCrest(root, primary, (royal ? 1.12 : 0.72) * scale, royal);
+        crest.position.set(0, (royal ? 4.62 : 4.6) * scale, 0.2 * scale);
+        crest.rotation.x = royal ? 0.5 : 0.38;
+      }
       if (guardian) {
         // Chantier 56 : Couronne coronaire blindée à 5 pointes du Praetorian / Garde Royal (Aliens 1986 / AvP)
         for (let spike = 0; spike < 5; spike++) {
           const angle = ((spike - 2) / 4) * Math.PI * 0.65;
           root.add(this._coneAlong(
             bone,
-            { x: Math.sin(angle) * 1.05 * scale, y: 5.15 * scale, z: (0.1 - Math.cos(angle) * 0.35) * scale },
+            { x: Math.sin(angle) * 0.98 * scale, y: (4.86 + Math.cos(angle) * 0.26) * scale, z: (0.02 - Math.cos(angle) * 0.72) * scale },
             { x: Math.sin(angle) * 0.45, y: 0.65, z: -1 },
             0.11 * scale,
             0.75 * scale,
@@ -6665,7 +6735,21 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
           ));
         }
       }
-      this._addCarapaceSpines(root, primary, 4.75 * scale, (royal || king) ? 13 : (bodyburster ? 11 : 9), 1.15 * scale, 1.0 * scale, -1);
+      // Dorsal spines grow out of the thorax surface, along the vertebral line.
+      const dorsalCount = (royal || king) ? 13 : (bodyburster ? 11 : 9);
+      for (let index = 0; index < dorsalCount; index++) {
+        const t = index / (dorsalCount - 1), y = 3.96 - t * 2.1, bulge = Math.sin(t * Math.PI);
+        const back = Math.max(0.24, 0.5 * Math.sqrt(Math.max(0, 1 - ((y - 3.05) / 1.08) ** 2)));
+        root.add(this._coneAlong(
+          primary,
+          { x: 0, y: y * scale, z: -(back - 0.07) * scale },
+          { x: 0, y: 0.62 - t * 0.5, z: -1 },
+          (0.09 + bulge * 0.05) * scale,
+          (0.3 + bulge * 0.26) * scale,
+          `carapace_spine_${index}`,
+          10
+        ));
+      }
       root.add(this._ellipsoid(
         sensory,
         { x: 0.12 * scale, y: 0.06 * scale, z: 0.18 * scale },
@@ -6770,7 +6854,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
         );
       }
       this._addTail(root, primary, secondary, { x: 0, y: 1.55, z: -1.42 }, 5.5, 0.42, 0.55, 0.13);
-      this._addCarapaceSpines(root, primary, 2.05, 11, 0.78, 1.42, -1);
+      this._addSpineRow(root, primary, 11, 0.75, -1.35, 0.34);
       // Canon 1:1 biometrics: low quadruped runner ~1.85m height (Alien 3)
       const runnerAssembly = new T.Group();
       runnerAssembly.name = 'runner_assembly';
@@ -6821,20 +6905,16 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       ));
 
       // Chantier 77 : Bouclier Céphalique Pare-Balles Renforcé et Cornes de Percée (Aliens: Colonial Marines / Fireteam Elite)
-      const shieldGeo = new T.ConeGeometry(1.4 * scale, 2.0 * scale, 4);
-      const shieldMesh = new T.Mesh(shieldGeo, primary);
-      shieldMesh.name = 'crusher_heavy_shield';
-      shieldMesh.rotation.x = Math.PI / 3;
-      shieldMesh.rotation.y = Math.PI / 4;
-      shieldMesh.position.set(0, 2.3 * scale, 1.35 * scale);
-      shieldMesh.scale.set(1.3, 0.45, 1.15);
-      root.add(shieldMesh);
+      const shield = this._addCrest(root, primary, 0.98 * scale, false);
+      shield.name = 'crusher_heavy_shield';
+      shield.position.set(0, 2.2 * scale, 1.75 * scale);
+      shield.rotation.x = 0.62;
 
       for (let side = -1; side <= 1; side += 2) {
         root.add(this._coneAlong(
           bone,
-          { x: side * 1.15 * scale, y: 3.1 * scale, z: 1.15 * scale },
-          { x: side * 0.45, y: 0.65, z: 0.35 },
+          { x: side * 0.5 * scale, y: 2.3 * scale, z: 2.2 * scale },
+          { x: side * 0.4, y: 0.35, z: 1 },
           0.16 * scale,
           0.85 * scale,
           `crusher_shield_horn_${side < 0 ? 'left' : 'right'}`,
@@ -6850,7 +6930,7 @@ const chitinShieldCrusherJuggernaut = caste === 'chitin_shield_crusher_juggernau
       }
 
       this._addJaw(root, primary, bone, { x: 0, y: 1.5 * scale, z: 2.6 * scale }, 0.95 * scale, true);
-      this._addRibCage(root, secondary, 2.1 * scale, 0.9 * scale, 0.7 * scale, 6);
+      this._addSpineRow(root, primary, 9, 0.4 * scale, -1.7 * scale, 0.42 * scale);
 
       for (let legIndex = 0; legIndex < 4; legIndex++) {
         const side = legIndex % 2 === 0 ? -1 : 1;

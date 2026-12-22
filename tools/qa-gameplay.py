@@ -91,14 +91,18 @@ def main():
             // Seed positions and elapsed biological time, then exercise the real
             // leap, implantation, burst, cocoon and royal-cycle methods.
             g.startCampaign(2); g.setSystemPaused(true);
-            const parasite=g.currentStage, scientist=g.humans.find(h=>h.type==='scientist');
+            // A royal origin implants two hosts; pin the common single-host facehugger.
+            g.currentStage.isRoyal=false;
+            const parasite=g.currentStage, scientist=g.humans.find(h=>h.hostEligibility==='viable'&&!h.isIncapacitated);
             q.playerCreature.x=scientist.x; q.playerCreature.z=scientist.z-2;
             q.playerCreature.mesh.position.set(q.playerCreature.x,0,q.playerCreature.z);
             parasite.attemptLeap();
             for(let i=0;i<50;i++) q.playerCreature.update(1/60);
             check('facehugger attaches to viable face',parasite.isAttacking&&q.playerCreature.attachedHost===scientist);
             for(let i=0;i<8&&g.currentStageIndex===2;i++) parasite.tightenGrip();
-            check('implantation advances to gestation',g.currentStageIndex===3&&scientist.isInfected&&scientist.usedAsHost);
+            const nextAct=()=>document.getElementById('modal-btn-continue').click();
+            nextAct();
+            check('implantation advances to gestation',g.currentStageIndex===3&&scientist.isInfected&&scientist.usedAsHost,{act:g.currentStageIndex,infected:scientist.isInfected,progress:parasite.implantProgress,royal:parasite.isRoyal,done:parasite.isCompleted,running:g.isRunning,host:scientist.type});
             const juvenile=g.currentStage;
             for(let i=0;i<500;i++) juvenile.update(1/60);
             check('gestation enables sternum rupture',juvenile.step==='READY_TO_BURST');
@@ -108,7 +112,7 @@ def main():
             juvenile.biomassHunted=3; juvenile.updateHUD();
             document.getElementById('btn-start-chrysalis').click();
             for(let i=0;i<250;i++) juvenile.update(1/60);
-            juvenile.emergeAdultForm();
+            juvenile.emergeAdultForm(); nextAct();
             check('mature cocoon advances to adult hunt',g.currentStageIndex===4&&q.playerCreature.form==='drone');
             const adult=g.currentStage;
             check('royal nursery rejects missing hosts and live threats',!adult.canFoundHive());
@@ -122,8 +126,10 @@ def main():
             check('two real cocoons permit royal nursery',adult.capturedHosts===2&&adult.canFoundHive());
             adult.foundRoyalNursery();
             check('royal cycle consumes one host and requires defense',adult.royalHost.usedAsHost&&adult.royalHost.isConsumedByCycle&&adult.royalCycle.isActive&&!adult.royalCycle.canComplete());
-            for(const enemy of g.humans) enemy.incapacitate();
-            for(let i=0;i<1400&&g.currentStageIndex===4;i++) adult.update(1/60);
+            check('KAPPA soldiers count as nursery threats',adult.getActiveThreats().some(h=>h.type==='commando'));
+            // Purge waves keep landing while the queen matures: neutralise them as they come.
+            for(let i=0;i<1400&&!adult.isCompleted;i++){ for(const enemy of g.humans) enemy.incapacitate(); adult.update(1/60); }
+            nextAct();
             check('defended royal maturation advances to RTS',g.currentStageIndex===5&&g.royalCycleRecord.completed&&g.currentStage.queen.attachedToOvipositor);
             g.startCampaign(5); g.setSystemPaused(true);
             const stage=g.currentStage; stage.relayCount=3; stage.purgeRemaining=.1; stage.update(.2);

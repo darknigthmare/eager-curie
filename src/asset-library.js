@@ -303,7 +303,11 @@
           action.setLoop(actionState==='death'?global.THREE.LoopOnce:global.THREE.LoopRepeat,actionState==='death'?1:Infinity);
           action.clampWhenFinished=actionState==='death';runtime.currentAction=action;
         }
-        runtime.mode='clips';runtime.currentState=name;runtime.actionState=actionState;runtime.mixer.update(delta);
+        runtime.mode='clips';runtime.currentState=name;runtime.actionState=actionState;
+        // Match the stride to the ground speed, so planted feet stay planted.
+        const nominal={walk:1.4,run:3.6}[actionState];
+        action.setEffectiveTimeScale(nominal&&s.speed>0?clamp(s.speed/nominal,.55,1.9):1);
+        runtime.mixer.update(delta);
       }else if(runtime.canFallback){
         if(runtime.currentAction){runtime.mixer.stopAllAction();runtime.currentAction=null;}
         runtime.mode='bone-fallback';runtime.currentState=name;this._boneAnimation(runtime);

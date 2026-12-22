@@ -10834,6 +10834,8 @@
         onStrike: (x, z) => audioManager.playCavernousHullCreak?.(x, z)
       }) || null;
       this.renderQuality?.setAtmosphere(this.atmosphere);
+      this.water = this.renderQuality && window.HiveWater?.create({ renderer: this.renderer, atmosphere: this.atmosphere });
+      this.renderQuality?.setWater(this.water);
       this.streaming = window.HiveWorldStreaming?.create({
         scene: this.scene, propsGroup: this.propsGroup, camera: this.camera
       }) || null;
@@ -11455,6 +11457,10 @@
       if (this.atmosphere) {
         this.atmosphere.reducedMotion = !!this.reduceMotion;
         this.atmosphere.update(frameDelta, this.shadowFocus);
+        if (this.water) {
+          this.water.reducedMotion = !!this.reduceMotion;
+          this.water.update(frameDelta);
+        }
         if (this._mistPropCount !== this.propsGroup.children.length) {
           this._mistPropCount = this.propsGroup.children.length;
           this._mistProps = this.propsGroup.children.filter((prop) => prop.name === 'industrial_prop_ground_cryo_mist');
@@ -11590,6 +11596,7 @@
   }
 
   const visionSystem = new VisionSystem();
+  window.visionSystem = visionSystem;
 
   // -------------------------------------------------------------
   // 5. ALARM SYSTEM
@@ -12179,7 +12186,7 @@
 
       addProp(-42, 42, 3, 7, 3, 0x334155, 0x000000, 'vent');
       addProp(42, -42, 3, 7, 3, 0x334155, 0x000000, 'vent');
-      addProp(0, 0, 3, 7, 3, 0x334155, 0x000000, 'vent');
+      addProp(0, 6.5, 3, 7, 3, 0x334155, 0x000000, 'vent'); // À côté du monte-charge central, pas dessus
 
       // Wave 25 : Réseau complet de 8 conduits (couvre désormais Réacteur SO, Armurerie NE et Couloir Central)
       this.vents = [
@@ -12190,7 +12197,7 @@
         { id: 'vent_sas', name: 'Conduit Sas & Dépressurisation', x: 58, z: 0 },
         { id: 'vent_reacteur', name: 'Conduit Réacteur Sud-Ouest', x: -42, z: 42 },
         { id: 'vent_armurerie', name: 'Conduit Armurerie Nord-Est', x: 42, z: -42 },
-        { id: 'vent_central', name: 'Conduit Jonction Centrale', x: 0, z: 0 }
+        { id: 'vent_central', name: 'Conduit Jonction Centrale', x: 0, z: 6.5 }
       ];
 
       this.steamVents = [
@@ -12297,6 +12304,7 @@
         mesh.position.set(puddle.x, 0.025, puddle.z);
         rendererEngine.propsGroup.add(mesh);
         puddle.mesh = mesh;
+        rendererEngine.water?.addSurface(mesh, 'puddle');
       });
 
       // Chantier 13 : Le Chat Jonesy & Faune de Bord (Alien 1979)
@@ -12440,6 +12448,7 @@
       waterMesh.position.set(0, 0.45, 61);
       rendererEngine.propsGroup.add(waterMesh);
       this.floodedZone.mesh = waterMesh;
+      rendererEngine.water?.addSurface(waterMesh, 'pool');
 
       const pump1 = window.HiveModelFactory?.createIndustrialProp?.('water_pump');
       if (pump1) { pump1.position.set(-14, 0, 56); rendererEngine.propsGroup.add(pump1); }
@@ -16733,6 +16742,7 @@
             if (ent === playerCreature && playerCreature.adultCaste === 'flying_drone') return; // Audit QA #33 : L'Alien Ailé plane au-dessus des flaques d'eau
             const dist = Math.hypot(ent.x - puddle.x, ent.z - puddle.z);
             if (dist <= puddle.radius) {
+              rendererEngine.water?.wake(ent, 0.45);
               ent.puddleTimer = (ent.puddleTimer || 0) - safeDelta;
               if (ent.puddleTimer <= 0) {
                 ent.puddleTimer = 0.45;
@@ -17443,6 +17453,7 @@
         if (!ent || ent.isIncapacitated || ent.isCocooned) return;
         if (this.isInFloodedZone(ent.x, ent.z)) {
           ent.isInWater = true;
+          rendererEngine.water?.wake(ent, ent.isSubmerged ? 0.5 : 1);
           // Chantier 100 : Choc Thermique Exothermique (Plomb en Fusion + Immersion Eau Froide — Alien 3 Fiorina 161)
           if (ent.isMoltenLeadCoated) {
             ent.isMoltenLeadCoated = false;
@@ -17460,7 +17471,10 @@
             ent.takeDamage?.(shockDmg, null);
           }
           ent.waterSplashTimer = (ent.waterSplashTimer || 0) - safeDelta;
-          if (ent.waterSplashTimer <= 0) {
+          // Only movement splashes; a swimmer below the surface stays silent.
+          const moved = ent.waterWake?.x !== ent.splashAt?.x || ent.waterWake?.z !== ent.splashAt?.z;
+          if (ent.waterSplashTimer <= 0 && moved && !ent.isSubmerged) {
+            ent.splashAt = ent.waterWake;
             ent.waterSplashTimer = 0.55;
             audioManager.playWaterSplashHeavy?.(ent.x, ent.z);
             window.HiveSystems?.vfx?.burst?.(ent.x, ent.z, 0x0284c7, 10, 0.08, 0.8);
@@ -17596,7 +17610,7 @@
 
               // Convergence tactique de tous les combattants de sécurité vers la caméra
               (window.gameInstance?.humans || []).forEach((h) => {
-                if (h.isCombatant && !h.isIncapacitated) {
+                if (h.isCombatant() && !h.isIncapacitated) {
                   h.aiState = 'CHASE';
                   h.targetPos = { x: cam.x, z: cam.z };
                 }
@@ -25698,11 +25712,22 @@
       return Math.hypot(px - (x1 + t * (x2 - x1)), pz - (z1 + t * (z2 - z1)));
     }
 
-    hasLineOfSight(startX, startZ, endX, endZ, padding = 0.08) {
-      const collidesWall = this.colliders.some((collider) => (
+    // Opened doors, raised hoists and ducts used from inside do not obstruct.
+    isColliderSolid(col) {
+      if (col.disabled) return false;
+      if (col.isMonorailHoist && col.hoistRef && !col.hoistRef.isDropped) return false;
+      return !(col.isDuctSplitter && (window.playerCreature?.isInVent || window.playerCreature?.isCeilingProwling));
+    }
+
+    isSegmentClear(startX, startZ, endX, endZ, padding = 0) {
+      return !this.colliders.some((collider) => (
+        this.isColliderSolid(collider) &&
         this.segmentIntersectsCollider(startX, startZ, endX, endZ, collider, padding)
       ));
-      if (collidesWall) return false;
+    }
+
+    hasLineOfSight(startX, startZ, endX, endZ, padding = 0.08) {
+      if (!this.isSegmentClear(startX, startZ, endX, endZ, padding)) return false;
 
       // Masquage thermique et visuel par les geysers de vapeur (Alien Isolation 1:1)
       const vfxEffects = window.HiveSystems?.vfx?.effects || [];
@@ -25720,9 +25745,7 @@
       if (!Number.isFinite(nextX) || !Number.isFinite(nextZ)) return true;
       if (Math.abs(nextX) >= 73.4 - padding || Math.abs(nextZ) >= 73.4 - padding) return true;
       for (const col of this.colliders) {
-        if (col.disabled) continue;
-        if (col.isMonorailHoist && col.hoistRef && !col.hoistRef.isDropped) continue;
-        if (col.isDuctSplitter && (window.playerCreature?.isInVent || window.playerCreature?.isCeilingProwling)) continue;
+        if (!this.isColliderSolid(col)) continue;
         const minX = col.minX - padding;
         const maxX = col.maxX + padding;
         const minZ = col.minZ - padding;
@@ -25743,8 +25766,24 @@
       return false;
     }
 
+    // Closest standing room to a requested spawn, so nothing starts inside an obstacle.
+    findOpenPosition(x, z, padding = 0.45) {
+      for (let radius = 0; radius <= 14; radius += 0.5) {
+        const count = Math.max(1, Math.round(radius * 12));
+        for (let index = 0; index < count; index++) {
+          const angle = index / count * Math.PI * 2;
+          const px = x + Math.cos(angle) * radius, pz = z + Math.sin(angle) * radius;
+          if (!this.checkCollision(px, pz, padding)) return { x: px, z: pz };
+        }
+      }
+      return { x, z };
+    }
+
+    // A* on a 1.25-unit grid rasterised from the live colliders. The cell size stays
+    // below twice the padding, so a step can never jump across a thin obstacle.
+    // An unreachable goal resolves to the closest reachable point.
     findPath(startX, startZ, endX, endZ, {
-      step = 2.5,
+      step = 1.25,
       padding = 0.72,
       min = -70,
       max = 70
@@ -25754,163 +25793,134 @@
         x: Math.max(min, Math.min(max, endX)),
         z: Math.max(min, Math.min(max, endZ))
       };
-      endX = destination.x;
-      endZ = destination.z;
-      if (
-        !this.checkCollision(endX, endZ, padding) &&
-        this.hasLineOfSight(startX, startZ, endX, endZ, padding)
-      ) {
+      const destinationFree = !this.checkCollision(destination.x, destination.z, padding);
+      if (destinationFree && this.isSegmentClear(startX, startZ, destination.x, destination.z, padding)) {
         return [destination];
       }
 
-      const gridSize = Math.floor((max - min) / step) + 1;
-      const keyOf = (ix, iz) => `${ix}:${iz}`;
-      const pointOf = (ix, iz) => ({
-        x: min + ix * step,
-        z: min + iz * step
-      });
-      const clampIndex = (value) => Math.max(0, Math.min(gridSize - 1, value));
-      const indexOf = (value) => clampIndex(Math.round((value - min) / step));
-
+      padding = Math.max(padding, step / 2 + 0.01);
+      const size = Math.floor((max - min) / step) + 1;
+      const blocked = new Uint8Array(size * size);
+      const first = (value) => Math.max(0, Math.floor((value - padding - min) / step) + 1);
+      const last = (value) => Math.min(size - 1, Math.ceil((value + padding - min) / step) - 1);
+      for (const collider of this.colliders) {
+        if (!this.isColliderSolid(collider)) continue;
+        const x0 = first(collider.minX), x1 = last(collider.maxX);
+        for (let iz = first(collider.minZ), z1 = last(collider.maxZ); iz <= z1; iz++) {
+          for (let ix = x0; ix <= x1; ix++) blocked[iz * size + ix] = 1;
+        }
+      }
+      const pointOf = (index) => ({ x: min + (index % size) * step, z: min + Math.floor(index / size) * step });
       const nearestFreeNode = (worldX, worldZ) => {
-        const centerX = indexOf(worldX);
-        const centerZ = indexOf(worldZ);
-        for (let radius = 0; radius < gridSize; radius++) {
-          let best = null;
-          for (let offsetX = -radius; offsetX <= radius; offsetX++) {
-            for (let offsetZ = -radius; offsetZ <= radius; offsetZ++) {
-              if (Math.max(Math.abs(offsetX), Math.abs(offsetZ)) !== radius) continue;
-              const ix = centerX + offsetX;
-              const iz = centerZ + offsetZ;
-              if (ix < 0 || iz < 0 || ix >= gridSize || iz >= gridSize) continue;
-              const point = pointOf(ix, iz);
-              if (this.checkCollision(point.x, point.z, padding)) continue;
+        const clamp = (value) => Math.max(0, Math.min(size - 1, Math.round((value - min) / step)));
+        const centerX = clamp(worldX), centerZ = clamp(worldZ);
+        let fallback = -1;
+        for (let radius = 0; radius < size; radius++) {
+          let best = -1, bestDistance = Infinity;
+          for (let iz = Math.max(0, centerZ - radius); iz <= Math.min(size - 1, centerZ + radius); iz++) {
+            for (let ix = Math.max(0, centerX - radius); ix <= Math.min(size - 1, centerX + radius); ix++) {
+              if (Math.max(Math.abs(ix - centerX), Math.abs(iz - centerZ)) !== radius) continue;
+              const index = iz * size + ix;
+              if (blocked[index]) continue;
+              if (fallback < 0) fallback = index;
+              const point = pointOf(index);
               const distance = Math.hypot(point.x - worldX, point.z - worldZ);
-              if (!best || distance < best.distance) best = { ix, iz, point, distance };
+              if (distance < bestDistance && this.isSegmentClear(worldX, worldZ, point.x, point.z, 0)) {
+                best = index;
+                bestDistance = distance;
+              }
             }
           }
-          if (best) return best;
+          if (best >= 0) return best;
+          if (fallback >= 0 && radius > 5) return fallback;
         }
-        return null;
+        return fallback;
       };
-
       const startNode = nearestFreeNode(startX, startZ);
-      const goalNode = nearestFreeNode(endX, endZ);
-      if (!startNode || !goalNode) return [];
+      const goalNode = nearestFreeNode(destination.x, destination.z);
+      if (startNode < 0 || goalNode < 0) return [];
 
-      const directions = [
-        [-1, 0, 1], [1, 0, 1], [0, -1, 1], [0, 1, 1],
-        [-1, -1, Math.SQRT2], [-1, 1, Math.SQRT2],
-        [1, -1, Math.SQRT2], [1, 1, Math.SQRT2]
-      ];
-      const open = [];
-      const records = new Map();
-      const closed = new Set();
-      const startKey = keyOf(startNode.ix, startNode.iz);
-      const goalKey = keyOf(goalNode.ix, goalNode.iz);
-      const heuristic = (ix, iz) => Math.hypot(ix - goalNode.ix, iz - goalNode.iz);
-      records.set(startKey, {
-        ix: startNode.ix,
-        iz: startNode.iz,
-        g: 0,
-        f: heuristic(startNode.ix, startNode.iz),
-        parent: null
-      });
-      open.push(startKey);
-
-      while (open.length > 0 && closed.size < gridSize * gridSize) {
-        open.sort((leftKey, rightKey) => records.get(leftKey).f - records.get(rightKey).f);
-        const currentKey = open.shift();
-        if (currentKey === goalKey) break;
-        if (closed.has(currentKey)) continue;
-        closed.add(currentKey);
-        const current = records.get(currentKey);
-        const currentPoint = pointOf(current.ix, current.iz);
-
-        for (const [offsetX, offsetZ, movementCost] of directions) {
-          const ix = current.ix + offsetX;
-          const iz = current.iz + offsetZ;
-          if (ix < 0 || iz < 0 || ix >= gridSize || iz >= gridSize) continue;
-          const neighborKey = keyOf(ix, iz);
-          if (closed.has(neighborKey)) continue;
-          const neighborPoint = pointOf(ix, iz);
-          if (this.checkCollision(neighborPoint.x, neighborPoint.z, padding)) continue;
-          if (
-            offsetX !== 0 &&
-            offsetZ !== 0 &&
-            (
-              this.checkCollision(pointOf(current.ix + offsetX, current.iz).x, currentPoint.z, padding) ||
-              this.checkCollision(currentPoint.x, pointOf(current.ix, current.iz + offsetZ).z, padding)
-            )
-          ) {
-            continue;
+      const goalX = goalNode % size, goalZ = Math.floor(goalNode / size);
+      const heuristic = (index) => {
+        const dx = Math.abs(index % size - goalX), dz = Math.abs(Math.floor(index / size) - goalZ);
+        return Math.max(dx, dz) + (Math.SQRT2 - 1) * Math.min(dx, dz);
+      };
+      const cost = new Float32Array(size * size).fill(Infinity);
+      const parent = new Int32Array(size * size).fill(-1);
+      const closed = new Uint8Array(size * size);
+      const heap = [];
+      const push = (index, score) => {
+        let slot = heap.length;
+        heap.push([score, index]);
+        while (slot > 0) {
+          const up = (slot - 1) >> 1;
+          if (heap[up][0] <= score) break;
+          [heap[slot], heap[up]] = [heap[up], heap[slot]];
+          slot = up;
+        }
+      };
+      const pop = () => {
+        const top = heap[0], end = heap.pop();
+        if (heap.length) {
+          heap[0] = end;
+          for (let slot = 0; ;) {
+            let child = slot * 2 + 1;
+            if (child >= heap.length) break;
+            if (child + 1 < heap.length && heap[child + 1][0] < heap[child][0]) child++;
+            if (heap[slot][0] <= heap[child][0]) break;
+            [heap[slot], heap[child]] = [heap[child], heap[slot]];
+            slot = child;
           }
-
-          const tentativeG = current.g + movementCost;
-          const existing = records.get(neighborKey);
-          if (existing && tentativeG >= existing.g) continue;
-          records.set(neighborKey, {
-            ix,
-            iz,
-            g: tentativeG,
-            f: tentativeG + heuristic(ix, iz),
-            parent: currentKey
-          });
-          if (!open.includes(neighborKey)) open.push(neighborKey);
+        }
+        return top[1];
+      };
+      cost[startNode] = 0;
+      push(startNode, heuristic(startNode));
+      let reached = startNode;
+      while (heap.length) {
+        const current = pop();
+        if (closed[current]) continue;
+        closed[current] = 1;
+        if (heuristic(current) < heuristic(reached)) reached = current;
+        if (current === goalNode) break;
+        const cx = current % size, cz = Math.floor(current / size);
+        for (let dz = -1; dz <= 1; dz++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const ix = cx + dx, iz = cz + dz;
+            if ((!dx && !dz) || ix < 0 || iz < 0 || ix >= size || iz >= size) continue;
+            const next = iz * size + ix;
+            if (blocked[next] || closed[next]) continue;
+            if (dx && dz && (blocked[cz * size + ix] || blocked[iz * size + cx])) continue;
+            const tentative = cost[current] + (dx && dz ? Math.SQRT2 : 1);
+            if (tentative >= cost[next]) continue;
+            cost[next] = tentative;
+            parent[next] = current;
+            push(next, tentative + heuristic(next));
+          }
         }
       }
 
-      if (!records.has(goalKey)) return [];
       const rawPath = [];
-      let cursorKey = goalKey;
-      while (cursorKey && cursorKey !== startKey) {
-        const record = records.get(cursorKey);
-        rawPath.unshift(pointOf(record.ix, record.iz));
-        cursorKey = record.parent;
-      }
-      const finalPathPoint = rawPath[rawPath.length - 1] || {
-        x: startX,
-        z: startZ
-      };
-      if (
-        !this.checkCollision(destination.x, destination.z, padding) &&
-        this.hasLineOfSight(
-          finalPathPoint.x,
-          finalPathPoint.z,
-          destination.x,
-          destination.z,
-          padding
-        )
-      ) {
-        rawPath.push(destination);
-      }
+      for (let index = reached; index >= 0; index = parent[index]) rawPath.unshift(pointOf(index));
+      if (reached === goalNode && destinationFree) rawPath.push(destination);
 
+      // String pulling: keep walking straight for as long as the way is clear.
       const smoothed = [];
       let anchor = { x: startX, z: startZ };
-      let cursor = 0;
-      while (cursor < rawPath.length) {
-        let farthest = cursor;
-        for (let candidate = rawPath.length - 1; candidate >= cursor; candidate--) {
-          if (this.hasLineOfSight(
-            anchor.x,
-            anchor.z,
-            rawPath[candidate].x,
-            rawPath[candidate].z,
-            padding
-          )) {
-            farthest = candidate;
-            break;
-          }
-        }
-        smoothed.push(rawPath[farthest]);
-        anchor = rawPath[farthest];
-        cursor = farthest + 1;
+      for (let cursor = 0; cursor < rawPath.length;) {
+        while (
+          cursor + 1 < rawPath.length &&
+          this.isSegmentClear(anchor.x, anchor.z, rawPath[cursor + 1].x, rawPath[cursor + 1].z, padding - 0.02)
+        ) cursor++;
+        anchor = rawPath[cursor++];
+        smoothed.push(anchor);
       }
       return smoothed;
     }
   }
 
   const stationMap = new StationMap();
+  window.stationMap = stationMap;
 
   class ResinGrid {
     constructor() { this.nodes = []; this.totalCoverage = 0; }
@@ -26092,11 +26102,12 @@
     movement = 0,
     attack = 0,
     crouch = 0,
-    pulse = 0
+    pulse = 0,
+    speed = 0
   } = {}) {
     const model = getAnimationModel(container);
     if (window.HiveAssetLibrary?.handlesRoot?.(model)) {
-      window.HiveAssetLibrary.setState(model, { phase, movement, attack, crouch, pulse, frozen: false });
+      window.HiveAssetLibrary.setState(model, { phase, movement, attack, crouch, pulse, speed, frozen: false });
       return;
     }
     const rig = model?.userData?.animationRig;
@@ -26145,8 +26156,32 @@
       joints.rightLeg.rotation.z += Math.cos(phase + Math.PI) * 0.06 * movement;
       if (joints.leftArm) joints.leftArm.rotation.x += -Math.sin(phase) * 0.44 * movement;
       if (joints.rightArm) joints.rightArm.rotation.x += -Math.sin(phase + Math.PI) * 0.44 * movement;
-      model.position.y += Math.abs(Math.sin(phase)) * 0.05 * movement;
+      // The knee folds while its foot is in the air and straightens before it lands.
+      if (joints.leftKnee) joints.leftKnee.rotation.x += (0.1 + Math.max(0, -Math.cos(phase - 0.35)) * 0.95) * movement;
+      if (joints.rightKnee) joints.rightKnee.rotation.x += (0.1 + Math.max(0, Math.cos(phase - 0.35)) * 0.95) * movement;
+      if (joints.leftElbow) joints.leftElbow.rotation.x -= (0.2 + Math.max(0, Math.sin(phase)) * 0.35) * movement;
+      if (joints.rightElbow) joints.rightElbow.rotation.x -= (0.2 + Math.max(0, -Math.sin(phase)) * 0.35) * movement;
+      // Weight rides over the planted foot; hips are lowest when the legs are spread.
+      model.position.y += ((1 - Math.abs(Math.sin(phase))) * 0.07 - 0.05) * movement;
+      model.position.x -= Math.cos(phase) * 0.05 * movement;
+      model.rotation.z += Math.cos(phase) * 0.03 * movement;
       model.rotation.y += Math.sin(phase) * 0.04 * movement;
+      model.rotation.x += 0.07 * movement;
+      // Lean into turns.
+      const yaw = container.rotation.y, turned = yaw - (model.userData.lastYaw ?? yaw);
+      model.userData.lastYaw = yaw;
+      const lean = Math.max(-0.16, Math.min(0.16, Math.atan2(Math.sin(turned), Math.cos(turned)) * 2.2)) * movement;
+      model.userData.lean = (model.userData.lean || 0) + (lean - (model.userData.lean || 0)) * 0.18;
+      model.rotation.z -= model.userData.lean;
+      if (attack > 0) {
+        // Actions count down from 1: coil back first, then throw the body forward.
+        const progress = 1 - Math.min(1, attack);
+        const coil = progress < 0.3 ? Math.sin(progress / 0.3 * Math.PI) : 0;
+        const strike = progress > 0.2 ? Math.sin((progress - 0.2) / 0.8 * Math.PI) : 0;
+        model.rotation.x += strike * 0.2 - coil * 0.14;
+        model.position.z += strike * 0.3 - coil * 0.12;
+        for (const knee of [joints.leftKnee, joints.rightKnee]) if (knee) knee.rotation.x += coil * 0.3 + strike * 0.12;
+      }
     } else {
       const locomotion = Array.isArray(rig.roles?.locomotion) ? rig.roles.locomotion : [];
       locomotion.forEach((joint, index) => {
@@ -28437,7 +28472,8 @@
       jawDamage: 172,
       tailDamage: 130
     })
-  });
+  });  window.HiveAdultCastes = ADULT_CASTE_PROFILES; // Save validation.
+
 
   class PlayerCreature {
     constructor() {
@@ -28626,7 +28662,7 @@
 
     // Chantier 31 : Immersion Aquatique Furtive & Nage Ondulatoire (Alien: Resurrection)
     toggleAquaticImmersion() {
-      if (!stationMap.isInFloodedZone(this.x, this.z)) {
+      if (!this.isSubmerged && !stationMap.isInFloodedZone(this.x, this.z)) {
         showToast("Immersion impossible : vous n'êtes pas dans le bassin inondé du Sous-Niveau 3.");
         return false;
       }
@@ -30896,7 +30932,7 @@
         this.speed = 0.45 * (valid === 'agility' ? 1.18 : 1.0);
         this.health = Math.min(this.maxHealth, this.health);
       }
-      window.HiveSystems?.unlockCodex?.(['codex_reflexe_adn']);
+      if (window.gameInstance?.campaignActive) window.HiveSystems?.unlockCodex?.(['codex_reflexe_adn']);
       return this.embryoMutation;
     }
 
@@ -30917,7 +30953,8 @@
         abomination: ['offspring']
       };
       const extraUnlocks = codexByCaste[this.adultCaste] || [];
-      window.HiveSystems?.unlockCodex?.([this.adultCaste, 'codex_castes_etendues', ...extraUnlocks]);
+      // The scene behind the menu is not a campaign: it must not write discoveries to the save.
+      if (window.gameInstance?.campaignActive) window.HiveSystems?.unlockCodex?.([this.adultCaste, 'codex_castes_etendues', ...extraUnlocks]);
       // Selecting the future morphology during implantation must not grant
       // adult statistics to the egg, Facehugger or juvenile forms.
       if (this.form !== 'drone') return;
@@ -31722,7 +31759,10 @@
         if (this.suppressionTimer > 0) this.suppressionTimer -= safeDelta;
         const deathThroesBonus = this.inDeathThroes ? 1.5 : 1.0;
         const creepBonus = this.isOnHiveCreep ? 1.2 : 1.0;
-        const currentSpeed = this.speed * (this.isInVent ? 1.45 : 1.0) * resinBonus * scentBonus * suppressionPenalty * deathThroesBonus * creepBonus;
+        if (this.isSubmerged && !stationMap.isInFloodedZone(this.x, this.z)) this.toggleAquaticImmersion();
+        const waterFactor = this.isSubmerged ? 1.35 : (this.isInWater && this.adultCaste !== 'flying_drone' ? 0.85 : 1.0);
+        const walkFrom = { x: this.x, z: this.z };
+        const currentSpeed = this.speed * waterFactor * (this.isInVent ? 1.45 : 1.0) * resinBonus * scentBonus * suppressionPenalty * deathThroesBonus * creepBonus;
         const movementStep = Math.min(currentSpeed * frameScale, remainingDistance);
         const nextX = this.x + dx * movementStep;
         const nextZ = this.z + dy * movementStep;
@@ -31750,7 +31790,7 @@
           if (this.xenoStepTimer <= 0) {
             this.xenoStepTimer = (this.form === 'facehugger' ? 0.22 : (this.form === 'chestburster' ? 0.28 : (this.adultCaste === 'runner' ? 0.24 : 0.38)));
             const onResin = (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0);
-            const inWater = (stationMap.waterPuddles || []).some((p) => Math.hypot(p.x - this.x, p.z - this.z) <= (p.radius || 2.0));
+            const inWater = this.isInWater || (stationMap.waterPuddles || []).some((p) => Math.hypot(p.x - this.x, p.z - this.z) <= (p.radius || 2.0));
             const surface = onResin ? 'resin' : (inWater ? 'water' : 'metal');
             audioManager.playMaterialFootstep?.(surface, this.x, this.z, true, ['crusher', 'king'].includes(this.adultCaste));
             if (inWater) {
@@ -31845,9 +31885,17 @@
           }
         }
 
+        // Same rule as the humans: the gait is driven by distance, not by the clock.
+        const walkedX = this.x - walkFrom.x, walkedZ = this.z - walkFrom.z;
+        const walked = Math.hypot(walkedX, walkedZ);
+        this.vx = safeDelta > 0 ? walkedX / safeDelta : 0;
+        this.vz = safeDelta > 0 ? walkedZ / safeDelta : 0;
+        const cadence = (this.form === 'facehugger' ? 14 : 9) / Math.max(0.6, this.speed * 60);
+        this.animationPhase = (this.animationPhase || 0) + walked * cadence + safeDelta * 1.4;
+        this.gaitBlend = (this.gaitBlend || 0) + ((walked > 1e-4 ? 1 : 0) - (this.gaitBlend || 0)) * Math.min(1, safeDelta * 11);
         animateProceduralModel(this.mesh, {
-          phase: Date.now() * (this.form === 'facehugger' ? 0.014 : 0.009),
-          movement: dx !== 0 || dy !== 0 ? 1 : 0.08,
+          phase: this.animationPhase,
+          movement: 0.08 + this.gaitBlend * 0.92,
           attack: this.actionAnimation,
           pulse: this.form === 'chestburster' ? 0.4 : 0
         });
@@ -31861,6 +31909,7 @@
   }
 
   const playerCreature = new PlayerCreature();
+  window.playerCreature = playerCreature;
 
   const ARMORED_HOST_TYPES = [
     'commando', 'smartgunner', 'gyro', 'marine', 'heavy', 'guard', 'uscm_sniper', 'weyland_commando_mk2',
@@ -31875,11 +31924,44 @@
     'weyland_hazmat_incinerator', 'weyland_mutagen_flamer_specialist'
   ];
 
+  const COMBATANT_TYPES = new Set([
+    'guard', 'marine', 'smartgunner', 'gyro', 'cleaner', 'incinerator',
+    'commando', 'android', 'synthetic', 'powerloader', 'exosuit', 'weyland_commando_mk2',
+    'weyland_steel_team_synth', 'steelteam', 'steelteamsynth', 'steelteamandroid',
+    'weyland_cyber_hound', 'cyberhound', 'cyber_hound', 'uscm_sniper',
+    'weyland_containment_squad', 'uscm_hazmat_tech', 'weyland_drone_operator', 'uscm_heavy_flamer', 'uscm_combat_engineer', 'uscm_smartgun_flamer', 'uscm_m42b_marksman', 'weyland_plasma_gunner', 'uscm_sadar_operator', 'uscm_recon_scout', 'reconscout', 'recon', 'uscm_combat_medic', 'combatmedic', 'medic', 'combat_medic', 'uscm_recon_sniper', 'reconsniper', 'recon_sniper', 'forward_observer',
+    'uscm_tracker_specialist', 'uscm_riot_suppressor', 'weyland_xenoborg_handler', 'weyland_black_ops_assassin',
+    'uscm_cn20_nerve_gas_specialist', 'uscm_colonial_marshal', 'weyland_cyborg_enforcer', 'weyland_hazmat_incinerator',
+    'uscm_cryo_sweeper', 'uscm_orbital_comms_tech', 'weyland_apex_handler', 'weyland_heavy_incinerator_synth',
+    'uscm_heavy_grenadier', 'uscm_cbrn_decon_sweeper', 'weyland_shock_enforcer', 'weyland_neomorph_researcher',
+    'uscm_pulse_lance_gunner', 'uscm_drop_pod_pathfinder', 'weyland_synth_overseer', 'weyland_mutagen_flamer_specialist',
+    'uscm_railgun_marksman', 'uscm_exo_rig_loader', 'weyland_android_infiltrator', 'weyland_cryo_containment_ward',
+    'uscm_command_apc_gunner', 'uscm_chemical_recon_scout', 'weyland_royal_jelly_harvester', 'weyland_praetorian_droid',
+    'uscm_smart_missile_spotter', 'uscm_breach_torch_sapper', 'weyland_xeno_tamer_commando', 'weyland_combat_medic_synth',
+    'uscm_heavy_plasma_gunner', 'uscm_orbital_drop_medic', 'weyland_black_goo_specialist', 'weyland_exec_security_synth',
+    'uscm_combat_cyberneticist', 'uscm_recon_drone_handler', 'weyland_subzero_cryo_trooper', 'weyland_nano_repair_synth',
+    'uscm_combat_synapse_operator', 'uscm_orbital_defense_gunner', 'weyland_apex_containment_specialist', 'weyland_sublevel_heavy_sentry_synth',
+    'uscm_point_defense_technician', 'uscm_heavy_mortar_spotter', 'weyland_genetic_security_enforcer', 'weyland_cryo_containment_mech_suit', 'uscm_forward_sensor_operator', 'uscm_heavy_anti_armor_gunner', 'weyland_sublevel_containment_marshal', 'weyland_elite_combat_synth_centurion',
+    'atarax_controller', 'colonial_raider', 'seegson_security', 'upp_vanguard', 'weyland_yutani_commando', 'capture_commando', 'gyro_gunner', 'orbital_rifleman', 'security_agent', 'thermal_operator',
+    'automaton_bombardier', 'automaton_bulwark', 'automaton_huntsman', 'automaton_igniter', 'automaton_peacekeeper', 'automaton_spider', 'argos_synthetic', 'security_drone',
+    'synthetic_trooper', 'automaton_worker', 'automaton_shock_warden', 'automaton_miner', 'working_joe', 'working_joe_hazmat', 'working_joe_electric', 'seegson_security_synth', 'combat_synth',
+    // Wave 25 & Wave 28 (Fix P0) : Tous les combattants armés et variantes in-lore inclus dans isCombatant
+    'weyland_security_taser', 'uscm_field_commander', 'uscm_breacher_shotgun', 'uscm_exosuit_commando',
+    'uscm_phalanx_shield', 'uscm_demolitionist', 'uscm_sentry_sapper', 'uscm_dropship_pilot',
+    'uscm_mortar_trooper', 'uscm_veteran_smartgunner', 'mercenary_smuggler_pirate', 'combat_synthetic',
+    'uscm_combat_cyber_medic', 'uscm_combat_flamethrower_sapper', 'uscm_combat_support_medic',
+    'uscm_forward_spotter_sniper', 'uscm_heavy_anti_air_gunner', 'uscm_heavy_anti_armor_specialist',
+    'uscm_heavy_siege_engineer', 'uscm_recon_pathfinder_commando', 'weyland_containment_assault_enforcer',
+    'weyland_sublevel_heavy_warden', 'weyland_specimen_trapper', 'weyland_ape_suit_specialist',
+    'weyland_heavy_mech', 'weyland_containment_commando', 'seegson_survivor_jack', 'sentry_turret', 'taser_guard', 'sentry_gun', 'turret'
+  ]);
+
   class HumanAI {
     constructor(id, type, x, z, name = '') {
       this.id = id;
       this.type = type;
       this.name = name || type.toUpperCase();
+      ({ x, z } = stationMap.findOpenPosition(x, z));
       this.x = x; this.z = z;
       const isCyberHound = ['weyland_cyber_hound', 'cyberhound', 'cyber_hound'].includes(type);
       this.isCyberHound = isCyberHound;
@@ -32016,12 +32098,12 @@
       this.choosePatrolWaypoint();
     }
 
-    findFreeWaypoint(radius = 20) {
+    findFreeWaypoint(radius = 20, center = this.patrolOrigin) {
       for (let attempt = 0; attempt < 18; attempt++) {
         const angle = Math.random() * Math.PI * 2;
         const distance = 5 + Math.random() * Math.max(1, radius - 5);
-        const x = Math.max(-69, Math.min(69, this.patrolOrigin.x + Math.cos(angle) * distance));
-        const z = Math.max(-69, Math.min(69, this.patrolOrigin.z + Math.sin(angle) * distance));
+        const x = Math.max(-69, Math.min(69, center.x + Math.cos(angle) * distance));
+        const z = Math.max(-69, Math.min(69, center.z + Math.sin(angle) * distance));
         if (
           !stationMap.checkCollision(x, z) &&
           stationMap.hasLineOfSight(this.x, this.z, x, z, 0)
@@ -32090,7 +32172,11 @@
       const group = new THREE.Group();
       const detailedModel = window.HiveModelFactory?.createHuman?.(this.type);
       if (detailedModel) {
-        group.add(detailedModel);
+        // Figures are sculpted 4.25 units tall; the station, creatures and doors use metres.
+        const body = new THREE.Group();
+        body.scale.setScalar(this.bodyScale);
+        body.add(detailedModel);
+        group.add(body);
         this.addFaceAnchor(group);
         group.position.set(this.x, 0, this.z);
         group.traverse((child) => {
@@ -32147,9 +32233,19 @@
       this.attachOverheadHealthBar(group);
     }
 
+    get isMech() {
+      return ['powerloader', 'exosuit', 'weyland_heavy_mech', 'weyland_cryo_containment_mech_suit'].includes(this.type) || this.bossId === 'MANTIS_4';
+    }
+
+    get bodyScale() {
+      return this.isMech || this.isCyberHound || ['labhound', 'labrodent'].includes(this.type) ? 1 : this.type === 'sentry_turret' ? 0.31 : 1.82 / 4.25;
+    }
+
+    get muzzleY() { return this.isMech ? 2.2 : 1.32; }
+
     attachOverheadHealthBar(group) {
       if (!group || this.type === 'labrodent' || typeof THREE === 'undefined') return;
-      const isMech = ['powerloader', 'exosuit', 'weyland_heavy_mech', 'weyland_cryo_containment_mech_suit'].includes(this.type) || this.bossId === 'MANTIS_4';
+      const isMech = this.isMech;
       const barWidth = this.bossId ? 1.85 : (isMech ? 1.5 : 1.05);
       const barY = this.bossId === 'MANTIS_4' ? 4.2 : (isMech ? 3.65 : (this.type === 'labhound' || this.isCyberHound ? 1.45 : 2.38));
 
@@ -32314,6 +32410,10 @@
         if (!primary && child.isMesh && child.material) primary = child;
       });
       return primary;
+    }
+
+    isCombatant() {
+      return !this.isInfected && (this.isSynthetic() || COMBATANT_TYPES.has(this.type));
     }
 
     isSynthetic() {
@@ -32686,34 +32786,55 @@
       this.planNavigation(tx, tz, true);
     }
 
-    planNavigation(tx, tz, force = false) {
-      if (
-        !force &&
-        this.navigationGoal &&
-        Math.hypot(this.navigationGoal.x - tx, this.navigationGoal.z - tz) < 1
-      ) {
-        return;
-      }
+    planNavigation(tx, tz) {
       this.navigationGoal = { x: tx, z: tz };
-      this.pathWaypoints = stationMap.findPath(this.x, this.z, tx, tz);
-      this.targetPos = this.pathWaypoints[0] || this.navigationGoal;
-      this.navigationRepathTimer = 0.8;
-      this.stuckTimer = 0;
+      this.targetPos = this.navigationGoal;
     }
 
-    updateNavigation(deltaSeconds) {
-      if (!this.navigationGoal) return;
+    // Next point to walk to on the way to targetPos, whoever set it: straight ahead
+    // when nothing is in the way, otherwise along a route replanned at most every 0.7 s.
+    nextRouteStep(deltaSeconds) {
+      const goal = this.targetPos;
       this.navigationRepathTimer -= deltaSeconds;
-      while (
-        this.pathWaypoints.length > 0 &&
-        Math.hypot(
-          this.pathWaypoints[0].x - this.x,
-          this.pathWaypoints[0].z - this.z
-        ) < 0.8
-      ) {
-        this.pathWaypoints.shift();
+      if (stationMap.isSegmentClear(this.x, this.z, goal.x, goal.z, 0.3)) {
+        this.routeGoal = null;
+        this.pathWaypoints = [];
+        return goal;
       }
-      this.targetPos = this.pathWaypoints[0] || this.navigationGoal;
+      const goalMoved = !this.routeGoal || Math.hypot(this.routeGoal.x - goal.x, this.routeGoal.z - goal.z) > 1.5;
+      if (this.navigationRepathTimer <= 0 && (goalMoved || this.stuckTimer >= 0.35)) {
+        this.routeGoal = { x: goal.x, z: goal.z };
+        this.pathWaypoints = stationMap.findPath(this.x, this.z, goal.x, goal.z);
+        this.navigationRepathTimer = 0.7;
+        this.stuckTimer = 0;
+      }
+      while (this.pathWaypoints.length && Math.hypot(
+        this.pathWaypoints[0].x - this.x,
+        this.pathWaypoints[0].z - this.z
+      ) < 0.6) this.pathWaypoints.shift();
+      return this.pathWaypoints[0] || (this.routeGoal ? { x: this.x, z: this.z } : goal);
+    }
+
+    // Losing a target no longer ends the hunt: sweep around the last known position first.
+    beginSearch(x, z, duration = 12) {
+      this.aiState = 'SEARCH';
+      this.searchTimer = duration;
+      this.searchCenter = { x, z };
+      this.searchPause = 0;
+      this.navigationGoal = null;
+      this.targetPos = { x, z };
+    }
+
+    updateSearch(deltaSeconds) {
+      this.searchTimer -= deltaSeconds;
+      if (this.searchTimer <= 0) { this.choosePatrolWaypoint(); return; }
+      const step = this.pathWaypoints[0] || this.targetPos;
+      if (Math.hypot(step.x - this.x, step.z - this.z) > 0.6 && this.stuckTimer < 0.35) return;
+      this.searchPause += deltaSeconds;
+      if (this.mesh) this.mesh.rotation.y += Math.sin(this.searchPause * 2.6 + this.id) * 1.5 * deltaSeconds;
+      if (this.searchPause < 1.4) return;
+      this.searchPause = 0;
+      this.targetPos = this.findFreeWaypoint(9, this.searchCenter);
     }
 
     collapseForBurst() {
@@ -32999,7 +33120,9 @@
         return;
       }
 
-      if (this.isLured) this.updateNavigation(safeDelta);
+      if (this.isLured && this.navigationGoal) this.targetPos = this.navigationGoal;
+      if (this.aiState === 'INVESTIGATE') this.beginSearch(this.targetPos.x, this.targetPos.z, (this.investigateTimer || 6) + 6);
+      if (this.aiState === 'SEARCH' && !this.isLured) this.updateSearch(safeDelta);
 
       let combatTarget = playerCreature;
       let isEngagingHostileFaction = false;
@@ -33029,42 +33152,13 @@
       );
 
       const isSyntheticEntity = this.isSynthetic();
-      const isCombatant = !this.isInfected && (isSyntheticEntity || [
-        'guard', 'marine', 'smartgunner', 'gyro', 'cleaner', 'incinerator',
-        'commando', 'android', 'synthetic', 'powerloader', 'exosuit', 'weyland_commando_mk2',
-        'weyland_steel_team_synth', 'steelteam', 'steelteamsynth', 'steelteamandroid',
-        'weyland_cyber_hound', 'cyberhound', 'cyber_hound', 'uscm_sniper',
-        'weyland_containment_squad', 'uscm_hazmat_tech', 'weyland_drone_operator', 'uscm_heavy_flamer', 'uscm_combat_engineer', 'uscm_smartgun_flamer', 'uscm_m42b_marksman', 'weyland_plasma_gunner', 'uscm_sadar_operator', 'uscm_recon_scout', 'reconscout', 'recon', 'uscm_combat_medic', 'combatmedic', 'medic', 'combat_medic', 'uscm_recon_sniper', 'reconsniper', 'recon_sniper', 'forward_observer',
-        'uscm_tracker_specialist', 'uscm_riot_suppressor', 'weyland_xenoborg_handler', 'weyland_black_ops_assassin',
-        'uscm_cn20_nerve_gas_specialist', 'uscm_colonial_marshal', 'weyland_cyborg_enforcer', 'weyland_hazmat_incinerator',
-        'uscm_cryo_sweeper', 'uscm_orbital_comms_tech', 'weyland_apex_handler', 'weyland_heavy_incinerator_synth',
-        'uscm_heavy_grenadier', 'uscm_cbrn_decon_sweeper', 'weyland_shock_enforcer', 'weyland_neomorph_researcher',
-        'uscm_pulse_lance_gunner', 'uscm_drop_pod_pathfinder', 'weyland_synth_overseer', 'weyland_mutagen_flamer_specialist',
-        'uscm_railgun_marksman', 'uscm_exo_rig_loader', 'weyland_android_infiltrator', 'weyland_cryo_containment_ward',
-        'uscm_command_apc_gunner', 'uscm_chemical_recon_scout', 'weyland_royal_jelly_harvester', 'weyland_praetorian_droid',
-        'uscm_smart_missile_spotter', 'uscm_breach_torch_sapper', 'weyland_xeno_tamer_commando', 'weyland_combat_medic_synth',
-        'uscm_heavy_plasma_gunner', 'uscm_orbital_drop_medic', 'weyland_black_goo_specialist', 'weyland_exec_security_synth',
-        'uscm_combat_cyberneticist', 'uscm_recon_drone_handler', 'weyland_subzero_cryo_trooper', 'weyland_nano_repair_synth',
-        'uscm_combat_synapse_operator', 'uscm_orbital_defense_gunner', 'weyland_apex_containment_specialist', 'weyland_sublevel_heavy_sentry_synth',
-        'uscm_point_defense_technician', 'uscm_heavy_mortar_spotter', 'weyland_genetic_security_enforcer', 'weyland_cryo_containment_mech_suit', 'uscm_forward_sensor_operator', 'uscm_heavy_anti_armor_gunner', 'weyland_sublevel_containment_marshal', 'weyland_elite_combat_synth_centurion',
-        'atarax_controller', 'colonial_raider', 'seegson_security', 'upp_vanguard', 'weyland_yutani_commando', 'capture_commando', 'gyro_gunner', 'orbital_rifleman', 'security_agent', 'thermal_operator',
-        'automaton_bombardier', 'automaton_bulwark', 'automaton_huntsman', 'automaton_igniter', 'automaton_peacekeeper', 'automaton_spider', 'argos_synthetic', 'security_drone',
-        'synthetic_trooper', 'automaton_worker', 'automaton_shock_warden', 'automaton_miner', 'working_joe', 'working_joe_hazmat', 'working_joe_electric', 'seegson_security_synth', 'combat_synth',
-        // Wave 25 & Wave 28 (Fix P0) : Tous les combattants armés et variantes in-lore inclus dans isCombatant
-        'weyland_security_taser', 'uscm_field_commander', 'uscm_breacher_shotgun', 'uscm_exosuit_commando',
-        'uscm_phalanx_shield', 'uscm_demolitionist', 'uscm_sentry_sapper', 'uscm_dropship_pilot',
-        'uscm_mortar_trooper', 'uscm_veteran_smartgunner', 'mercenary_smuggler_pirate', 'combat_synthetic',
-        'uscm_combat_cyber_medic', 'uscm_combat_flamethrower_sapper', 'uscm_combat_support_medic',
-        'uscm_forward_spotter_sniper', 'uscm_heavy_anti_air_gunner', 'uscm_heavy_anti_armor_specialist',
-        'uscm_heavy_siege_engineer', 'uscm_recon_pathfinder_commando', 'weyland_containment_assault_enforcer',
-        'weyland_sublevel_heavy_warden', 'weyland_specimen_trapper', 'weyland_ape_suit_specialist',
-        'weyland_heavy_mech', 'weyland_containment_commando', 'seegson_survivor_jack', 'sentry_turret', 'taser_guard', 'sentry_gun', 'turret'
-      ].includes(this.type));
+      const isCombatant = this.isCombatant();
       const currentStageIndex = window.gameInstance?.currentStageIndex || 0;
       const currentStageStep = window.gameInstance?.currentStage?.step;
       const inVentStealth = combatTarget === playerCreature && playerCreature.isInVent;
       const inCeilingStealth = combatTarget === playerCreature && playerCreature.isCeilingProwling;
-      const biologicalTargetDetectable = currentStageIndex !== 1 && (currentStageIndex !== 3 ||
+      const biologicalTargetDetectable = currentStageIndex !== 1 &&
+        !(combatTarget === playerCreature && playerCreature.isSubmerged) && (currentStageIndex !== 3 ||
         currentStageStep === 'HUNT_FAUNA' ||
         currentStageStep === 'CHRYSALIS') && !inVentStealth && !inCeilingStealth;
 
@@ -33271,6 +33365,12 @@
       if (!this.isLured && isCombatant && biologicalTargetDetectable && targetInVisualField && distToPlayer <= maxDetectionDist) {
         this.aiState = hasLineOfSight && distToPlayer <= attackRangeDist ? 'ATTACK' : 'CHASE';
         this.targetPos = { x: combatTarget.x, z: combatTarget.z };
+        // Armed squads close in from several sides instead of queueing on one line.
+        if (distToPlayer > 6 && !this.isCyberHound) {
+          const side = this.id * 2.4;
+          const flank = { x: combatTarget.x + Math.cos(side) * 3.5, z: combatTarget.z + Math.sin(side) * 3.5 };
+          if (!stationMap.checkCollision(flank.x, flank.z, 0.45)) this.targetPos = flank;
+        }
 
         // Chantier 73 : Aboiement d'alerte et morsure de blocage au tendon du Cyber-Hound
         if (this.isCyberHound) {
@@ -33422,7 +33522,8 @@
           }
         }
       } else if (!this.isLured && (this.aiState === 'CHASE' || this.aiState === 'ATTACK')) {
-        this.choosePatrolWaypoint();
+        if (isCombatant) this.beginSearch(this.targetPos.x, this.targetPos.z);
+        else this.choosePatrolWaypoint();
       }
 
       // Chantier 6 : Jauge de Stress Humaine 0 - 100 & IA de Terreur (Aliens 1986 / Isolation)
@@ -33621,7 +33722,7 @@
             this.coveringFireCooldown = 2.2;
             combatTarget.suppressionTimer = 1.8;
             audioManager.playPulseRifleFire?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf59e0b, 0.28);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf59e0b, 0.28);
             if (!this.lastSuppressionQuote || Date.now() - this.lastSuppressionQuote > 7000) {
               this.lastSuppressionQuote = Date.now();
               const squadQuotes = [
@@ -33651,7 +33752,7 @@
           this.grenadeCooldown = 8.5;
           this.shootCooldown = 1.6;
           audioManager.playM40GrenadePumpLaunch?.(this.x, this.z);
-          window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf97316, 0.35);
+          window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf97316, 0.35);
           window.HiveSystems?.vfx?.floatingText?.(this.x, 3.3, this.z, 'GRENADE SOUS STRESS ! FRAG OUT !', '#f97316', true);
           const onImpactGrenade = () => {
             audioManager.playGrenadeExplode?.(combatTarget.x, combatTarget.z);
@@ -33741,7 +33842,7 @@
             } else {
               this.f44aaLockTimer = (this.f44aaLockTimer || 0) + safeDelta;
               if (Math.random() < 0.28) {
-                window.HiveSystems?.vfx?.beam?.(this.x, 2.4, this.z, combatTarget.x, 1.4, combatTarget.z, 0x38bdf8);
+                window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.4, combatTarget.z, 0x38bdf8);
               }
               if (this.f44aaLockTimer >= 0.8 && this.shootCooldown <= 0) {
                 this.shootCooldown = 1.1;
@@ -33749,7 +33850,7 @@
                 audioManager.playM41APulseBurst?.(this.x, this.z);
                 rendererEngine.addScreenShake?.(0.18, 0.1);
                 window.HiveSystems?.vfx?.ejectBulletCasing?.(this.x, 1.25, this.z, this.mesh ? this.mesh.rotation.y : 0);
-                window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.65, this.z, 0x38bdf8, 0.3);
+                window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0x38bdf8, 0.3);
                 window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0x38bdf8, 14, 0.12, 1.2);
                 window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'VERROUILLAGE GYRO F44AA (+80%) !', '#38bdf8', true);
                 applyWeaponDamage(1.8);
@@ -33763,7 +33864,7 @@
             this.grenadeCooldown = 9.5;
             this.shootCooldown = 1.9;
             audioManager.playGrenadeLaunch?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf97316, 0.3);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf97316, 0.3);
             const projectileVfx = window.HiveSystems?.vfx;
             const onGrenadeImpact = () => {
               audioManager.playGrenadeExplode?.(combatTarget.x, combatTarget.z);
@@ -33852,7 +33953,7 @@
             // Chantier 34 : Lance-flammes lourd M240 Incinerator & jet de napalm continu (Aliens 1986 / Isolation)
             this.shootCooldown = 2.4;
             audioManager.playNapalmFlameStream?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash(this.x, 2.7, this.z, 0xff8a16, 0.35);
+            window.HiveSystems?.vfx?.muzzleFlash(this.x, this.muzzleY, this.z, 0xff8a16, 0.35);
             window.HiveSystems?.vfx?.flameJet(
               this.x,
               2.65,
@@ -33868,7 +33969,7 @@
             this.shootCooldown = 2.1;
             audioManager.playShotgunBlast?.(this.x, this.z);
             rendererEngine.addScreenShake?.(0.38, 0.22);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.65, this.z, 0xf97316, 0.35);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf97316, 0.35);
             window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf97316, 26, 0.16, 2.0);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'ITHACA 37 BOUT PORTANT !', '#f97316', true);
             applyWeaponDamage(2.2);
@@ -33883,7 +33984,7 @@
             audioManager.playSmartgunBurst?.(this.x, this.z);
             if (Math.random() < 0.45) audioManager.playSmartgunServo?.(this.x, this.z);
             window.HiveSystems?.vfx?.ejectBulletCasing?.(this.x, 1.25, this.z, this.mesh ? this.mesh.rotation.y : 0);
-            window.HiveSystems?.vfx?.muzzleFlash(this.x, 2.75, this.z, 0xf59e0b, 0.24);
+            window.HiveSystems?.vfx?.muzzleFlash(this.x, this.muzzleY, this.z, 0xf59e0b, 0.24);
             const projectileVfx = window.HiveSystems?.vfx;
             if (projectileVfx?.projectile) {
               projectileVfx.projectile({
@@ -33913,7 +34014,7 @@
               audioManager.playM41APulseBurst?.(this.x, this.z);
               rendererEngine.addScreenShake?.(0.16, 0.09);
               window.HiveSystems?.vfx?.ejectBulletCasing?.(this.x, 1.25, this.z, this.mesh ? this.mesh.rotation.y : 0);
-              window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.75, this.z, 0xf59e0b, 0.32);
+              window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf59e0b, 0.32);
               window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'RAFALE LOURDE XM99 !', '#f59e0b', false);
               applyWeaponDamage(1.55);
             }
@@ -33922,7 +34023,7 @@
             this.shootCooldown = 2.8;
             audioManager.playVP78PlasmaShot?.(this.x, this.z);
             rendererEngine.addScreenShake?.(0.42, 0.25);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0x38bdf8, 0.45);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0x38bdf8, 0.45);
 
             // Audit QA #44 : Diégèse & Retranscription Audio/Texte Barks Commandos Weyland VP-78
             const plasmaBarks = [
@@ -33977,7 +34078,7 @@
               this.shootCooldown = 1.6;
               audioManager.playConcussionBlast?.(this.x, this.z);
               rendererEngine.addScreenShake?.(0.3, 0.18);
-              window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xef4444, 0.45);
+              window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xef4444, 0.45);
               const onConcussionImpact = () => {
                 rendererEngine.addScreenShake?.(0.38, 0.22);
                 window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xef4444, 25, 0.2, 2.0);
@@ -34025,7 +34126,7 @@
             this.shootCooldown = 2.6;
             audioManager.playSniperPulseRifleShot?.(this.x, this.z);
             rendererEngine.addScreenShake?.(0.38, 0.22);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xef4444, 0.4);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xef4444, 0.4);
             const onSniperImpact = () => {
               rendererEngine.addScreenShake?.(0.42, 0.26);
               window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xef4444, 28, 0.2, 2.2);
@@ -34065,7 +34166,7 @@
             this.shootCooldown = 1.6;
             audioManager.playHeavyFlamerStream?.(this.x, this.z);
             rendererEngine.addScreenShake?.(0.28, 0.18);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf97316, 0.45);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf97316, 0.45);
             window.HiveSystems?.vfx?.flameJet?.(
               this.x,
               2.65,
@@ -34100,7 +34201,7 @@
             this.shootCooldown = 1.35;
             audioManager.playSmartgunFlamerDualBurst?.(this.x, this.z);
             rendererEngine.addScreenShake?.(0.32, 0.2);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf97316, 0.4);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf97316, 0.4);
             window.HiveSystems?.vfx?.flameJet?.(this.x, 2.65, this.z, combatTarget.x, 1.5, combatTarget.z);
             const targetReceiver = combatTarget?.takeDamage ? combatTarget : playerCreature;
             targetReceiver.takeDamage(34, this);
@@ -34110,8 +34211,8 @@
             this.shootCooldown = 2.4;
             audioManager.playM42BSniperShot?.(this.x, this.z);
             rendererEngine.addScreenShake?.(0.35, 0.22);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.8, this.z, 0x38bdf8, 0.5);
-            window.HiveSystems?.vfx?.tracer?.(this.x, 2.75, this.z, combatTarget.x, 1.6, combatTarget.z, 0x38bdf8);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0x38bdf8, 0.5);
+            window.HiveSystems?.vfx?.tracer?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.6, combatTarget.z, 0x38bdf8);
             const targetReceiver = combatTarget?.takeDamage ? combatTarget : playerCreature;
             targetReceiver.takeDamage(48, this);
             window.HiveSystems?.vfx?.floatingText?.(combatTarget.x, 3.2, combatTarget.z, '-48 SNIPER M42B USCM !', '#38bdf8', true);
@@ -34120,7 +34221,7 @@
             this.shootCooldown = 3.8;
             audioManager.playSadarRocketFire?.(this.x, this.z);
             rendererEngine.addScreenShake?.(0.48, 0.32);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf97316, 0.55);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf97316, 0.55);
 
             // Audit QA #49 : Retranscription Audio/Texte Barks Militaires USCM SADAR
             const sadarBarks = [
@@ -34170,8 +34271,8 @@
             this.shootCooldown = 1.8;
             audioManager.playM42CSilencedShot?.(this.x, this.z);
             rendererEngine.addScreenShake?.(0.2, 0.15);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0x06b6d4, 0.25);
-            window.HiveSystems?.vfx?.tracer?.(this.x, 2.7, this.z, combatTarget.x, 1.5, combatTarget.z, 0x06b6d4);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0x06b6d4, 0.25);
+            window.HiveSystems?.vfx?.tracer?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.5, combatTarget.z, 0x06b6d4);
             window.HiveSystems?.vfx?.ring?.(combatTarget.x, combatTarget.z, 0x06b6d4, 2.2);
 
             // Audit QA #54 : Retranscription Audio/Texte Barks Militaires USCM Recon
@@ -34212,8 +34313,8 @@
             } else {
               this.shootCooldown = 1.35;
               audioManager.playPistolShot?.(this.x, this.z);
-              window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.65, this.z, 0x38bdf8, 0.25);
-              window.HiveSystems?.vfx?.tracer?.(this.x, 2.65, this.z, combatTarget.x, 1.4, combatTarget.z, 0xe2e8f0);
+              window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0x38bdf8, 0.25);
+              window.HiveSystems?.vfx?.tracer?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.4, combatTarget.z, 0xe2e8f0);
               const targetReceiver = combatTarget?.takeDamage ? combatTarget : playerCreature;
               targetReceiver.takeDamage(24, this);
               window.HiveSystems?.vfx?.floatingText?.(combatTarget.x, 3.0, combatTarget.z, '-24 PISTOLET M4A3 !', '#e2e8f0', true);
@@ -34222,8 +34323,8 @@
             // Chantier 223 : Unité USCM Forward Observer / Recon Sniper (Dark Descent / Fireteam Elite)
             this.shootCooldown = 2.8;
             audioManager.playReconSniperShot?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xef4444, 0.28);
-            window.HiveSystems?.vfx?.beam?.(this.x, 2.7, this.z, combatTarget.x, 1.4, combatTarget.z, 0xef4444);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xef4444, 0.28);
+            window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.4, combatTarget.z, 0xef4444);
             const targetReceiver = combatTarget?.takeDamage ? combatTarget : playerCreature;
             targetReceiver.takeDamage(62, this);
             targetReceiver.staggerTimer = 1.2;
@@ -34253,7 +34354,7 @@
             this.whitePhosphorusCooldown = 12.0;
             this.shootCooldown = 2.4;
             audioManager.playM40GrenadePumpLaunch?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf97316, 0.35);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf97316, 0.35);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'GRENADE PHOSPHORE BLANC !', '#f97316', true);
             const onWpImpact = () => {
               stationMap.deployWhitePhosphorus(combatTarget.x, combatTarget.z);
@@ -34272,23 +34373,23 @@
             // Wave 25 : BRIAREOS-7 Phase 2 — Surcharge Plasma Synthétique
             this.shootCooldown = 1.05;
             audioManager.playVP78PlasmaShot?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.75, this.z, 0x38bdf8, 0.36);
-            window.HiveSystems?.vfx?.beam?.(this.x, 2.7, this.z, combatTarget.x, 1.4, combatTarget.z, 0x38bdf8, 0.2);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0x38bdf8, 0.36);
+            window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.4, combatTarget.z, 0x38bdf8, 0.2);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.3, this.z, 'BRIAREOS-7 : SURCHARGE PLASMA !', '#38bdf8', true);
             applyWeaponDamage(1.65);
           } else if (this.bossId === 'MANTIS_4' && this.bossPhase >= 2 && distToPlayer > 3.8) {
             // Wave 25 : MANTIS-4 Phase 2/3 — Barrage Plasma/Roquettes KAPPA à distance
             this.shootCooldown = this.bossPhase >= 3 ? 1.2 : 1.55;
             audioManager.playVP78PlasmaShot?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.9, this.z, 0xef4444, 0.42);
-            window.HiveSystems?.vfx?.beam?.(this.x, 2.9, this.z, combatTarget.x, 1.5, combatTarget.z, this.bossPhase >= 3 ? 0xef4444 : 0x38bdf8, 0.22);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xef4444, 0.42);
+            window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.5, combatTarget.z, this.bossPhase >= 3 ? 0xef4444 : 0x38bdf8, 0.22);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.5, this.z, `MANTIS-4 : BARRAGE KAPPA P${this.bossPhase} !`, '#ef4444', true);
             applyWeaponDamage(this.bossPhase >= 3 ? 1.9 : 1.5);
           } else if (['uscm_colonial_marshal', 'uscm_breacher_shotgun'].includes(this.type) && distToPlayer <= 8.5) {
             // Wave 25 : Fusil à Pompe M37A2 (Colonial Marshal / Breacher)
             this.shootCooldown = 1.65;
             audioManager.playShotgunBlast?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.6, this.z, 0xf97316, 0.34);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf97316, 0.34);
             window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf97316, 18, 0.14, 1.4);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'FUSIL À POMPE M37A2 !', '#f97316', false);
             applyWeaponDamage(distToPlayer <= 4.2 ? 1.95 : 1.25);
@@ -34296,7 +34397,7 @@
             // Wave 25 : Perche / Filet Électrifié Stun-Snare (Weyland Dog Catcher / Trapper)
             this.shootCooldown = 2.2;
             audioManager.playStunBatonZap?.(this.x, this.z);
-            window.HiveSystems?.vfx?.beam?.(this.x, 2.4, this.z, combatTarget.x, 1.3, combatTarget.z, 0x38bdf8, 0.24);
+            window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.3, combatTarget.z, 0x38bdf8, 0.24);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'FILET ÉLECTRIFIÉ WEYLAND !', '#38bdf8', true);
             if (combatTarget === playerCreature) playerCreature.staggerTimer = Math.max(playerCreature.staggerTimer || 0, 1.6);
             applyWeaponDamage(1.1);
@@ -34304,8 +34405,8 @@
             // Wave 25 : Fusil d'assaut UPP AK-4047 (rafale rapide 3 coups)
             this.shootCooldown = 1.05;
             audioManager.playM41APulseBurst?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf59e0b, 0.24);
-            window.HiveSystems?.vfx?.tracer?.(this.x, 2.7, this.z, combatTarget.x, 1.3, combatTarget.z, 0xf59e0b);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf59e0b, 0.24);
+            window.HiveSystems?.vfx?.tracer?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.3, combatTarget.z, 0xf59e0b);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.05, this.z, 'RAFALE AK-4047 (UPP) !', '#f59e0b', false);
             applyWeaponDamage(1.15);
           } else if (this.type === 'seegson_survivor_jack' && distToPlayer <= 5.5) {
@@ -34319,21 +34420,21 @@
             // Chantier 87 : Droniste Weyland-Yutani & Pistolet de service VP70
             this.shootCooldown = 1.35;
             audioManager.playPistolShot?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.65, this.z, 0x38bdf8, 0.2);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0x38bdf8, 0.2);
             applyWeaponDamage(0.85);
           } else if (this.type === 'uscm_dropship_pilot') {
             // Wave 26 : Pilote UD-4L Cheyenne — Pistolet M4A3 & Balise de Frappe Orbitale Cheyenne
             this.shootCooldown = 1.45;
             audioManager.playPistolShot?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.65, this.z, 0x38bdf8, 0.25);
-            window.HiveSystems?.vfx?.beam?.(this.x, 2.65, this.z, combatTarget.x, 1.3, combatTarget.z, 0x38bdf8, 0.16);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0x38bdf8, 0.25);
+            window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.3, combatTarget.z, 0x38bdf8, 0.16);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'FRAPPE GUIDÉE UD-4L CHEYENNE !', '#38bdf8', true);
             applyWeaponDamage(1.3);
           } else if (this.type === 'colonial_raider') {
             // Wave 26 : Pillard Colonial — Calibre 12 scié & Cocktail Molotov improvisé
             this.shootCooldown = 1.75;
             audioManager.playShotgunBlast?.(this.x, this.z);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.6, this.z, 0xf97316, 0.34);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf97316, 0.34);
             window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf97316, 18, 0.15, 1.4);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.05, this.z, 'CALIBRE 12 & MOLOTOV !', '#f97316', false);
             applyWeaponDamage(1.4, 'fire');
@@ -34353,7 +34454,7 @@
             audioManager.playM40GrenadePumpLaunch?.(this.x, this.z);
             audioManager.playPulseRifleU1Grenade?.(combatTarget.x, combatTarget.z);
             rendererEngine.addScreenShake?.(0.36, 0.22);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf59e0b, 0.34);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf59e0b, 0.34);
             window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0xf59e0b, 24, 0.18, 1.9);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'BARILLET 40MM M92 !', '#f59e0b', true);
             applyWeaponDamage(1.65, 'explosive');
@@ -34362,8 +34463,8 @@
             this.shootCooldown = 2.2;
             audioManager.playVP78PlasmaShot?.(this.x, this.z);
             rendererEngine.addScreenShake?.(0.3, 0.18);
-            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.75, this.z, 0x38bdf8, 0.38);
-            window.HiveSystems?.vfx?.beam?.(this.x, 2.72, this.z, combatTarget.x, 1.35, combatTarget.z, 0x38bdf8, 0.24);
+            window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0x38bdf8, 0.38);
+            window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.35, combatTarget.z, 0x38bdf8, 0.24);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.15, this.z, 'LANCE À IMPULSIONS M78 !', '#38bdf8', true);
             applyWeaponDamage(1.75);
           } else if (this.type === 'uscm_railgun_marksman') {
@@ -34371,7 +34472,7 @@
             this.shootCooldown = 2.7;
             audioManager.playSniperPulseRifleShot?.(this.x, this.z);
             rendererEngine.addScreenShake?.(0.4, 0.24);
-            window.HiveSystems?.vfx?.beam?.(this.x, 2.75, this.z, combatTarget.x, 1.4, combatTarget.z, 0x67e8f9, 0.26);
+            window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.4, combatTarget.z, 0x67e8f9, 0.26);
             window.HiveSystems?.vfx?.ring?.(combatTarget.x, combatTarget.z, 0x67e8f9, 2.8);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.2, this.z, 'TIR RAILGUN M90 HYPER-VÉLOCE !', '#67e8f9', true);
             applyWeaponDamage(1.9);
@@ -34379,7 +34480,7 @@
             // Wave 27 : Lanceur Cryogénique LN2 Sub-Zéro (jet d'azote liquide & engourdissement thermique)
             this.shootCooldown = 1.9;
             audioManager.playCryoVentHiss?.(this.x, this.z);
-            window.HiveSystems?.vfx?.beam?.(this.x, 2.6, this.z, combatTarget.x, 1.2, combatTarget.z, 0x67e8f9, 0.28);
+            window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.2, combatTarget.z, 0x67e8f9, 0.28);
             window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0x67e8f9, 20, 0.16, 1.5);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'JET CRYOGÉNIQUE LN2 SUB-ZÉRO !', '#67e8f9', true);
             if (combatTarget === playerCreature) playerCreature.staggerTimer = Math.max(playerCreature.staggerTimer || 0, 0.9);
@@ -34388,7 +34489,7 @@
             // Wave 27 : Fusil à Arc Voltaïque & Décharge Électro-Choc Weyland
             this.shootCooldown = 1.85;
             audioManager.playStunBatonZap?.(this.x, this.z);
-            window.HiveSystems?.vfx?.beam?.(this.x, 2.65, this.z, combatTarget.x, 1.35, combatTarget.z, 0x38bdf8, 0.22);
+            window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.35, combatTarget.z, 0x38bdf8, 0.22);
             window.HiveSystems?.vfx?.burst?.(combatTarget.x, combatTarget.z, 0x38bdf8, 18, 0.16, 1.5);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'DÉCHARGE VOLTAÏQUE HAUTE TENSION !', '#38bdf8', true);
             if (combatTarget === playerCreature) playerCreature.staggerTimer = Math.max(playerCreature.staggerTimer || 0, 1.25);
@@ -34398,7 +34499,7 @@
             this.shootCooldown = 2.0;
             audioManager.playStunBatonZap?.(this.x, this.z);
             window.HiveSystems?.vfx?.ring?.(combatTarget.x, combatTarget.z, 0xa855f7, 3.6);
-            window.HiveSystems?.vfx?.beam?.(this.x, 2.6, this.z, combatTarget.x, 1.3, combatTarget.z, 0xa855f7, 0.2);
+            window.HiveSystems?.vfx?.beam?.(this.x, this.muzzleY, this.z, combatTarget.x, 1.3, combatTarget.z, 0xa855f7, 0.2);
             window.HiveSystems?.vfx?.floatingText?.(this.x, 3.1, this.z, 'IMPULSION NEURALE ANTI-XÉNO !', '#a855f7', true);
             if (combatTarget === playerCreature) playerCreature.staggerTimer = Math.max(playerCreature.staggerTimer || 0, 1.35);
             applyWeaponDamage(1.3);
@@ -34417,7 +34518,7 @@
               this.shootCooldown = 2.4;
               audioManager.playM40GrenadePumpLaunch?.(this.x, this.z);
               audioManager.playPulseRifleU1Grenade?.(this.x, this.z);
-              window.HiveSystems?.vfx?.muzzleFlash?.(this.x, 2.7, this.z, 0xf97316, 0.35);
+              window.HiveSystems?.vfx?.muzzleFlash?.(this.x, this.muzzleY, this.z, 0xf97316, 0.35);
               // Recul cinétique sur le tireur avec vérification de collision murale (Wave 26)
               const recoilAngle = Math.atan2(this.z - combatTarget.z, this.x - combatTarget.x);
               const rx = this.x + Math.cos(recoilAngle) * 0.45;
@@ -34465,7 +34566,7 @@
               const projectileColor = this.bossId === 'MANTIS_4'
                 ? (this.bossPhase >= 3 ? 0xef4444 : 0x38bdf8)
                 : 0xfbbf24;
-              window.HiveSystems?.vfx?.muzzleFlash(this.x, 2.75, this.z, projectileColor, 0.22);
+              window.HiveSystems?.vfx?.muzzleFlash(this.x, this.muzzleY, this.z, projectileColor, 0.22);
               const projectileVfx = window.HiveSystems?.vfx;
               if (projectileVfx?.projectile) {
                 projectileVfx.projectile({
@@ -34487,7 +34588,9 @@
           }
       }
 
-      const dist = Math.hypot(this.targetPos.x - this.x, this.targetPos.z - this.z);
+      const routeStep = this.nextRouteStep(safeDelta);
+      const dist = Math.hypot(routeStep.x - this.x, routeStep.z - this.z);
+      const walkFrom = { x: this.x, z: this.z };
       const isWorkingJoeUnit = this.type.includes('seegson') || this.type.includes('working_joe');
       const isMeleeSpecialist = ['weyland_security_taser', 'weyland_steel_team_synth', 'seegson_survivor_jack', 'weyland_specimen_trapper'].includes(this.type);
       const holdMaxDist = this.type === 'powerloader' ? 3.5 : ((isWorkingJoeUnit || isMeleeSpecialist) ? 2.6 : 12);
@@ -34496,9 +34599,9 @@
       if (dist > 0.5 && !shouldHoldAttackPosition && !isStationaryTurret) {
         const baseSpeed = isWorkingJoeUnit
           ? 0.055
-          : (this.isLured ? 0.12 : (this.type === 'powerloader' ? (this.aiState === 'ATTACK' ? 0.078 : 0.06) : (this.isCyberHound ? 0.16 : 0.08)));
+          : (this.isLured ? 0.12 : (this.type === 'powerloader' ? (this.aiState === 'ATTACK' ? 0.078 : 0.06) : (this.isCyberHound ? 0.16 : (this.aiState === 'PATROL' ? 0.046 : 0.08))));
         const onResinSlow = (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0 && !['powerloader', 'exosuit', 'weyland_heavy_mech'].includes(this.type)) ? 0.75 : 1.0;
-        const speed = baseSpeed * onResinSlow;
+        const speed = baseSpeed * onResinSlow * (this.isInWater && !this.isCyberHound ? 0.7 : 1);
         if (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0) {
           this.resinTremorCooldown = (this.resinTremorCooldown || 0) - safeDelta;
           if (this.resinTremorCooldown <= 0) {
@@ -34510,10 +34613,11 @@
           }
         }
         const frameScale = safeDelta * 60;
-        const directionX = (this.targetPos.x - this.x) / dist;
-        const directionZ = (this.targetPos.z - this.z) / dist;
-        const nextX = this.x + directionX * speed * frameScale;
-        const nextZ = this.z + directionZ * speed * frameScale;
+        const directionX = (routeStep.x - this.x) / dist;
+        const directionZ = (routeStep.z - this.z) / dist;
+        const stride = Math.min(speed * frameScale, dist);
+        const nextX = this.x + directionX * stride;
+        const nextZ = this.z + directionZ * stride;
         let moved = false;
         if (!stationMap.checkCollision(nextX, nextZ)) {
           this.x = nextX; this.z = nextZ;
@@ -34542,15 +34646,7 @@
           }
           if (!moved) {
             this.stuckTimer += safeDelta;
-            if (
-              this.navigationGoal &&
-              this.stuckTimer >= 0.35 &&
-              this.navigationRepathTimer <= 0
-            ) {
-              this.planNavigation(this.navigationGoal.x, this.navigationGoal.z, true);
-            } else if (this.aiState === 'PATROL') {
-              this.choosePatrolWaypoint();
-            }
+            if (this.aiState === 'PATROL') this.choosePatrolWaypoint();
           }
         }
         if (moved) {
@@ -34562,7 +34658,6 @@
           while (rotDelta > Math.PI) rotDelta -= Math.PI * 2;
           const turnRate = this.isSynthetic() ? Math.min(1.0, 18.0 * safeDelta) : Math.min(1.0, 14.0 * safeDelta);
           this.mesh.rotation.y += rotDelta * turnRate;
-          this.animationPhase += safeDelta * (this.type === 'labrodent' ? 17 : 8);
           this.footstepCooldown -= safeDelta;
           if (this.footstepCooldown <= 0 && this.type !== 'labrodent') {
             this.footstepCooldown = ['powerloader', 'exosuit'].includes(this.type) ? 0.62 : (isWorkingJoeUnit ? 0.54 : 0.38);
@@ -34570,7 +34665,7 @@
               audioManager.playAutomatonFootstep?.(this.x, this.z);
             } else {
               const onResin = (typeof resinGrid !== 'undefined' && resinGrid?.getResin?.(this.x, this.z) > 0);
-              const inWater = (stationMap.waterPuddles || []).some((p) => Math.hypot(p.x - this.x, p.z - this.z) <= (p.radius || 2.0));
+              const inWater = this.isInWater || (stationMap.waterPuddles || []).some((p) => Math.hypot(p.x - this.x, p.z - this.z) <= (p.radius || 2.0));
               const surface = onResin ? 'resin' : (inWater ? 'water' : 'metal');
               audioManager.playMaterialFootstep?.(surface, this.x, this.z, false, ['powerloader', 'exosuit'].includes(this.type));
             }
@@ -34628,9 +34723,14 @@
           }
         }
       }
+      // Legs follow the ground actually covered, so feet neither slide nor pedal in place.
+      const walked = Math.hypot(this.x - walkFrom.x, this.z - walkFrom.z);
+      this.animationPhase += walked * (this.type === 'labrodent' ? 9 : this.isMech ? 1.9 : 3.6) + safeDelta * 0.6;
+      this.gaitBlend = (this.gaitBlend || 0) + ((walked > 1e-4 ? 1 : 0) - (this.gaitBlend || 0)) * Math.min(1, safeDelta * 9);
       animateProceduralModel(this.mesh, {
         phase: this.animationPhase,
-        movement: dist > 0.5 ? (this.type === 'labrodent' ? 1 : 0.78) : 0.06,
+        speed: walked / Math.max(1e-3, safeDelta),
+        movement: 0.06 + this.gaitBlend * (this.type === 'labrodent' || walked / Math.max(1e-3, safeDelta) > 2.3 ? 0.94 : 0.72),
         attack: this.attackAnimation,
         crouch: this.isInfected ? 0.18 : 0
       });
@@ -34741,6 +34841,9 @@
       const detailedModel = window.HiveModelFactory?.createHiveUnit?.(this.caste);
       if (detailedModel) {
         group.add(detailedModel);
+        // The command ring lies on the floor: it must not lean with the body.
+        const ring = detailedModel.getObjectByName('synaptic_command_node');
+        if (ring) group.add(ring);
         group.position.set(this.x, 0, this.z);
         group.traverse((child) => {
           if (!child.isMesh) return;
@@ -35037,6 +35140,7 @@
       const nextX = this.x + dx * movementStep;
       const nextZ = this.z + dy * movementStep;
       let moved = false;
+      const walkFrom = { x: this.x, z: this.z };
       if (!stationMap.checkCollision(nextX, nextZ)) {
         this.x = nextX;
         this.z = nextZ;
@@ -35056,7 +35160,8 @@
       }
       if (moved) {
         this.mesh.position.set(this.x, 0, this.z);
-        this.animationPhase += Math.max(0, deltaSeconds) * (['queen', 'empress', 'matriarch_queen'].includes(this.caste) ? 5.5 : (this.caste === 'runner' ? 13 : (this.caste === 'swarmers' || this.caste === 'swarmer' ? 15 : 8)));
+        const cadence = (['queen', 'empress', 'matriarch_queen'].includes(this.caste) ? 5.5 : (this.caste === 'runner' ? 13 : (this.caste === 'swarmers' || this.caste === 'swarmer' ? 15 : 8))) / Math.max(0.6, this.speed * 60);
+        this.animationPhase += Math.hypot(this.x - walkFrom.x, this.z - walkFrom.z) * cadence;
         this.movementBlend = 1;
         animateProceduralModel(this.mesh, {
           phase: this.animationPhase,
@@ -35064,7 +35169,8 @@
           attack: this.attackAnimation
         });
       }
-      if (dx !== 0 || dy !== 0) this.mesh.rotation.y = Math.atan2(dx, dy);
+      const turn = Math.atan2(dx, dy) - this.mesh.rotation.y;
+      this.mesh.rotation.y += Math.atan2(Math.sin(turn), Math.cos(turn)) * Math.min(1, Math.max(0, deltaSeconds) * 14);
       return moved;
     }
 
@@ -40262,7 +40368,7 @@
           window.HiveSystems?.vfx?.ring(cycle.x, cycle.z, cycle.state.includes('ÉMERGENCE') ? 0x39ff14 : 0xa855f7, 4);
           this.updateHUD();
         },
-        canComplete: () => this.getActiveThreats().length === 0,
+        canComplete: () => this.getNearbyThreats(this.royalHost).length === 0,
         onComplete: (cycle) => this.completeRoyalCycle(cycle),
         onFail: (cycle) => this.failRoyalCycle(cycle)
       });
@@ -40277,10 +40383,12 @@
 
     canFoundHive() {
       if (this.capturedHosts < 2 || this.royalCycle?.isActive) return false;
-      const nearbyThreats = this.getActiveThreats().filter((t) => (
-        Math.hypot(t.x - playerCreature.x, t.z - playerCreature.z) < 22
-      ));
-      return nearbyThreats.length === 0;
+      return this.getNearbyThreats(playerCreature).length === 0;
+    }
+
+    // Only squads close enough to strike the nursery block it, not patrols across the station.
+    getNearbyThreats(center) {
+      return this.getActiveThreats().filter((t) => Math.hypot(t.x - center.x, t.z - center.z) < 22);
     }
 
     getActiveThreats() {
@@ -40358,7 +40466,7 @@
         if (lbl) lbl.textContent = txt;
         else button.textContent = txt;
       };
-      const activeThreatCount = this.getActiveThreats().length;
+      const activeThreatCount = this.getNearbyThreats(this.royalCycle?.isActive ? this.royalHost : playerCreature).length;
       const threatStatus = activeThreatCount === 0 ? 'SECTEUR SÛR' : `${activeThreatCount} MENACE(S)`;
       if (this.royalCycle?.isActive) {
         button.disabled = true;
@@ -41636,7 +41744,7 @@
     canCompleteConquest() {
       const humans = window.gameInstance ? window.gameInstance.humans : [];
       const hasActiveThreat = humans.some((human) => !human.isCocooned && !human.isIncapacitated);
-      return this.relayCount >= 3 && !hasActiveThreat && !this.queen?.isDestroyed;
+      return this.relayCount >= 3 && !!this.heavyBossForceSpawned && !hasActiveThreat && !this.queen?.isDestroyed;
     }
 
     handleKeyDown(key) {
@@ -42449,7 +42557,12 @@
           requestAnimationFrame(() => canvas.focus({ preventScroll: true }));
         }
       });
-      stationMap.buildMap(); resinGrid.init();
+      stationMap.buildMap();
+      rendererEngine.propsGroup.traverse((object) => {
+        const kind = { water_curtain_sheet: 'curtain', sump_murky_water: 'sump', auriga_water_surface: 'basin', sump_water: 'basin' }[object.name];
+        if (kind && object.isMesh) rendererEngine.water?.addSurface(object, kind);
+      });
+      resinGrid.init();
       rendererEngine.stationDetail = window.HiveStationDetail?.build({
         THREE,
         scene: rendererEngine.scene,
@@ -42708,8 +42821,7 @@
       playerCreature.clearMesh();
       playerCreature.form = 'egg';
       const origin = this.activeOrigin || STARTING_CAMPAIGN_ORIGINS.starship;
-      playerCreature.x = origin.eggPos.x;
-      playerCreature.z = origin.eggPos.z;
+      Object.assign(playerCreature, stationMap.findOpenPosition(origin.eggPos.x, origin.eggPos.z, 1.1));
       playerCreature.speed = 0.25;
       playerCreature.eggIsOpen = false;
       playerCreature.isLeaping = false;

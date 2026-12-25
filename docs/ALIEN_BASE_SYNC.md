@@ -83,3 +83,14 @@ node tools/sync-alien-base-media.mjs --source data/alien-base.media.v2.json --ch
 ```
 
 Les PR #22/#24 sont parallèles à #23 et restent non fusionnées. Leur réconciliation GitHub sera nécessaire avant de constituer un registre principal unique.
+
+## Modèles 3D des Archives (22 décembre 2026)
+
+`src/archive-models.js` construit un modèle procédural pour chaque fiche physique du registre : organismes, opposition, boss, véhicules, armes et équipements, dossiers documentaires compris. Les formes sont des **interprétations originales**, étiquetées « non certifiée 1:1 » dans l'interface ; aucun fichier ni aucune image du référentiel n'est copié.
+
+- `HiveArchiveModels.create(id)` renvoie un groupe en mètres, posé au sol, orienté vers +Z, avec `userData.size`, `userData.certified === false` et `userData.dispose()`.
+- `HiveArchiveModels.has(id)` indique si une fiche possède un modèle.
+- **Sans modèle, volontairement** : personnages (pas de ressemblance avec des acteurs réels), factions, lieux et œuvres.
+- Le snapshot, `src/content.js`, les identifiants et les sauvegardes ne changent pas. Consulter un modèle ne débloque rien en jeu.
+
+`python3 tools/qa-archives.py` échoue si une nouvelle fiche physique arrive sans modèle. `--shard 0/3` en construit un tiers, pour répartir le contrôle sur plusieurs processus.

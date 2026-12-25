@@ -15,6 +15,7 @@ from statistics import median
 from urllib.parse import urlparse
 
 from playwright.sync_api import sync_playwright
+from qa_intro import pass_intro
 from PIL import Image
 
 
@@ -225,6 +226,7 @@ def camera_controls(page, diagnostics, capture):
     page.reload(wait_until='domcontentloaded')
     page.wait_for_function('() => !!(window.__graphicsQA && window.HiveSystems?.ui?.game)')
     prepare_resources(page)
+    pass_intro(page)
     page.click('#btn-new-campaign');page.click('#btn-start-act-one')
     page.evaluate('gameInstance.startCampaign(4)')
     page.click('#btn-pause-game');page.click('#btn-open-settings')
@@ -277,6 +279,7 @@ def camera_controls(page, diagnostics, capture):
         assert actual==expected,dict(value=value,expected=expected,actual=actual)
         recovery.append({'input':value,'restored':actual})
     prepare_resources(page)
+    pass_intro(page)
     page.click('#btn-continue-campaign')
     for width,height in ((1440,900),(390,844)):
         page.set_viewport_size({'width':width,'height':height})
@@ -391,6 +394,7 @@ def main():
         # Cold software shader compilation can exceed 30 s in this container.
         page.wait_for_function('() => !!(window.__graphicsQA && window.HiveSystems?.ui?.game)', timeout=120000)
         prepare_resources(page,diagnostics,args.require_assets,args.require_hdr)
+        pass_intro(page)
         page.click('#btn-new-campaign')
         page.click('#btn-start-act-one')
         page.evaluate('gameInstance.setSystemPaused(true)')
@@ -582,6 +586,7 @@ def main():
             # after disposing the diagnostic render instance above.
             page.reload(wait_until='domcontentloaded')
             page.wait_for_function('() => !!(window.__graphicsQA && window.HiveSystems?.ui?.game)')
+            pass_intro(page)
             page.click('#btn-new-campaign');page.click('#btn-start-act-one')
             page.click('#btn-pause-game');page.click('#btn-open-settings')
             automatic_desktop = page.evaluate("__graphicsQA.rendererEngine.isSoftwareRenderer")

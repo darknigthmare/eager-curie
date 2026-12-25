@@ -8,8 +8,8 @@
   <meta name="theme-color" content="#040609">
   <link rel="icon" type="image/svg+xml" href="assets/hive-icon.svg">
   <link rel="stylesheet" href="assets/fonts/fonts.css">
-  <link rel="stylesheet" href="src/css/style.css?v=20261020-modern">
-  <link rel="stylesheet" href="src/css/alien-base.css?v=20261101">
+  <link rel="stylesheet" href="src/css/style.css?v=20261222d">
+  <link rel="stylesheet" href="src/css/alien-base.css?v=20261222d">
 
   <!-- Pinned, integrity-verified runtime served locally; no external CDN required. -->
   <script defer src="assets/vendor/three.r128.min.js"></script>
@@ -1667,7 +1667,7 @@
               <option value="high">ÉLEVÉ — détails et éclairage</option>
               <option value="ultra">ULTRA — ombres et résolution maximales</option>
             </select>
-            <p id="graphics-quality-help" class="settings-help">Les textures détaillées restent actives dans tous les modes. Le réglage ajuste les ombres, les effets et la résolution.</p>
+            <p id="graphics-quality-help" class="settings-help">Les textures détaillées restent actives dans tous les modes. Le réglage ajuste les ombres, les nuages volumétriques, la lumière indirecte et la résolution.</p>
           </div>
 
           <div class="setting-item">
@@ -1880,16 +1880,20 @@
   </div>
 
   <!-- Data, asset factories and systems are loaded before the standalone game. -->
-  <script defer src="src/content.js?v=20261020-modern"></script>
-  <script defer src="src/organic-sculpt.js?v=20261020-modern"></script>
-  <script defer src="src/surface-detail.js?v=20261020-modern"></script>
-  <script defer src="src/model-detail.js?v=20261020-modern"></script>
-  <script defer src="src/asset-library.js?v=20261020-modern"></script>
-  <script defer src="src/models.js?v=20261020-modern"></script>
-  <script defer src="src/render-quality.js?v=20261020-modern"></script>
-  <script defer src="src/station-detail.js?v=20261020-modern"></script>
-  <script defer src="src/game-systems.js?v=20261020-modern"></script>
-  <script defer src="src/game.js?v=20261020-modern"></script>
-  <script defer src="src/alien-base-library.js?v=20261101"></script>
+  <script defer src="src/content.js?v=20261222d"></script>
+  <script defer src="src/organic-sculpt.js?v=20261222d"></script>
+  <script defer src="src/surface-detail.js?v=20261222d"></script>
+  <script defer src="src/model-detail.js?v=20261222d"></script>
+  <script defer src="src/asset-library.js?v=20261222d"></script>
+  <script defer src="src/models.js?v=20261222d"></script>
+  <script defer src="src/archive-models.js?v=20261222d"></script>
+  <script defer src="src/atmosphere.js?v=20261222d"></script>
+  <script defer src="src/world-streaming.js?v=20261222d"></script>
+  <script defer src="src/water.js?v=20261222d"></script>
+  <script defer src="src/render-quality.js?v=20261222d"></script>
+  <script defer src="src/station-detail.js?v=20261222d"></script>
+  <script defer src="src/game-systems.js?v=20261222d"></script>
+  <script defer src="src/game.js?v=20261222d"></script>
+  <script defer src="src/alien-base-library.js?v=20261222d"></script>
 </body>
 </html>

@@ -15,6 +15,7 @@ from urllib.request import urlopen
 from urllib.error import HTTPError
 
 from playwright.sync_api import sync_playwright
+from qa_intro import pass_intro
 
 
 def main():
@@ -53,6 +54,7 @@ def main():
         page.wait_for_function('() => !!(window.gameInstance && window.HiveSystems?.ui?.game)', timeout=120000)
 
     def start(page):
+        pass_intro(page)
         page.click('#btn-new-campaign')
         page.click('#btn-start-act-one')
         page.wait_for_function('() => gameInstance.campaignActive && !gameInstance.isSystemPaused')
@@ -124,6 +126,7 @@ def main():
                 require(navigation['arrived'], f'Actual host AI reaches egg within 30 simulated seconds: {navigation}')
                 page.click('#btn-open-egg')
                 page.click('#btn-expel-facehugger')
+                page.click('#modal-btn-continue')
                 page.wait_for_function('() => gameInstance.currentStageIndex === 2')
                 require(page.evaluate('HiveSystems.save.read().stage === 2'), 'Act-two checkpoint persisted')
                 return dict(ui='Three calibrations, lure, egg opening, expulsion and stage-two checkpoint',
@@ -214,6 +217,7 @@ def main():
                 page.reload(wait_until='domcontentloaded')
                 page.wait_for_function('() => !!window.HiveSystems?.ui?.game', timeout=120000)
                 require(not page.locator('#btn-continue-campaign').is_disabled(), 'Continue offered after reload')
+                pass_intro(page)
                 page.click('#btn-continue-campaign')
                 require(page.evaluate('gameInstance.currentStageIndex===4 && gameInstance.campaignConfig.difficulty==="story" && gameInstance.campaignConfig.adultCaste==="runner" && gameInstance.hostProfile==="labhound"'), 'Saved act, difficulty, caste and host restored')
                 require(page.locator('#setting-volume').input_value() == '25', 'Volume survives reload')
@@ -244,8 +248,14 @@ def main():
                         const s=gameInstance.currentStage;
                         s.relayCount=3;
                         s.relayMeshes.forEach(r=>r.userData.isolated=true);
-                        gameInstance.humans.forEach(h=>h.isIncapacitated=true);
                         s.updateStats();
+                    }''')
+                    require(page.locator('#btn-final-conquest').is_disabled(), 'Ending stays locked before the relay boss')
+                    # Isolated relays call MANTIS-4: every threat, boss included, must fall first.
+                    page.wait_for_function('() => !!gameInstance.currentStage.mantisBoss', timeout=30000)
+                    page.evaluate('''() => {
+                        gameInstance.humans.forEach(h=>h.isIncapacitated=true);
+                        gameInstance.currentStage.updateStats();
                     }''')
                     page.click('#btn-final-conquest')
                     choices = page.locator('#ending-choices button')
@@ -254,7 +264,7 @@ def main():
                     choices.nth(index).click()
                     require(page.locator('#stage-modal').is_visible(), 'Ending epilogue displayed')
                     require(not page.evaluate('gameInstance.isRunning'), 'Completed simulation stops')
-                    require(page.locator('#modal-title').inner_text() == title, 'Selected epilogue matches choice')
+                    require(page.locator('#modal-title').inner_text().startswith(title), 'Selected epilogue matches choice')
                     saved = page.evaluate('HiveSystems.save.read()')
                     require(not saved['campaignStarted'] and len(saved['completedEndings']) == index + 1,
                             'Ending discovery accumulates and campaign marked complete')

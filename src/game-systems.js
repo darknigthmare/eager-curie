@@ -51,7 +51,8 @@
       const parsed = isRecord(value) ? value : {};
       const character = isRecord(parsed.campaignCharacters?.asterRho)
         ? parsed.campaignCharacters.asterRho : {};
-      const validCaste = typeof parsed.adultCaste === 'string' && /^[a-z0-9_]{2,40}$/.test(parsed.adultCaste)
+      const validCaste = typeof parsed.adultCaste === 'string' && /^[a-z0-9_]{2,40}$/.test(parsed.adultCaste) &&
+        (!window.HiveAdultCastes || Object.prototype.hasOwnProperty.call(window.HiveAdultCastes, parsed.adultCaste))
         ? parsed.adultCaste
         : 'drone';
       return {

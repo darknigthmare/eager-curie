@@ -24,7 +24,7 @@
   let overlay, list, detail, queryInput, typeFilter, count, status;
   let entries = [], snapshot = null, selected = null, previousFocus = null;
   let workRecords = [];
-  let loadPromise = null;
+  let loadPromise = null, viewer = null;
   const normal = (value) => String(value || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
   const node = (tag, className, content) => {
     const n = document.createElement(tag);
@@ -166,7 +166,32 @@
     if (e.group === "castes" && e.sharedId) return "RÉF. " + e.sharedId;
     return KIND[e.group] || "DOSSIER";
   }
+  // Volumetric preview, built on demand; one WebGL context for the whole visit.
+  function preview(e) {
+    const models = window.HiveArchiveModels, id = [e.entityId, e.id].find(x => x && models?.has(x));
+    if (!id) return;
+    try {
+      if (!viewer) {
+        const canvas = node("canvas", "ab-model");
+        canvas.id = "alien-base-model"; canvas.tabIndex = 0;
+        canvas.setAttribute("role", "img");
+        viewer = Object.assign(models.createViewer(canvas), { canvas });
+      }
+      const figure = node("figure", "ab-figure"), caption = node("figcaption");
+      figure.append(viewer.canvas, caption);
+      detail.appendChild(figure);
+      const shown = viewer.show(id);
+      if (!shown) { figure.remove(); return; }
+      const metres = shown.size.map(v => v.toFixed(v < 1 ? 2 : 1).replace(".", ",")).join(" × ");
+      viewer.canvas.setAttribute("aria-label", "Modèle 3D : " + e.name + ". Flèches pour tourner, plus et moins pour zoomer.");
+      caption.append(node("strong", "", "INTERPRÉTATION NON CERTIFIÉE 1:1"), node("span", "", metres + " m (l × h × p) • glisser ou flèches : tourner • + / − : zoom"));
+    } catch (error) {
+      console.warn("Aperçu 3D indisponible", error);
+      detail.querySelector(".ab-figure")?.remove();
+    }
+  }
   function describe(e) {
+    viewer?.clear();
     detail.replaceChildren();
     detail.appendChild(node("span", "ab-kicker", e.group === "shared" ? (SHARED_KINDS[e.kind] || "RÉFÉRENTIEL") : KIND[e.group]));
     detail.appendChild(node("h3", "", e.name));
@@ -174,6 +199,7 @@
       e.group === "shared" ? "Identité bibliographique commune, sans statistiques de jeu." :
       "Dossier issu de la campagne originale MNEMOSYNE."
     )));
+    preview(e);
     const table = node("dl", "ab-facts");
     table.appendChild(row("Identifiant", e.displayId));
     if (e.group === "works") {
@@ -217,7 +243,7 @@
     }
     detail.appendChild(node("p", "ab-warning", e.group === "works" ?
       "Notice documentaire à confirmer : ni canon vérifié, ni créature jouable, ni certification 1:1. Les statuts sont déclarés par le projet source." : e.group === "shared" ?
-      "Référence commune : identité seulement, pas d'asset ni de valeurs de combat." :
+      "Référence commune : identité seulement, sans valeurs de combat. Le modèle affiché est une création du jeu, pas une source." :
       "Entrée provenant du jeu : aucune certification canonique 1:1. Les variantes originales ne sont pas des castes universelles."));
     if (snapshot?.sourceContent?.commit && e.group !== "shared" && e.group !== "works") {
       const a = node("a", "ab-source-link", "Consulter le fichier source épinglé");
@@ -234,6 +260,7 @@
     count.textContent = filtered.length + " FICHE(S) • " + snapshot.records.length + " RÉFÉRENCES DU REGISTRE • " + snapshot.projectIntake.castes.length + " FORMES DU JEU" + (workRecords.length ? " • " + workRecords.length + " ŒUVRES" : "");
     list.replaceChildren();
     if (!filtered.length) {
+      viewer?.clear();
       list.appendChild(node("p", "ab-empty", "Aucune fiche pour cette recherche."));
       detail.replaceChildren(node("p", "", "Modifiez les filtres ou la recherche."));
       return;
@@ -308,6 +335,7 @@
   function shut() {
     if (!overlay) return;
     overlay.hidden = true; overlay.setAttribute("aria-hidden", "true");
+    viewer?.dispose(); viewer = null;
     if (previousFocus && document.contains(previousFocus)) previousFocus.focus();
   }
   document.addEventListener("DOMContentLoaded", createInterface);

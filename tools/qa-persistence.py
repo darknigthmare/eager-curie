@@ -10,6 +10,7 @@ import json
 import shutil
 
 from playwright.sync_api import sync_playwright
+from qa_intro import pass_intro
 
 
 def run(url, chromium):
@@ -60,6 +61,7 @@ def run(url, chromium):
         assert save["campaignCharacters"]["asterRho"]["maskAttachments"] == 2
         assert settings["volume"] == 100 and settings["brightness"] == 70
         assert settings["scanlines"] is False and values["audio"] == "true"
+        pass_intro(page)
         page.click("#btn-continue-campaign")
         page.wait_for_function("""() => gameInstance.currentStageIndex === 3 &&
             gameInstance.campaignConfig.difficulty === 'survivor'""")
@@ -98,6 +100,7 @@ def run(url, chromium):
             }
         """)
         assert page.locator("#btn-continue-campaign").is_disabled()
+        pass_intro(page)
         page.click("#btn-new-campaign")
         page.click("#btn-start-act-one")
         page.keyboard.press("Escape")

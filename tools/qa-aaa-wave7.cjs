@@ -39,7 +39,7 @@ assert(systemsJs.includes('effect.cryoFrostFlash'), 'VFXManager.update doit anim
 console.log('PASS: Boucle de mise à jour VFX prend en charge cryoFrostFlash');
 
 // 3. Détecteur de Mouvements M314 CRT & Doppler
-assert(gameJs.includes('// Mission Wave 7 : Scanlines CRT Cathodiques & Vignetage Diégétique Phosphore M314'), 'MotionTrackerDisplay doit intégrer les scanlines CRT');
+assert(gameJs.includes('crtCathodeVignette = ctx.createRadialGradient('), 'MotionTrackerDisplay doit intégrer les scanlines CRT');
 assert(gameJs.includes('audioManager.playMotionTrackerSweep?.()'), 'MotionTrackerDisplay doit déclencher le sweep Doppler à chaque révolution');
 console.log('PASS: Motion Tracker M314 scanlines CRT et sweep Doppler révolution vérifiés');
 
